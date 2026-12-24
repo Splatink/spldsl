@@ -1,0 +1,20 @@
+add_library(spldsl_sim STATIC
+    channel_model.cpp
+)
+target_include_directories(spldsl_sim PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(spldsl_sim PUBLIC spldsl_core)
+
+add_executable(test_phy_tiers tests/test_phy_tiers.cpp)
+target_link_libraries(test_phy_tiers PRIVATE spldsl_sim)
+add_test(NAME test_phy_tiers COMMAND test_phy_tiers)
+
+add_executable(test_e2e_modem tests/test_e2e_modem.cpp)
+target_link_libraries(test_e2e_modem PRIVATE spldsl_sim)
+add_test(NAME test_e2e_modem COMMAND test_e2e_modem)
+
+add_executable(spldsl_sim_server sim_server.cpp)
+target_link_libraries(spldsl_sim_server PRIVATE spldsl_sim pthread)
+
+add_executable(test_mac tests/test_mac.cpp)
+target_link_libraries(test_mac PRIVATE spldsl_core)
+add_test(NAME test_mac COMMAND test_mac)

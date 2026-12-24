@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>spldsl — Copper wireline transceiver</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div class="chassis">
+      <header class="instrument-bar">
+        <div class="identity">
+          <span class="lamp" id="conn-dot" aria-hidden="true"></span>
+          <h1 class="wordmark">spldsl</h1>
+          <span class="node-readout" id="device-name">Disconnected</span>
+        </div>
+
+        <div class="link-summary">
+          <span class="state-chip" id="m-link">Offline</span>
+          <span class="frame-tally" id="spec-frames">0 sent, 0 received</span>
+        </div>
+
+        <div class="bar-actions">
+          <button id="btn-ble" class="action primary">Connect Pico</button>
+          <button id="btn-disconnect" class="action quiet" disabled>Disconnect</button>
+        </div>
+      </header>
+
+      <main class="faceplate">
+        <section class="monitor-column">
+          <div class="crt-bezel">
+            <div class="crt-screen">
+              <div class="crt-pane primary-pane">
+                <div class="crt-caption">
+                  <span>Wire voltage oscilloscope (0–3.3 V)</span>
+                  <span class="mono-dim" id="scope-rate">32 kHz ADC</span>
+                </div>
+                <div class="canvas-slot scope-slot">
+                  <canvas id="cv-scope"></canvas>
+                </div>
+              </div>
+
+              <div class="crt-split">
+                <div class="crt-pane">
+                  <div class="crt-caption">
+                    <span id="eye-title">Eye diagram</span>
+                    <span class="mono-dim" id="eye-hint">Manchester</span>
+                  </div>
+                  <div class="canvas-slot sub-slot">
+                    <canvas id="cv-eye"></canvas>
+                  </div>
+                </div>
+
+                <div class="crt-pane">
+                  <div class="crt-caption">
+                    <span>Line spectrum (0–16 kHz)</span>
+                    <span class="mono-dim">Peak hold</span>
+                  </div>
+                  <div class="canvas-slot sub-slot">
+                    <canvas id="cv-spectrum"></canvas>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <section class="telemetry-table" aria-label="Line measurements">
+            <div class="readout">
+              <span class="readout-label">Signal-to-noise</span>
+              <strong class="readout-value" id="m-snr">— dB</strong>
+            </div>
+            <div class="readout">
+              <span class="readout-label">Live / Link speed</span>
+              <strong class="readout-value" id="m-live-rate">0.00 kbps</strong>
+              <span class="readout-sub" id="m-rate">Link — kbps</span>
+            </div>
+            <div class="readout">
+              <span class="readout-label">Peak-to-peak</span>
+              <strong class="readout-value" id="m-vpp">— mV</strong>
+            </div>
+            <div class="readout">
+              <span class="readout-label">Earth DC offset</span>
+              <strong class="readout-value" id="m-dc">— mV</strong>
+            </div>
+            <div class="readout">
+              <span class="readout-label">Edge rise time</span>
+              <strong class="readout-value" id="m-rc">— µs</strong>
+            </div>
+            <div class="readout">
+              <span class="readout-label">Clock drift</span>
+              <strong class="readout-value" id="m-ppm">— ppm</strong>
+            </div>
+            <div class="readout">
+              <span class="readout-label">FEC fixed / CRC err</span>
+              <strong class="readout-value" id="m-fec">0 / 0</strong>
+            </div>
+            <div class="readout">
+              <span class="readout-label">Round-trip</span>
+              <strong class="readout-value" id="m-rtt">— ms</strong>
+            </div>
+          </section>
+        </section>
+
+        <aside class="control-column">
+          <section class="deck-section">
+            <div class="section-head">
+              <h2>Modulation</h2>
+              <span class="inline-note" id="m-tier">Manchester</span>
+            </div>
+            <p class="section-help">Select the same modulation on both Picos. Higher tiers run faster on clean wire; lower tiers survive noisy fences.</p>
+            <div class="tier-switch" id="tier-control" role="radiogroup" aria-label="Modulation tier">
+              <button class="tier-btn active" data-tier="3">
+                <span class="tier-name">Manchester</span>
+                <span class="tier-spec">8 kbps fast wire</span>
+              </button>
+              <button class="tier-btn" data-tier="2">
+                <span class="tier-name">4-FSK</span>
+                <span class="tier-spec">4 kbps long fence</span>
+              </button>
+              <button class="tier-btn" data-tier="1">
+                <span class="tier-name">DSSS</span>
+                <span class="tier-spec">2 kbps survival</span>
+              </button>
+            </div>
+          </section>
+
+          <section class="deck-section">
+            <div class="section-head">
+              <h2>Voice</h2>
+              <span class="inline-note" id="voice-codec-badge">Standby</span>
+            </div>
+            <div class="codec-switch" id="codec-control" role="radiogroup" aria-label="Voice codec">
+              <button class="switch-opt active" data-codec="auto">Adaptive</button>
+              <button class="switch-opt" data-codec="opus">Opus 6k</button>
+              <button class="switch-opt" data-codec="lpc">LPC 1.3k</button>
+            </div>
+            <div class="voice-row">
+              <button id="btn-ptt" class="action primary">Hold to talk</button>
+              <button id="btn-open-mic" class="action secondary">Open mic</button>
+            </div>
+            <div class="meters">
+              <div class="meter">
+                <span>Mic</span>
+                <div class="meter-track"><div class="meter-fill mic" id="mic-bar"></div></div>
+              </div>
+              <div class="meter">
+                <span>Wire RX</span>
+                <div class="meter-track"><div class="meter-fill rx" id="rx-bar"></div></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="deck-section chat-section">
+            <div class="section-head">
+              <h2>Messages</h2>
+              <span class="inline-note" id="chat-status">ARQ ready</span>
+            </div>
+            <div class="message-log" id="chat-log">
+              <p class="empty-prompt" id="chat-empty">
+                Connect a Pico over Bluetooth to inspect the wire and send messages.
+              </p>
+            </div>
+            <form class="composer" id="chat-form">
+              <input
+                type="text"
+                id="chat-text"
+                placeholder="Write a message for the wire"
+                maxlength="64"
+                autocomplete="off"
+              />
+              <button type="submit" class="action primary">Send</button>
+            </form>
+          </section>
+        </aside>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

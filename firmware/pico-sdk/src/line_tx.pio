@@ -1,0 +1,8 @@
+; Zero-stall autopull PIO program for exact 32.000 kHz rail-to-rail digital TX on LINE_PIN.
+; 1 PIO clock cycle per bit with autopull enabled at 32 bits -> 0 ppm inter-word jitter!
+
+.program line_tx
+
+.wrap_target
+    out pins, 1
+.wrap
