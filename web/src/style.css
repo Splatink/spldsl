@@ -534,7 +534,7 @@ canvas {
 .meter-fill {
   height: 100%;
   width: 0%;
-  transition: width 50ms linear;
+  transition: width 150ms linear;
 }
 
 .meter-fill.mic { background: var(--copper); }

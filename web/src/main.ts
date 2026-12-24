@@ -15,6 +15,7 @@ import type { ModemTransport } from './transport/transport';
 import { WebSerialTransport } from './transport/web_serial';
 import { VoiceEngine, type CodecPreference } from './audio/voice_engine';
 import { SignalDashboard } from './ui/dashboard';
+import { TelemetryDisplay } from './ui/telemetry';
 import { ThroughputMeter } from './ui/throughput';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -68,6 +69,8 @@ const dashboard = new SignalDashboard(
 const speechEnabled = true;
 $('speech-panel').hidden = !speechEnabled;
 const voice = new VoiceEngine();
+const telemetry = new TelemetryDisplay();
+let linkState: number | undefined;
 const throughput = new ThroughputMeter(1000);
 let transport: ModemTransport | null = null;
 const bandwidth = new BandwidthPanel(() => transport);
@@ -103,8 +106,9 @@ function modLabel(maxBits: number): string {
 window.setInterval(() => {
   if (transport?.isConnected) {
     renderLiveRate();
+    renderMeasurements();
   }
-}, 250);
+}, 1000);
 
 function setConnectedUi(connected: boolean, name: string): void {
   connDot.classList.toggle('connected', connected);
@@ -127,6 +131,8 @@ function setConnectedUi(connected: boolean, name: string): void {
     mLink.textContent = 'Offline';
     mLink.className = 'state-chip';
     mDmtProfile.textContent = 'Standby';
+    linkState = undefined;
+    telemetry.reset();
     throughput.reset();
     renderLiveRate();
     mRate.textContent = 'Raw — kbps';
@@ -164,6 +170,13 @@ function clearMeasurements(): void {
 }
 
 function updateStatsUi(s: StatsSnapshot): void {
+  const changed = linkState !== s.linkState;
+  linkState = s.linkState;
+  voice.setLinkBitrate(s.linkState === 3 ? s.txBitrateBps || s.rxBitrateBps : 0);
+  if (s.linkState === 3) telemetry.push(s);
+  if (!changed) return;
+
+  bandwidth.setLink(s.linkState === 3);
   if (s.linkState === 3) {
     mLink.textContent = 'Showtime';
     mLink.className = 'state-chip linked';
@@ -178,6 +191,21 @@ function updateStatsUi(s: StatsSnapshot): void {
     mLink.className = 'state-chip';
   }
 
+  if (s.linkState !== 3) {
+    telemetry.reset();
+    mDmtProfile.textContent = 'Standby';
+    mRate.textContent = formatLinkSpeed(0);
+    clearMeasurements();
+    dashboard.clearAll();
+    return;
+  }
+  // Show the first linked sample immediately.
+  renderMeasurements();
+}
+
+function renderMeasurements(): void {
+  const s = telemetry.take();
+  if (!s) return;
   const profile = s.activeTones > 0 ? `${s.activeTones} tones · ${modLabel(s.maxModBits)}` : 'Standby';
   mDmtProfile.textContent = profile;
   snrHint.textContent = `Avg ${s.snrDb.toFixed(1)} dB`;
@@ -185,14 +213,6 @@ function updateStatsUi(s: StatsSnapshot): void {
 
   const linkBps = s.txBitrateBps || s.rxBitrateBps;
   mRate.textContent = formatLinkSpeed(linkBps);
-  voice.setLinkBitrate(s.linkState === 3 ? linkBps : 0);
-  renderLiveRate();
-  if (s.linkState !== 3) {
-    clearMeasurements();
-    bandwidth.setLink(false);
-    dashboard.clearAll();
-    return;
-  }
   const reading = (value: number | null, digits: number, unit: string) =>
     value !== null && Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : '—';
   $('m-loss').textContent = reading(s.attenuationDb, 1, 'dB');
@@ -212,10 +232,9 @@ function updateStatsUi(s: StatsSnapshot): void {
   mRc.textContent = `${s.rcRiseTimeUs.toFixed(0)} µs`;
   mPpm.textContent = `${s.clockDriftPpm.toFixed(0)} ppm`;
   mFec.textContent = `${s.fecCorrectedTotal} / ${s.crcErrorsTotal}`;
-  mRtt.textContent = `${s.rttMs} ms`;
+  mRtt.textContent = `${s.rttMs.toFixed(0)} ms`;
   specFrames.textContent = `${s.txFramesTotal} sent, ${s.rxFramesTotal} received`;
 
-  bandwidth.setLink(s.linkState === 3);
   dashboard.render(s);
 }
 
@@ -244,7 +263,6 @@ btnConnect.addEventListener('click', async () => {
       if (type === BleMsgType.Text) {
         const payload = raw.subarray(3);
         throughput.recordRx(payload.length);
-        renderLiveRate();
         appendChat(new TextDecoder().decode(payload), false);
       } else if (type === BleMsgType.TextAck) {
         const seq = raw[1] | (raw[2] << 8);
@@ -252,7 +270,6 @@ btnConnect.addEventListener('click', async () => {
         if (!meta) return;
         throughput.recordTx(pendingBytes.get(seq) ?? 0);
         pendingBytes.delete(seq);
-        renderLiveRate();
         meta.textContent = meta.textContent?.replace(`sending #${seq}`, `delivered #${seq}`) ?? `delivered #${seq}`;
         meta.classList.add('acked');
         pendingMsgEls.delete(seq);
@@ -260,7 +277,6 @@ btnConnect.addEventListener('click', async () => {
       } else if (speechEnabled && type === BleMsgType.Voice) {
         const payload = raw.subarray(3);
         throughput.recordRx(payload.length);
-        renderLiveRate();
         voice.onRxVoiceFrame(raw[1] as VoiceCodecMode, payload);
       }
     };
@@ -336,10 +352,7 @@ chatForm.addEventListener('submit', (ev) => {
 voice.onTxVoiceFrame = (codecMode, seq, data) => {
   if (!speechEnabled || !transport?.isConnected) return;
   void transport.writeTx(encodeVoicePacket(codecMode, seq, data)).then((sent) => {
-    if (sent) {
-      throughput.recordTx(data.length);
-      renderLiveRate();
-    }
+    if (sent) throughput.recordTx(data.length);
   });
 };
 

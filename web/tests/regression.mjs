@@ -134,3 +134,36 @@ test('overlapping talk requests share one microphone and disconnect cancels late
   assert.equal(stops, 1);
   assert.equal(engine.isRunning, false);
 });
+
+const { TelemetryDisplay } = await loadModule('src/ui/telemetry.ts');
+
+test('telemetry smooths by elapsed time while preserving the newest capture and counters', () => {
+  const display = new TelemetryDisplay();
+  const raw = new Uint8Array(214);
+  raw[0] = STATS_MAGIC_V2;
+  const first = decodeStats(raw);
+  display.push(first, 0);
+  assert.equal(display.take().snrDb, 0);
+  const next = {
+    ...first, snrDb: 20, snrPerTone: new Float32Array(32).fill(20),
+    attenuationDb: 7, scope: Int8Array.of(-12, 45), bitsPerTone: Uint8Array.of(6),
+    txFramesTotal: 42,
+  };
+  for (const ms of [250, 500, 750, 1000]) display.push(next, ms);
+  const result = display.take();
+  const expected = 20 * (1 - Math.exp(-1));
+  assert.ok(Math.abs(result.snrDb - expected) < 1e-6);
+  assert.ok(Math.abs(result.snrPerTone[0] - expected) < 1e-5);
+  assert.equal(next.snrPerTone[0], 20);
+  assert.equal(result.attenuationDb, 7);
+  assert.equal(result.scope, next.scope);
+  assert.equal(result.bitsPerTone, next.bitsPerTone);
+  assert.equal(result.txFramesTotal, 42);
+  assert.equal(display.take(), undefined);
+
+  display.push(next, 1250);
+  display.reset();
+  assert.equal(display.take(), undefined);
+  display.push(first, 1500);
+  assert.equal(display.take().snrDb, 0);
+});
