@@ -583,3 +583,46 @@ canvas {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+[hidden] { display: none !important; }
+.test-screen {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  background: var(--crt-bg);
+  border: 3px solid var(--crt-outer);
+  border-radius: 6px;
+  padding: 8px 14px 0;
+  color: #a9d9be;
+  font: 12px var(--font-mono);
+}
+.speed-dial { width: 100%; max-width: 220px; justify-self: center; }
+.speed-dial text { text-anchor: middle; font-size: 11px; fill: currentColor; }
+.speed-dial use { fill: none; stroke-width: 9px; }
+#test-fill { stroke: var(--phosphor); stroke-dasharray: 100; stroke-dashoffset: 100; transition: stroke-dashoffset .2s linear; }
+.dial-ticks { fill: none; stroke: #74ac8b; stroke-width: 5; stroke-dasharray: .4 4.6; }
+#test-needle { fill: #ffc571; transform-origin: 110px 104px; transition: transform .2s linear; }
+#test-speed { fill: var(--phosphor); font-size: 26px; font-weight: 600; }
+.test-details { display: grid; gap: 2px; padding: 0 4px 0 12px; border-left: 1px solid #285039; }
+.test-details strong { font-size: 13px; color: #daf6e5; }
+.test-details strong + span { margin-top: 10px; }
+.test-progress { grid-column: 1 / -1; height: 3px; margin: 6px -14px 0; background: #204632; }
+#test-progress { width: 0; height: 100%; background: var(--phosphor); }
+.test-actions { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.test-actions button { white-space: nowrap; }
+.tier-btn:disabled { cursor: not-allowed; opacity: .7; }
+.composer input, .monitor-column, .control-column, .crt-pane { min-width: 0; }
+@media (max-width: 430px) {
+  .test-screen { grid-template-columns: 1fr; }
+  .test-details {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 6px 0 0;
+    border-left: none;
+    border-top: 1px solid #285039;
+    font-size: 10px;
+  }
+  .test-details strong { font-size: 11px; }
+  .test-details strong + span { margin-top: 0; }
+}

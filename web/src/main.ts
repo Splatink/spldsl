@@ -1,4 +1,6 @@
 import './style.css';
+import { CHAT_MASK, isProbe, isProbeAck } from './protocol/bandwidth';
+import { BandwidthPanel } from './ui/bandwidth';
 import {
   BleMsgType,
   VoiceCodecMode,
@@ -55,10 +57,17 @@ const dashboard = new SignalDashboard(
   $<HTMLCanvasElement>('cv-spectrum'),
 );
 
+// Temporary until the modem can sustain the speech frame rate.
+const speechEnabled = false;
+$('speech-panel').hidden = !speechEnabled;
 const voice = new VoiceEngine();
 const throughput = new ThroughputMeter(1000);
 let transport: ModemTransport | null = null;
-let textSeq = 1;
+const bandwidth = new BandwidthPanel(() => transport);
+let requestedTier = 0;
+let tierDeadline = 0;
+let textSeq = Math.floor(Math.random() * (CHAT_MASK + 1));
+const pendingBytes = new Map<number, number>();
 const pendingMsgEls = new Map<number, HTMLElement>();
 
 function renderLiveRate(): void {
@@ -68,7 +77,7 @@ function renderLiveRate(): void {
 }
 
 function formatLinkSpeed(bps: number): string {
-  return bps > 0 ? `Link ${(bps / 1000).toFixed(1)} kbps` : 'Link — kbps';
+  return bps > 0 ? `Raw ${(bps / 1000).toFixed(1)} kbps` : 'Raw — kbps';
 }
 
 window.setInterval(() => {
@@ -82,17 +91,23 @@ function setConnectedUi(connected: boolean, name: string): void {
   deviceNameEl.textContent = connected ? name : 'Disconnected';
   deviceNameEl.classList.toggle('live', connected);
   btnBle.disabled = connected;
+  chatEmpty.textContent = connected
+    ? 'No messages yet.'
+    : 'Connect a Pico over Bluetooth to inspect the wire and send messages.';
   btnDisconnect.disabled = !connected;
-  btnOpenMic.disabled = btnPtt.disabled = !connected;
+  btnOpenMic.disabled = btnPtt.disabled = !connected || !speechEnabled;
   if (!connected) {
     for (const [seq, meta] of pendingMsgEls) meta.textContent = `Unconfirmed #${seq}`;
     pendingMsgEls.clear();
+    pendingBytes.clear();
+    requestedTier = 0;
+    bandwidth.setLink(0);
     chatStatus.textContent = 'ARQ ready';
     mLink.textContent = 'Offline';
     mLink.className = 'state-chip';
     throughput.reset();
     renderLiveRate();
-    mRate.textContent = 'Link — kbps';
+    mRate.textContent = 'Raw — kbps';
     dashboard.clearAll();
   }
 }
@@ -167,7 +182,10 @@ function updateStatsUi(s: StatsSnapshot): void {
   }
   eyeHint.textContent = tName;
 
-  voice.setActiveTier(s.activeTier);
+  // Ignore a queued Showtime notification from the previous tier.
+  if (s.activeTier === requestedTier || performance.now() >= tierDeadline) requestedTier = 0;
+  bandwidth.setLink(!requestedTier && s.linkState === 3 ? s.activeTier : 0);
+  if (speechEnabled) voice.setActiveTier(s.activeTier);
   dashboard.render(s);
 }
 
@@ -188,17 +206,25 @@ btnBle.addEventListener('click', async () => {
         const payload = raw.subarray(3);
         throughput.recordRx(payload.length);
         renderLiveRate();
+        if (isProbe(raw)) return;
         appendChat(new TextDecoder().decode(payload), false);
       } else if (type === BleMsgType.TextAck) {
         const seq = raw[1] | (raw[2] << 8);
-        const meta = pendingMsgEls.get(seq);
-        if (meta) {
-          meta.textContent = meta.textContent?.replace(`sending #${seq}`, `delivered #${seq}`) ?? `delivered #${seq}`;
-          meta.classList.add('acked');
-          pendingMsgEls.delete(seq);
+        if (isProbeAck(seq)) {
+          throughput.recordTx(bandwidth.acknowledge(seq));
+          renderLiveRate();
+          return;
         }
+        const meta = pendingMsgEls.get(seq);
+        if (!meta) return;
+        throughput.recordTx(pendingBytes.get(seq) ?? 0);
+        pendingBytes.delete(seq);
+        renderLiveRate();
+        meta.textContent = meta.textContent?.replace(`sending #${seq}`, `delivered #${seq}`) ?? `delivered #${seq}`;
+        meta.classList.add('acked');
+        pendingMsgEls.delete(seq);
         chatStatus.textContent = `Delivered #${seq}`;
-      } else if (type === BleMsgType.Voice) {
+      } else if (speechEnabled && type === BleMsgType.Voice) {
         const payload = raw.subarray(3);
         throughput.recordRx(payload.length);
         renderLiveRate();
@@ -213,7 +239,8 @@ btnBle.addEventListener('click', async () => {
       setConnectedUi(false, '');
     };
 
-    await Promise.all([ble.connect(), voice.preparePlayback().catch(() => undefined)]);
+    if (speechEnabled) await Promise.all([ble.connect(), voice.preparePlayback().catch(() => undefined)]);
+    else await ble.connect();
     if (!ble.isConnected) throw new Error('Bluetooth disconnected during setup');
     transport = ble;
     setConnectedUi(true, ble.deviceName);
@@ -243,7 +270,12 @@ document.querySelectorAll<HTMLButtonElement>('#tier-control .tier-btn').forEach(
     syncTierButtons(tier);
     mTier.textContent = tierLabel(tier);
     if (!transport?.isConnected) return;
-    void transport.writeTx(encodeConfigPacket(tier, 0));
+    requestedTier = tier;
+    tierDeadline = performance.now() + 4000;
+    bandwidth.setLink(0);
+    void transport.writeTx(encodeConfigPacket(tier, 0)).then(sent => {
+      if (!sent && requestedTier === tier) requestedTier = 0;
+    });
   });
 });
 
@@ -251,7 +283,7 @@ document.querySelectorAll<HTMLButtonElement>('#tier-control .tier-btn').forEach(
 chatForm.addEventListener('submit', (ev) => {
   ev.preventDefault();
   const msg = chatText.value.trim();
-  if (!msg || !transport?.isConnected) return;
+  if (!msg || bandwidth.running || !transport?.isConnected) return;
   const seq = textSeq;
   let pkt: Uint8Array;
   try {
@@ -260,14 +292,13 @@ chatForm.addEventListener('submit', (ev) => {
     chatStatus.textContent = (error as Error).message;
     return;
   }
-  textSeq = (textSeq + 1) & 0xffff;
+  textSeq = (textSeq + 1) & CHAT_MASK;
+  pendingBytes.set(seq, pkt.length - 3);
   appendChat(msg, true, seq);
   chatStatus.textContent = `Sending #${seq}`;
   void transport.writeTx(pkt).then((sent) => {
-    if (sent) {
-      throughput.recordTx(pkt.length - 3);
-      renderLiveRate();
-    } else {
+    if (!sent) {
+      pendingBytes.delete(seq);
       const meta = pendingMsgEls.get(seq);
       if (meta) {
         meta.textContent = `Send failed #${seq}`;
@@ -281,7 +312,7 @@ chatForm.addEventListener('submit', (ev) => {
 
 // Voice controls
 voice.onTxVoiceFrame = (codecMode, seq, data) => {
-  if (!transport?.isConnected) return;
+  if (!speechEnabled || !transport?.isConnected) return;
   void transport.writeTx(encodeVoicePacket(codecMode, seq, data)).then((sent) => {
     if (sent) {
       throughput.recordTx(data.length);
@@ -324,6 +355,7 @@ function resetVoiceUi(): void {
 }
 
 btnOpenMic.addEventListener('click', async () => {
+  if (!speechEnabled) return;
   openMicActive = !openMicActive;
   try {
     await voice.setCallOpen(openMicActive);
@@ -338,6 +370,7 @@ btnOpenMic.addEventListener('click', async () => {
 });
 
 const startPtt = async () => {
+  if (!speechEnabled) return;
   btnPtt.classList.add('active-ptt');
   try {
     await voice.setPttHeld(true);

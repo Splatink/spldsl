@@ -75,9 +75,9 @@
               <strong class="readout-value" id="m-snr">— dB</strong>
             </div>
             <div class="readout">
-              <span class="readout-label">Live / Link speed</span>
+              <span class="readout-label">Payload / Raw rate</span>
               <strong class="readout-value" id="m-live-rate">0.00 kbps</strong>
-              <span class="readout-sub" id="m-rate">Link — kbps</span>
+              <span class="readout-sub" id="m-rate">Raw — kbps</span>
             </div>
             <div class="readout">
               <span class="readout-label">Peak-to-peak</span>
@@ -129,7 +129,38 @@
             </div>
           </section>
 
-          <section class="deck-section">
+          <section class="deck-section" aria-labelledby="test-heading">
+            <div class="section-head">
+              <h2 id="test-heading">Bandwidth test</h2>
+              <span class="inline-note" id="test-status" role="status">Waiting for link</span>
+            </div>
+            <div class="test-screen">
+              <svg class="speed-dial" viewBox="0 0 220 132" aria-hidden="true">
+                <defs><path id="arc" d="M22 104 A88 88 0 0 1 198 104" pathLength="100"/></defs>
+                <use href="#arc" stroke="#204632"/>
+                <use href="#arc" id="test-fill"/>
+                <path d="M12 104 A98 98 0 0 1 208 104" pathLength="100" class="dial-ticks"/>
+                <path id="test-needle" d="M15 104 L40 100 L40 108 Z"/>
+                <text x="22" y="124">0</text>
+                <text id="test-max" x="198" y="124">1000</text>
+                <text id="test-speed" x="110" y="88">—</text>
+                <text x="110" y="106">bit/s</text>
+              </svg>
+              <div class="test-details">
+                <span>Delivered</span>
+                <strong id="test-bytes">— B</strong>
+                <span>Elapsed</span>
+                <strong id="test-time">0.0 / 12 s</strong>
+              </div>
+              <div class="test-progress"><div id="test-progress"></div></div>
+            </div>
+            <div class="test-actions">
+              <p class="section-help">Average upload speed to the other Pico, counting only acknowledged data.</p>
+              <button id="btn-test" class="action primary" disabled>Start test</button>
+            </div>
+          </section>
+
+          <section class="deck-section" id="speech-panel" hidden>
             <div class="section-head">
               <h2>Voice</h2>
               <span class="inline-note" id="voice-codec-badge">Standby</span>

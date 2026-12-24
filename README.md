@@ -1,6 +1,6 @@
 # SPLDSL — Single-Wire Digital Line Protocol over Copper & Fences
 
-Custom digital wireline modem (`core/libspldsl`), PIO firmware for **Raspberry Pi Pico W (RP2040)** and **Pico 2 W (RP2350)** (`firmware/pico-sdk/`), desktop channel simulator/tests (`sim/`), and **Web Bluetooth + Browser Voice** analyzer (`web/`).
+Custom digital wireline modem (`core/libspldsl`), PIO firmware for **Raspberry Pi Pico W (RP2040)** and **Pico 2 W (RP2350)** (`firmware/pico-sdk/`), desktop channel simulator/tests (`sim/`), and **Web Bluetooth** analyzer with a bandwidth test (`web/`).
 
 ## Hardware Wiring (Zero External Components)
 - **Pico W `GPIO26`** ↔ **Pico 2 W `GPIO26`** (single signal wire / fence)
@@ -12,7 +12,15 @@ Custom digital wireline modem (`core/libspldsl`), PIO firmware for **Raspberry P
   - **Tier 3** uses Manchester encoding at 8 kbps raw.
   - **Tier 2** uses square-wave 4-FSK and Goertzel detection at 4 kbps raw.
   - **Tier 1** uses 15-chip DSSS at about 2.13 kbps raw and carries text only.
-- Browser voice uses 8-byte LPC frames every 50 ms. Opus is optional on Tier 3. **Continuous speech currently loses frames** on the two-board bench setup. The raw bitrates above exclude coding, headers, turnaround and processing time.
+- Browser speech is temporarily disabled because continuous speech loses frames on the bench setup. To re-enable the existing controls, microphone and playback, set `speechEnabled` to `true` in `web/src/main.ts` and rebuild. The firmware still supports voice packets.
+
+## Bandwidth test
+
+Connect to either Pico in the web app. Once the link shows **Showtime**, select **Start test**. The meter shows the average upload rate from this browser to the other Pico. Select **Stop test** to cancel. To measure the other direction, connect to the opposite Pico and start a separate run.
+
+The test divides the number of acknowledged payload bits by 12 seconds. It includes time spent on Bluetooth, coding, retries and turnaround. The raw modulation rate is displayed separately. The test uses the existing reliable text channel and needs no firmware update or second browser. If a browser is open at the far end, use the updated frontend there too so it filters test packets from chat.
+
+Each probe fills one fragment (24, 11 or 1 payload bytes on tiers 3, 2 or 1). The browser keeps at most two probes outstanding. It ignores duplicate, unrelated and late acknowledgments. Local chat and tier changes pause during a run. After measurement the meter allows up to three seconds for outstanding probes to clear before another test or tier change. Other traffic on the wire can affect the result.
 
 ## Tests
 
