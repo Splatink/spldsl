@@ -1,6 +1,6 @@
 import { VoiceCodecMode } from '../protocol/codec';
 
-export type CodecPreference = 'auto' | 'opus6' | 'opus12' | 'opus24';
+export type CodecPreference = 'auto' | 'opus6' | 'opus12' | 'opus24' | 'opus48';
 
 export interface OpusProfile {
   bitrate: number;
@@ -12,14 +12,33 @@ const OPUS_PROFILES: Record<Exclude<CodecPreference, 'auto'>, OpusProfile> = {
   opus6:  { bitrate: 6000,  frameDurationUs: 60000, label: 'Opus 6k' },
   opus12: { bitrate: 12000, frameDurationUs: 60000, label: 'Opus 12k' },
   opus24: { bitrate: 24000, frameDurationUs: 60000, label: 'Opus 24k' },
+  opus48: { bitrate: 48000, frameDurationUs: 20000, label: 'Opus 48k' },
 };
 
 export function selectOpusProfile(pref: CodecPreference, linkBitrateBps: number): OpusProfile {
   if (pref !== 'auto') return OPUS_PROFILES[pref];
-  // Reserve TDD turnaround and FEC headroom for 180-byte packets.
+  // Reserve TDD turnaround and FEC headroom.
+  if (linkBitrateBps >= 300_000) return OPUS_PROFILES.opus48;
   if (linkBitrateBps >= 150_000) return OPUS_PROFILES.opus24;
   if (linkBitrateBps >= 55_000) return OPUS_PROFILES.opus12;
   return OPUS_PROFILES.opus6;
+}
+
+export function opusPacketDurationUs(packet: Uint8Array): number {
+  if (packet.length === 0) return 60000;
+  const toc = packet[0];
+  const cfg = toc >> 3;
+  let frameUs: number;
+  if (cfg < 12) {
+    frameUs = [10000, 20000, 40000, 60000][cfg & 3];
+  } else if (cfg < 16) {
+    frameUs = (cfg & 1) ? 20000 : 10000;
+  } else {
+    frameUs = [2500, 5000, 10000, 20000][cfg & 3];
+  }
+  const code = toc & 3;
+  const frames = code === 0 ? 1 : code < 3 ? 2 : (packet.length >= 2 ? (packet[1] & 0x3f) : 1);
+  return frameUs * Math.max(1, frames);
 }
 
 export class VoiceEngine {
@@ -443,7 +462,7 @@ export class VoiceEngine {
           timestamp: this.rxOpusTimestampUs,
           data: f,
         });
-        this.rxOpusTimestampUs += 60000;
+        this.rxOpusTimestampUs += opusPacketDurationUs(f);
         this.opusDecoder.decode(chunk);
       } catch {
         // Ignore malformed Opus packet

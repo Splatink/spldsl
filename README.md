@@ -32,9 +32,9 @@ The desktop simulator exercises baseband waveforms and clock drift. The separate
 
 ## Bandwidth Test & Audio Streaming
 - **Pico-to-Pico Wire Speedtest**: Connect to either Pico over USB Serial in the web app (`web/`). Once in **Showtime**, select **Start test** — the two Picos run a 12-second acknowledged transfer directly over the copper wire and report live wire goodput to the speed dial.
-- **Audio & Voice**: Powered by WebCodecs **Opus** (`Auto`, `Opus 6k`, `Opus 12k`, `Opus 24k`). Supports **Hold to talk**, **Open mic**, and **Pick audio file → Stream** to play any local `.mp3`/`.wav`/`.ogg`/`.m4a` file directly over the copper line.
+- **Audio & Voice**: Powered by WebCodecs **Opus** (`Auto`, `Opus 6k`, `Opus 12k`, `Opus 24k`, `Opus 48k`). Supports **Hold to talk**, **Open mic**, and **Pick audio file → Stream** to play any local `.mp3`/`.wav`/`.ogg`/`.m4a` file directly over the copper line.
 
-Auto selects 24 kbps at 150 kbps raw TX and above, 12 kbps at 55 kbps and above, and 6 kbps below that. The 24 kbps profile sends one 180-byte constant-rate packet every 60 ms. Frames up to 256 bytes use rate-1/2 FEC for extra protection. Larger frames use the negotiated profile’s coding rate. Raw link speed alone cannot guarantee continuous delivery, especially with traffic in both directions.
+Auto selects 48 kbps at 300 kbps raw TX and above, 24 kbps at 150 kbps and above, 12 kbps at 55 kbps and above, and 6 kbps below that. The 48 kbps profile sends 120-byte constant-rate packets every 20 ms (up to two coalesced per MAC burst), while the 24 kbps profile sends one 180-byte constant-rate packet every 60 ms. Frames up to 256 bytes use rate-1/2 FEC for extra protection. Larger frames use the negotiated profile’s coding rate. Raw link speed alone cannot guarantee continuous delivery, especially with traffic in both directions.
 
 ### Reading the line measurements
 

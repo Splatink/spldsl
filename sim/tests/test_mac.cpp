@@ -238,6 +238,25 @@ int main() {
         // Now pass all 4 verify exchanges -> Showtime!
         for (int i = 0; i < MacTdd::kVerifySteps; ++i) ex2();
         CHECK(m2.link_state() == LinkState::Showtime);
+
+        // Two 20 ms 48 kbps Opus frames (120 B each) coalesce into one Showtime burst (<= 256 B MAC frame).
+        uint8_t opus48_a[120], opus48_b[120];
+        std::fill_n(opus48_a, sizeof(opus48_a), uint8_t{0xA1});
+        std::fill_n(opus48_b, sizeof(opus48_b), uint8_t{0xB2});
+        m2.enqueue_voice(0x01, 1, opus48_a, sizeof(opus48_a));
+        m2.enqueue_voice(0x01, 2, opus48_b, sizeof(opus48_b));
+        t += 40000;
+        bool bl_v = false;
+        auto vf = m2.build_tx_frame(t, bl_v);
+        CHECK(bl_v && vf.size() <= 256);
+        size_t rx_voice_len = 0;
+        CHECK(s2.on_rx_frame(vf.data(), vf.size(), high_snr, t, {}, {},
+                             [&](uint8_t mode, uint8_t, const uint8_t* p, size_t len) {
+                                 CHECK(mode == 0x01);
+                                 rx_voice_len = len;
+                                 CHECK(len == 242 && p[0] == 120 && p[1] == 0xA1 && p[121] == 120 && p[122] == 0xB2);
+                             }));
+        CHECK(rx_voice_len == 242);
     }
 
     std::cout << "All MAC TDD-DMT unit tests passed!\n";

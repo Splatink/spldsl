@@ -248,15 +248,16 @@ def main(stream: bool, bitrate: int):
             raise AssertionError(f"Wire speedtest too low: {last['bps']} bit/s")
 
         if stream:
-            # Synthetic constant-rate packets matching 60 ms Opus frames.
+            # Synthetic constant-rate packets matching Opus frames (20 ms for 48k, 60 ms for 6/12/24k).
             with lock:
                 packets.clear()
-            frame_bytes = bitrate * 60 // 8
-            total_frames = 80
+            frame_ms = 20 if bitrate == 48 else 60
+            frame_bytes = bitrate * frame_ms // 8
+            total_frames = round(4800 / frame_ms)
             t0 = time.monotonic()
             for s in range(total_frames):
                 node_a.send(bytes([3, 1, s]) + bytes([s]) * frame_bytes)
-                time.sleep(max(0, t0 + (s + 1) * 0.06 - time.monotonic()))
+                time.sleep(max(0, t0 + (s + 1) * (frame_ms / 1000.0) - time.monotonic()))
             time.sleep(1.5)
             received = []
             with lock:
@@ -277,7 +278,10 @@ def main(stream: bool, bitrate: int):
                     pos += flen
             if len(received) != len(set(received)):
                 raise AssertionError("Duplicate Opus frames")
-            print(f"DMT Opus {bitrate}k stream delivered {len(received)}/{total_frames} frames (16.7 fps)", flush=True)
+            print(
+                f"DMT Opus {bitrate}k stream delivered {len(received)}/{total_frames} frames ({1000.0 / frame_ms:.1f} fps)",
+                flush=True,
+            )
             if len(received) < total_frames - 2:
                 raise AssertionError(f"Sustained Opus loss: {len(received)}/{total_frames}")
 
@@ -292,6 +296,6 @@ def main(stream: bool, bitrate: int):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stream", action="store_true", help="Test sustained Opus packet transport")
-    parser.add_argument("--bitrate", type=int, choices=[6, 12, 24], default=12, help="Stream rate in kbps")
+    parser.add_argument("--bitrate", type=int, choices=[6, 12, 24, 48], default=12, help="Stream rate in kbps")
     args = parser.parse_args()
     main(args.stream, args.bitrate)
