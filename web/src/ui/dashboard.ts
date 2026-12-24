@@ -1,206 +1,244 @@
+import { $, icon } from './elements';
 import type { StatsSnapshot } from '../protocol/codec';
+let current: StatsSnapshot | undefined, capture: StatsSnapshot | undefined;
+let zoom = false,
+  paused = false;
+const scale = $<HTMLSelectElement>('scale');
+function label(id: string, title: string, n: Parameters<typeof icon>[0]) {
+  const b = $(id);
+  b.title = title;
+  b.setAttribute('aria-label', title);
+  b.innerHTML = icon(n);
+}
+export function renderDashboard(stats?: StatsSnapshot) {
+  current = stats;
+  if (!stats) paused = false;
+  if (!paused) capture = stats;
+  $('pause').toggleAttribute('disabled', !stats);
+  $('vpp').textContent = capture ? (capture.signalVppMv / 1000).toFixed(3) + ' V' : '—';
+  $('bias').textContent = capture ? (capture.dcOffsetMv / 1000).toFixed(3) + ' V' : '—';
+  label('pause', paused ? 'Resume trace' : 'Pause trace', paused ? 'play' : 'pause');
+  draw();
+}
+const tabs = document.querySelectorAll<HTMLButtonElement>('nav button');
+tabs.forEach(
+  (b) =>
+    (b.onclick = () => {
+      tabs.forEach((n) => {
+        n.classList.toggle('selected', n === b);
+        $(n.dataset.page!).hidden = n !== b;
+        n.setAttribute('aria-current', n === b ? 'page' : 'false');
+      });
+      draw();
+    }),
+);
+new ResizeObserver(draw).observe($('volts'));
+document.fonts.ready.then(draw);
+$('pause').onclick = () => {
+  paused = !paused;
+  renderDashboard(current);
+};
+$('expand').onclick = () => {
+  zoom = !zoom;
+  document.body.classList.toggle('zoom', zoom);
+  label('expand', zoom ? 'Close expanded scope' : 'Expand scope', zoom ? 'close' : 'expand');
+  document.querySelectorAll<HTMLElement>('header,.summary,aside,#tones').forEach((e) => (e.inert = zoom));
+  draw();
+};
+document.addEventListener('keydown', (e) => {
+  if (zoom && e.key === 'Escape') $('expand').click();
+});
+$('scale').onchange = draw;
+for (let id of ['showSnr', 'showBits'])
+  $(id).onclick = () => {
+    let b = $(id),
+      other = $(id === 'showSnr' ? 'showBits' : 'showSnr');
+    if (other.ariaPressed === 'false') other.ariaPressed = 'true';
+    b.ariaPressed = b.ariaPressed === 'true' ? 'false' : 'true';
+    draw();
+  };
 
-// Recessed P31 Green Phosphor CRT Renderer for Mini-ADSL (TDD-DMT / OFDM).
-// Panes: Wire Voltage Oscilloscope, Per-Tone SNR (dB), and Per-Tone Bit-Loading (0/1/2/4/6 bits).
-export class SignalDashboard {
-  private scopeCtx: CanvasRenderingContext2D;
-  private snrCtx: CanvasRenderingContext2D;
-  private bitsCtx: CanvasRenderingContext2D;
-
-  constructor(
-    private scopeCanvas: HTMLCanvasElement,
-    private snrCanvas: HTMLCanvasElement,
-    private bitsCanvas: HTMLCanvasElement,
-  ) {
-    this.scopeCtx = scopeCanvas.getContext('2d')!;
-    this.snrCtx = snrCanvas.getContext('2d')!;
-    this.bitsCtx = bitsCanvas.getContext('2d')!;
-    this.clearAll();
-    window.addEventListener('resize', () => this.clearAll());
+const focus: Record<'volts' | 'bins', number | null> = { volts: null, bins: null };
+function draw() {
+  if ($('monitor').hidden) return;
+  plot('volts');
+  if (!zoom) plot('bins');
+}
+function plot(name: 'volts' | 'bins') {
+  let wave = name === 'volts',
+    wrap = $(name),
+    c = wrap.querySelector('canvas')!,
+    tip = wrap.querySelector('output')!,
+    w = c.clientWidth,
+    h = c.clientHeight;
+  if (!w || !h) return;
+  const d = window.devicePixelRatio || 1;
+  if (c.width !== Math.round(w * d) || c.height !== Math.round(h * d)) {
+    c.width = Math.round(w * d);
+    c.height = Math.round(h * d);
   }
-
-  private resizeCanvas(cv: HTMLCanvasElement): { w: number; h: number } {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const rect = cv.getBoundingClientRect();
-    const w = Math.max(180, Math.round(rect.width));
-    const h = Math.max(120, Math.round(rect.height));
-    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
-      cv.width = Math.round(w * dpr);
-      cv.height = Math.round(h * dpr);
-    }
-    const ctx = cv.getContext('2d')!;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { w, h };
-  }
-
-  clearAll(): void {
-    const s = this.resizeCanvas(this.scopeCanvas);
-    this.drawGraticule(this.scopeCtx, s.w, s.h, ['3.3 V', '1.65 V', '0.0 V']);
-
-    const sn = this.resizeCanvas(this.snrCanvas);
-    this.drawGraticule(this.snrCtx, sn.w, sn.h, ['40 dB', '20 dB', '0 dB']);
-
-    const b = this.resizeCanvas(this.bitsCanvas);
-    this.drawGraticule(this.bitsCtx, b.w, b.h, ['6b', '3b', '0b']);
-  }
-
-  render(stats: StatsSnapshot): void {
-    this.renderScope(stats.scope, stats.dcOffsetMv);
-    this.renderSnrPerTone(stats.snrPerTone);
-    this.renderBitsPerTone(stats.bitsPerTone);
-  }
-
-  private drawGraticule(ctx: CanvasRenderingContext2D, w: number, h: number, yLabels?: string[]): void {
-    ctx.fillStyle = '#0b1611';
-    ctx.fillRect(0, 0, w, h);
-
-    ctx.strokeStyle = 'rgba(62, 227, 143, 0.12)';
-    ctx.lineWidth = 1;
-    for (let i = 1; i < 8; i++) {
-      const x = Math.round((i / 8) * w) + 0.5;
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
-    }
-    for (let i = 1; i < 4; i++) {
-      const y = Math.round((i / 4) * h) + 0.5;
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-    }
-
-    ctx.strokeStyle = 'rgba(62, 227, 143, 0.22)';
-    const midY = Math.round(h * 0.5) + 0.5;
-    ctx.beginPath(); ctx.moveTo(0, midY); ctx.lineTo(w, midY); ctx.stroke();
-
-    if (yLabels && yLabels.length === 3) {
-      ctx.fillStyle = 'rgba(135, 198, 163, 0.72)';
-      ctx.font = '10px "IBM Plex Mono", monospace';
-      ctx.fillText(yLabels[0], 6, 12);
-      ctx.fillText(yLabels[1], 6, h * 0.5 - 4);
-      ctx.fillText(yLabels[2], 6, h - 5);
-    }
-  }
-
-  private renderScope(samples: Int8Array, dcOffsetMv: number): void {
-    const { w, h } = this.resizeCanvas(this.scopeCanvas);
-    const ctx = this.scopeCtx;
-    this.drawGraticule(ctx, w, h, ['3.3 V', '1.65 V', '0.0 V']);
-
-    const dcY = h - Math.max(0, Math.min(1, dcOffsetMv / 3300)) * h;
-    ctx.strokeStyle = 'rgba(244, 179, 80, 0.65)';
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath(); ctx.moveTo(0, dcY); ctx.lineTo(w, dcY); ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = '#f4b350';
-    ctx.font = '10px "IBM Plex Mono", monospace';
-    ctx.fillText(`DC ${(dcOffsetMv / 1000).toFixed(2)} V`, w - 76, Math.max(12, dcY - 5));
-
-    ctx.save();
-    ctx.strokeStyle = '#3ee38f';
-    ctx.lineWidth = 2;
-    ctx.shadowColor = 'rgba(62, 227, 143, 0.65)';
-    ctx.shadowBlur = 7;
+  let ctx = c.getContext('2d')!;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = '12px DM, monospace';
+  ctx.textBaseline = 'middle';
+  const small = w < 530,
+    x0 = wave ? 48 : 30,
+    x1 = w - (wave ? (small ? 23 : 30) : 25),
+    y0 = 10,
+    y1 = h - 29,
+    W = x1 - x0,
+    H = y1 - y0,
+    X = (t: number) => x0 + t * W,
+    Y = (t: number) => y1 - H * t;
+  const line = (x: number, y: number, r: number, s: number, color: string, lw = 1) => {
     ctx.beginPath();
-    for (let i = 0; i < samples.length; i++) {
-      const x = (i / (samples.length - 1)) * w;
-      const norm = (samples[i] + 128) / 255;
-      const y = h - norm * h;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
+    ctx.moveTo(x, y);
+    ctx.lineTo(r, s);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
     ctx.stroke();
-    ctx.restore();
+  };
+  const text = (
+    s: string | number,
+    x: number,
+    y: number,
+    align: CanvasTextAlign = 'center',
+    color = '#9eafc6',
+  ) => {
+    ctx.textAlign = align;
+    ctx.fillStyle = color;
+    ctx.fillText(String(s), x, y);
+  };
+  const count = +scale.value,
+    showS = $('showSnr').ariaPressed === 'true',
+    showB = $('showBits').ariaPressed === 'true';
+  const dbStep = Math.max(6, Math.ceil(Math.max(...(current?.snrPerTone ?? [])) / 6));
+  let nx = wave ? 8 : 32,
+    ny = wave ? 4 : 6;
+  for (let i = 0; i <= nx; i++) {
+    let x = X(i / nx);
+    line(x, y0, x, y1, wave || i % 4 === 0 ? '#2a384c' : '#1c293b');
+    if (wave) {
+      if (i < 8 && !small)
+        for (let k = 1; k < 5; k++) line(X((i + k / 5) / 8), y0, X((i + k / 5) / 8), y1, '#192637');
+      if (i % (small ? 4 : w < 710 ? 2 : 1) === 0) text(Math.round(((count - 1) * i) / nx), x, y1 + 19);
+    } else if (i < 32 && (i % (small ? 8 : 4) === 0 || i === 31)) text('T' + i, X((i + 0.5) / 32), y1 + 19);
   }
-
-  private renderSnrPerTone(snrPerTone: Float32Array): void {
-    const { w, h } = this.resizeCanvas(this.snrCanvas);
-    const ctx = this.snrCtx;
-    this.drawGraticule(ctx, w, h, ['40 dB', '20 dB', '0 dB']);
-
-    const plotH = h - 18;
-    const barW = w / snrPerTone.length;
-
-    // Nominal training thresholds include the 2 dB margin. Negotiated bits
-    // also depend on sounding history, verification backoff and hysteresis.
-    const trainingDb = { bpsk: 6, qpsk: 12, qam16: 19, qam64: 26 };
-    const drawThresh = (db: number, color: string) => {
-      const y = plotH - (db / 40) * plotH;
-      ctx.strokeStyle = color;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-      ctx.setLineDash([]);
-    };
-    drawThresh(trainingDb.qam64, 'rgba(56, 248, 200, 0.42)');
-    drawThresh(trainingDb.qam16, 'rgba(62, 227, 143, 0.35)');
-    drawThresh(trainingDb.qpsk, 'rgba(244, 179, 80, 0.30)');
-
-    for (let k = 0; k < snrPerTone.length; k++) {
-      const db = Math.min(40, Math.max(0, snrPerTone[k]));
-      const bh = (db / 40) * plotH;
-      const x = k * barW;
-      const isPilot = k === 8 || k === 24;
-      if (k < 2 || k > 29) {
-        ctx.fillStyle = 'rgba(135, 198, 163, 0.16)';
-      } else if (isPilot) {
-        ctx.fillStyle = 'rgba(96, 211, 255, 0.72)';
-      } else if (db >= trainingDb.qam64) {
-        ctx.fillStyle = 'rgba(56, 248, 200, 0.90)';
-      } else if (db >= trainingDb.qam16) {
-        ctx.fillStyle = 'rgba(62, 227, 143, 0.82)';
-      } else if (db >= trainingDb.qpsk) {
-        ctx.fillStyle = 'rgba(134, 239, 172, 0.72)';
-      } else if (db >= trainingDb.bpsk) {
-        ctx.fillStyle = 'rgba(244, 179, 80, 0.75)';
-      } else {
-        ctx.fillStyle = 'rgba(248, 113, 113, 0.45)';
-      }
-      ctx.fillRect(x + 1, plotH - bh, Math.max(2, barW - 2), bh);
-    }
-
-    ctx.fillStyle = 'rgba(135, 198, 163, 0.75)';
-    ctx.font = '10px "IBM Plex Mono", monospace';
-    for (const tone of [0, 8, 16, 24, 31]) {
-      const x = Math.min(w - 28, (tone / 31) * (w - 20) + 2);
-      ctx.fillText(`T${tone}`, x, h - 4);
+  for (let i = 0; i <= ny; i++) {
+    let y = Y(i / ny);
+    line(x0, y, x1, y, '#2a384c');
+    if (wave && i < ny)
+      for (let k = 1; k < 4; k++) line(x0, Y((i + k / 4) / ny), x1, Y((i + k / 4) / ny), '#1b2839');
+    if (wave) text(['0 V', '0.83', '1.65', '2.48', '3.3 V'][i], x0 - 10, y, 'right');
+    else {
+      if (showS) text(i * dbStep, x0 - 10, y, 'right', '#8dbbfa');
+      if (showB) text(i, x1 + 10, y, 'left', '#ffbe79');
     }
   }
-
-  private renderBitsPerTone(bitsPerTone: Uint8Array): void {
-    const { w, h } = this.resizeCanvas(this.bitsCanvas);
-    const ctx = this.bitsCtx;
-    this.drawGraticule(ctx, w, h, ['64QAM', '3b', 'OFF']);
-
-    const plotH = h - 18;
-    const barW = w / bitsPerTone.length;
-
-    for (let k = 0; k < bitsPerTone.length; k++) {
-      const bits = bitsPerTone[k];
-      const isPilot = k === 8 || k === 24;
-      const x = k * barW;
-
-      if (isPilot) {
-        const bh = (1 / 6) * plotH;
-        ctx.fillStyle = 'rgba(96, 211, 255, 0.65)';
-        ctx.fillRect(x + 1, plotH - bh, Math.max(2, barW - 2), bh);
-        continue;
-      }
-
-      if (bits === 0) continue;
-      const bh = (Math.min(6, bits) / 6) * plotH;
-      if (bits >= 6) {
-        ctx.fillStyle = '#38f8c8';
-      } else if (bits >= 4) {
-        ctx.fillStyle = '#3ee38f';
-      } else if (bits >= 2) {
-        ctx.fillStyle = '#86efac';
-      } else {
-        ctx.fillStyle = '#f4b350';
-      }
-      ctx.fillRect(x + 1, plotH - bh, Math.max(2, barW - 2), bh);
-    }
-
-    ctx.fillStyle = 'rgba(135, 198, 163, 0.75)';
-    ctx.font = '10px "IBM Plex Mono", monospace';
-    for (const khz of [0, 31, 62, 94, 125]) {
-      const x = Math.min(w - 34, (khz / 125) * (w - 26) + 2);
-      ctx.fillText(`${khz}k`, x, h - 4);
-    }
+  tip.hidden = true;
+  const data = wave ? capture : current;
+  if (!data) {
+    ctx.fillStyle = '#101a29d9';
+    ctx.fillRect(x0, y0, W, H);
+    text($('link').textContent || 'Offline', X(0.5), Y(0.5));
+    return;
   }
+  const t = focus[name] ?? 0;
+  let idx, px, py, desc;
+  if (wave) {
+    const a = Array.from(data.scope.slice(0, count), (v) => (1 + v / 127) * 1.65);
+    ctx.setLineDash([5, 5]);
+    line(x0, Y(data.dcOffsetMv / 3300), x1, Y(data.dcOffsetMv / 3300), '#9dabbf');
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    a.forEach((v, i) => ctx.lineTo(X(i / (a.length - 1)), Y(v / 3.3)));
+    ctx.lineWidth = 1.85;
+    ctx.strokeStyle = '#52f1cd';
+    ctx.lineJoin = 'round';
+    ctx.shadowColor = '#12e6b476';
+    ctx.shadowBlur = 6;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    idx = Math.round(t * (a.length - 1));
+    px = X(idx / (a.length - 1));
+    py = Y(a[idx] / 3.3);
+    desc = 'Sample ' + idx + '   ' + a[idx].toFixed(3) + ' V';
+  } else {
+    const sn = data.snrPerTone,
+      bits = data.bitsPerTone;
+    let bw = W / 32,
+      grad = ctx.createLinearGradient(0, y0, 0, y1);
+    grad.addColorStop(0, '#83bdff');
+    grad.addColorStop(1, '#4388ee');
+    if (showS)
+      sn.forEach((s, i) => {
+        if (s <= 0) return;
+        ctx.fillStyle = bits[i] ? grad : '#50647e';
+        ctx.beginPath();
+        ctx.roundRect(X((i + 0.1) / 32), Y(s / (6 * dbStep)), bw * 0.8, (H * s) / (6 * dbStep), [2, 2, 0, 0]);
+        ctx.fill();
+      });
+    if (showB) {
+      ctx.strokeStyle = '#ffb361';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      bits.forEach((v, i) => {
+        let x = X(i / 32),
+          y = Y(v / 6);
+        ctx.lineTo(x, y);
+        ctx.lineTo(x + bw, y);
+      });
+      ctx.stroke();
+      bits.forEach((v, i) => {
+        if (!v) return;
+        ctx.fillStyle = '#ffb361';
+        ctx.beginPath();
+        ctx.arc(X((i + 0.5) / 32), Y(v / 6), small ? 2 : 3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+    idx = Math.min(31, Math.floor(t * 32));
+    px = X((idx + 0.5) / 32);
+    py = Y(showS ? sn[idx] / (6 * dbStep) : bits[idx] / 6);
+    desc =
+      'T' +
+      idx +
+      ' · ' +
+      ((idx * 250) / 64).toFixed(2) +
+      ' kHz\n' +
+      sn[idx].toFixed(1) +
+      ' dB · ' +
+      (idx === 8 || idx === 24 ? 'Pilot' : bits[idx] + ' bits');
+  }
+  if (focus[name] !== null) {
+    line(px, y0, px, y1, '#ffffff90');
+    ctx.beginPath();
+    ctx.arc(px, py, 4, 0, Math.PI * 2);
+    ctx.fillStyle = 'white';
+    ctx.fill();
+    tip.textContent = desc;
+    tip.hidden = false;
+    tip.style.top = '12px';
+    tip.style.left =
+      Math.max(0, Math.min(w - tip.offsetWidth, px > w * 0.56 ? px - tip.offsetWidth - 12 : px + 12)) + 'px';
+  }
+  c.onpointermove = c.onpointerdown = (e) => {
+    focus[name] = Math.min(1, Math.max(0, (e.clientX - c.getBoundingClientRect().left - x0) / W));
+    plot(name);
+  };
+  c.onpointerleave = c.onblur = () => {
+    focus[name] = null;
+    plot(name);
+  };
+  c.onkeydown = (e) => {
+    if (e.key === 'Escape') return c.blur();
+    if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    e.preventDefault();
+    focus[name] = Math.min(
+      1,
+      Math.max(0, (focus[name] ?? 0.5) + (e.key === 'ArrowRight' ? 1 : -1) / (wave ? count - 1 : 32)),
+    );
+    plot(name);
+  };
 }

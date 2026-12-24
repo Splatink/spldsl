@@ -289,6 +289,13 @@ export class VoiceEngine {
     }, 20);
   }
 
+  removeFile(): void {
+    this.filePcm = null;
+    this.fileName = '';
+    this.fileOffset = 0;
+    this.stopFileStream();
+  }
+
   stopFileStream(): void {
     if (this.fileTimer !== null) {
       window.clearInterval(this.fileTimer);

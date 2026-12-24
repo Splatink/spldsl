@@ -22,7 +22,7 @@ const {
   encodeTextPacket,
 } = await loadModule('src/protocol/codec.ts');
 const { VoiceEngine, opusPacketDurationUs, selectOpusProfile } = await loadModule('src/audio/voice_engine.ts');
-const { nextDialLimit, speedTestLabel } = await loadModule('src/protocol/bandwidth.ts');
+const { formatTestSpeed, speedTestLabel } = await loadModule('src/protocol/bandwidth.ts');
 
 test('text limit counts UTF-8 bytes and preserves the sequence number', () => {
   const text = '😀'.repeat(16);
@@ -89,7 +89,7 @@ test('Pico-to-Pico wire speedtest control and progress report codec', () => {
     bps: 20800,
   });
   assert.equal(speedTestLabel(SpeedTestState.Running, true), 'Testing wire');
-  assert.equal(nextDialLimit(20800, 10000), 40000);
+  assert.equal(formatTestSpeed(report), '20.8 kbps');
 });
 
 const { slipEncode } = await loadModule('src/transport/web_serial.ts');

@@ -1,19 +1,19 @@
-import { TEST_MS, formatDialSpeed, nextDialLimit, speedTestLabel } from '../protocol/bandwidth';
+import { TEST_MS, speedTestLabel, formatTestSpeed } from '../protocol/bandwidth';
 import { SpeedTestState, encodeSpeedTestPacket, type SpeedTestReport } from '../protocol/codec';
 import type { ModemTransport } from '../transport/transport';
 
-const element = (id: string) => document.getElementById(id)!;
-const button = element('btn-test') as HTMLButtonElement;
-const status = element('test-status');
-const retrainButton = element('btn-retrain') as HTMLButtonElement | null;
-const chatControls = document.querySelectorAll<HTMLInputElement | HTMLButtonElement>('#chat-form input, #chat-form button');
+import { $, icon, log } from './elements';
+const button = $<HTMLButtonElement>('run');
+const status = $('teststate');
+const chatControls = document.querySelectorAll<HTMLInputElement | HTMLButtonElement>(
+  '#chat-form input,#chat-form button',
+);
+const chart = document.querySelector<SVGElement>('#spark')!;
 
-// Drives the Pico-to-Pico wire speedtest: browser only sends Start/Stop over BLE
-// and renders live wire-only goodput reported by the Pico (zero Bluetooth in data path).
 export class BandwidthPanel {
   private linked = false;
   private report?: SpeedTestReport;
-  private limit = 25000;
+  private samples: SpeedTestReport[] = [];
 
   constructor(private transport: () => ModemTransport | null) {
     button.addEventListener('click', () => {
@@ -22,8 +22,8 @@ export class BandwidthPanel {
       if (this.running) {
         void link.writeTx(encodeSpeedTestPacket(false));
       } else if (this.linked) {
-        this.limit = 25000;
         this.report = { state: SpeedTestState.Running, elapsedMs: 0, bytesAcked: 0, bps: 0 };
+        this.samples = [this.report];
         this.render();
         void link.writeTx(encodeSpeedTestPacket(true)).then((ok) => {
           if (!ok && this.running) {
@@ -44,7 +44,7 @@ export class BandwidthPanel {
     if (linked === this.linked) return;
     this.linked = linked;
     if (!linked && this.running) {
-      this.report = { ...(this.report!), state: SpeedTestState.LinkLost };
+      this.report = { ...this.report!, state: SpeedTestState.LinkLost };
     } else if (!linked) {
       this.report = undefined;
     }
@@ -52,33 +52,50 @@ export class BandwidthPanel {
   }
 
   onReport(report: SpeedTestReport): void {
-    if (report.state === SpeedTestState.Running && report.elapsedMs === 0) {
-      this.limit = 25000;
-    }
+    if (!this.linked) return;
+    const prev = this.samples.at(-1);
+    if (!this.running || !prev || report.elapsedMs < prev.elapsedMs) this.samples = [];
+    else if (report.elapsedMs === prev.elapsedMs) this.samples.pop();
+    this.samples.push(report);
     this.report = report;
     this.render();
   }
 
   private render(): void {
     const r = this.report;
-    const elapsed = r?.elapsedMs ?? 0;
-    const bps = r?.bps ?? 0;
-    this.limit = nextDialLimit(bps, this.limit);
-    const fraction = Math.min(1, bps / this.limit);
-
-    element('test-speed').textContent = formatDialSpeed(r);
-    element('test-max').textContent = String(this.limit);
-    element('test-fill').style.strokeDashoffset = String(100 * (1 - fraction));
-    element('test-needle').style.transform = `rotate(${180 * fraction}deg)`;
-    element('test-progress').style.width = `${Math.min(100, (100 * elapsed) / TEST_MS)}%`;
-    element('test-bytes').textContent = r ? `${r.bytesAcked} B` : '— B';
-    element('test-time').textContent = `${(elapsed / 1000).toFixed(1)} / ${TEST_MS / 1000} s`;
-
     const label = speedTestLabel(r?.state ?? SpeedTestState.Idle, this.linked);
-    if (status.textContent !== label) status.textContent = label;
-    button.disabled = !this.linked && !this.running;
-    button.textContent = this.running ? 'Stop test' : r ? 'Retest' : 'Start test';
-    if (retrainButton) retrainButton.disabled = !this.transport()?.isConnected || this.running;
-    chatControls.forEach(control => { control.disabled = this.running; });
+    status.textContent = label;
+    if (r) {
+      status.append(
+        ' · ' + (r.elapsedMs / 1000).toFixed(1) + ' s · ' + (r.bytesAcked / 1000).toFixed(1) + ' kB',
+      );
+    } else this.samples = [];
+    $('throughput').textContent = '—';
+    if (r) {
+      const unit = document.createElement('small');
+      unit.textContent = 'kbps';
+      $('throughput').replaceChildren((r.bps / 1000).toFixed(1) + ' ', unit);
+    }
+    const peak = Math.max(1, ...this.samples.map((sample) => sample.bps));
+    const path = this.samples
+      .map(
+        ({ elapsedMs, bps }, i) =>
+          (i ? 'L' : 'M') + 145 * Math.min(1, elapsedMs / TEST_MS) + ' ' + (51 - (48 * bps) / peak),
+      )
+      .join(' ');
+    chart.innerHTML = path
+      ? `<defs><linearGradient id="shade" x2="0" y2="1"><stop stop-color="#3976ff" stop-opacity=".24"/><stop offset="1" stop-color="#3976ff" stop-opacity=".01"/></linearGradient></defs><path fill="url(#shade)" d="${path} V54H0Z"/><path d="${path}" stroke="#366dff" stroke-width="2" fill="none" stroke-linejoin="round"/>`
+      : '';
+    button.disabled = !this.linked;
+    const action = this.running ? 'Stop test' : r ? 'Retest' : 'Run test';
+    if (button.textContent !== action) {
+      if (r)
+        log(
+          this.running ? 'Bandwidth test started' : 'Bandwidth test · ' + label + ' · ' + formatTestSpeed(r),
+        );
+      button.innerHTML = icon(this.running ? 'stop' : 'play') + action;
+    }
+    $<HTMLButtonElement>('train').disabled = !this.transport()?.isConnected || this.running;
+    chatControls.forEach((control) => (control.disabled = !this.linked || this.running));
   }
 }

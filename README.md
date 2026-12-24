@@ -24,17 +24,23 @@ Both boards need matching firmware. The transmitter interpolates each 250 kHz sa
 
 A 10,240-sample capture lasts 40.96 ms. The MAC reserves 400 samples for capture timing and fits a single frame to the remaining window using the current tone profile and FEC rate. A full 1024-byte frame can carry 1014 speed-test bytes. The Master waits for a reply after TX ends, using three times the measured RTT plus 25 ms, bounded to 65–100 ms by default. An active ADC capture defers retransmission.
 
-The base SNR thresholds for BPSK, QPSK, 16-QAM and 64-QAM are 4, 10, 17 and 24 dB respectively. Training adds 2 dB before any verification backoff. The dashboard shows those nominal training levels. Showtime upgrades require another 2.5 dB of headroom and downgrades allow a 1.5 dB dip. A single burst’s average SNR can differ from the filtered SNR of individual tones.
+The base SNR thresholds for BPSK, QPSK, 16-QAM and 64-QAM are 4, 10, 17 and 24 dB respectively. Training adds 2 dB before any verification backoff. Showtime upgrades require another 2.5 dB of headroom and downgrades allow a 1.5 dB dip. A single burst’s average SNR can differ from the filtered SNR of individual tones.
 
 Both receivers track per-tone SNR. Every 48 received data frames they check for changes with hysteresis. The Slave can request a change using two spare header bytes when there is no text ACK. The Master coordinates a robust BPSK exchange of both tables, also polling after three missing replies. A lost ACK causes the same exchange to repeat before data resumes. Voice stays best effort.
 
 The desktop simulator exercises baseband waveforms and clock drift. The separate transmitter test checks pulse density and error feedback across DMA chunk boundaries. Measure line SNR, TX stalls (`st`), demodulation time (`dmu`), and acknowledged goodput on the boards.
 
 ## Bandwidth Test & Audio Streaming
-- **Pico-to-Pico Wire Speedtest**: Connect to either Pico over USB Serial in the web app (`web/`). Once in **Showtime**, select **Start test** — the two Picos run a 12-second acknowledged transfer directly over the copper wire and report live wire goodput to the speed dial.
+- **Pico-to-Pico Wire Speedtest**: Connect to either Pico over USB Serial in the web app (`web/`). Once in **Showtime**, select **Run test** — the two Picos run a 12-second acknowledged transfer directly over the copper wire and report live wire goodput in the bandwidth graph.
 - **Audio & Voice**: Powered by WebCodecs **Opus** (`Auto`, `Opus 6k`, `Opus 12k`, `Opus 24k`, `Opus 48k`). Supports **Hold to talk**, **Open mic**, and **Pick audio file → Stream** to play any local `.mp3`/`.wav`/`.ogg`/`.m4a` file directly over the copper line.
 
 Auto selects 48 kbps at 300 kbps raw TX and above, 24 kbps at 150 kbps and above, 12 kbps at 55 kbps and above, and 6 kbps below that. The 48 kbps profile sends 120-byte constant-rate packets every 20 ms (up to two coalesced per MAC burst), while the 24 kbps profile sends one 180-byte constant-rate packet every 60 ms. Frames up to 256 bytes use rate-1/2 FEC for extra protection. Larger frames use the negotiated profile’s coding rate. Raw link speed alone cannot guarantee continuous delivery, especially with traffic in both directions.
+
+### Using the line monitor
+
+Run `npm ci` and `npm run dev` in `web/`, then open the localhost URL in Chrome or Edge. Select **Connect Pico** and choose the USB serial port. Measurements appear when the modem reaches **Showtime**.
+
+**Monitor** displays wire voltage and tone loading. The scope shows the first 16, 32 or 64 samples of each downsampled capture. The firmware does not report sample spacing, so the horizontal axis shows sample indices. Pause the trace to inspect a capture with the pointer or arrow keys. **Diagnostics** shows line and transport measurements. **Event log** records session events and exports them as CSV.
 
 ### Reading the line measurements
 

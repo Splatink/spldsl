@@ -14,60 +14,35 @@ import {
 import type { ModemTransport } from './transport/transport';
 import { WebSerialTransport } from './transport/web_serial';
 import { VoiceEngine, type CodecPreference } from './audio/voice_engine';
-import { SignalDashboard } from './ui/dashboard';
+import { $, log } from './ui/elements';
+import { renderMeasurements } from './ui/measurements';
 import { TelemetryDisplay } from './ui/telemetry';
 import { ThroughputMeter } from './ui/throughput';
 
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-
-const connDot = $('conn-dot');
-const deviceNameEl = $('device-name');
-const btnConnect = $<HTMLButtonElement>('btn-connect');
-const btnDisconnect = $<HTMLButtonElement>('btn-disconnect');
-const btnRetrain = $<HTMLButtonElement>('btn-retrain');
-
-const mLink = $('m-link');
-const mDmtProfile = $('m-dmt-profile');
-const mLiveRate = $('m-live-rate');
-const mRate = $('m-rate');
-const mSnr = $('m-snr');
-const mVpp = $('m-vpp');
-const mDc = $('m-dc');
-const mRc = $('m-rc');
-const mPpm = $('m-ppm');
-const mFec = $('m-fec');
-const mRtt = $('m-rtt');
-
-const snrHint = $('snr-hint');
-const bitsHint = $('bits-hint');
-const specFrames = $('spec-frames');
-
-const chatLog = $('chat-log');
-const chatEmpty = $('chat-empty');
+const deviceNameEl = $('name');
+const btnConnect = $<HTMLButtonElement>('connect');
+const btnDisconnect = $<HTMLButtonElement>('power');
+const btnRetrain = $<HTMLButtonElement>('train');
+const mLink = $('link');
+const mLiveRate = $('livePayload');
+const chatLog = $('chats');
+let connectedAt = 0;
 const chatForm = $<HTMLFormElement>('chat-form');
 const chatText = $<HTMLInputElement>('chat-text');
-const chatStatus = $('chat-status');
+const chatStatus = $('arq');
 
-const btnPtt = $<HTMLButtonElement>('btn-ptt');
-const btnOpenMic = $<HTMLButtonElement>('btn-open-mic');
-const audioFileInput = $<HTMLInputElement>('audio-file');
-const btnPickAudio = $<HTMLButtonElement>('btn-pick-audio');
-const btnPlayAudio = $<HTMLButtonElement>('btn-play-audio');
-const audioFileName = $('audio-file-name');
-const audioFileTime = $('audio-file-time');
-const audioFileProgress = $('audio-file-progress');
+const btnPtt = $<HTMLButtonElement>('ptt');
+const btnOpenMic = $<HTMLButtonElement>('mic');
+const audioFileInput = $<HTMLInputElement>('audiofile');
+const btnPickAudio = $<HTMLButtonElement>('filePick');
+const btnPlayAudio = $<HTMLButtonElement>('stream');
+const audioFileName = $('filename');
+const audioFileTime = $('filetime');
+const audioFileProgress = $<HTMLProgressElement>('progress');
 const micBar = $('mic-bar');
 const rxBar = $('rx-bar');
-const voiceBadge = $('voice-codec-badge');
+const voiceBadge = $('audioStatus');
 
-const dashboard = new SignalDashboard(
-  $<HTMLCanvasElement>('cv-scope'),
-  $<HTMLCanvasElement>('cv-snr'),
-  $<HTMLCanvasElement>('cv-bits'),
-);
-
-const speechEnabled = true;
-$('speech-panel').hidden = !speechEnabled;
 const voice = new VoiceEngine();
 const telemetry = new TelemetryDisplay();
 let linkState: number | undefined;
@@ -91,151 +66,78 @@ function renderLiveRate(): void {
   mLiveRate.title = `TX ${txKbps.toFixed(2)} kbps · RX ${rxKbps.toFixed(2)} kbps`;
 }
 
-function formatLinkSpeed(bps: number): string {
-  return bps > 0 ? `Raw ${(bps / 1000).toFixed(1)} kbps` : 'Raw — kbps';
-}
-
-function modLabel(maxBits: number): string {
-  if (maxBits >= 6) return '64-QAM';
-  if (maxBits >= 4) return '16-QAM';
-  if (maxBits >= 2) return 'QPSK';
-  if (maxBits >= 1) return 'BPSK';
-  return 'Standby';
-}
-
 window.setInterval(() => {
   if (transport?.isConnected) {
     renderLiveRate();
-    renderMeasurements();
+    const sec = Math.floor((performance.now() - connectedAt) / 1000);
+    $('uptime').textContent = [Math.floor(sec / 3600), Math.floor(sec / 60) % 60, sec % 60]
+      .map((n) => String(n).padStart(2, '0'))
+      .join(':');
+    const sample = telemetry.take();
+    if (sample) renderMeasurements(sample);
   }
 }, 1000);
 
 function setConnectedUi(connected: boolean, name: string): void {
-  connDot.classList.toggle('connected', connected);
-  deviceNameEl.textContent = connected ? name : 'Disconnected';
-  deviceNameEl.classList.toggle('live', connected);
-  btnConnect.disabled = connected;
-  chatEmpty.textContent = connected
-    ? 'No messages yet.'
-    : 'Connect a Pico over USB Serial to inspect the wire and send messages.';
+  if (connected) log('USB connected to ' + name);
+  else if (connectedAt) log('USB disconnected');
+  connectedAt = connected ? performance.now() : 0;
+  $('uptime').textContent = '00:00:00';
+  $('device').hidden = !connected;
+  deviceNameEl.textContent = name;
+  btnConnect.hidden = btnConnect.disabled = connected;
   btnDisconnect.disabled = !connected;
   btnRetrain.disabled = !connected;
-  btnOpenMic.disabled = btnPtt.disabled = btnPickAudio.disabled = !connected || !speechEnabled;
+  btnOpenMic.disabled = btnPtt.disabled = btnPickAudio.disabled = !connected;
   btnPlayAudio.disabled = !connected || !voice.loadedFileName;
   if (!connected) {
     for (const [seq, meta] of pendingMsgEls) meta.textContent = `Unconfirmed #${seq}`;
     pendingMsgEls.clear();
     pendingBytes.clear();
     bandwidth.setLink(false);
-    chatStatus.textContent = 'ARQ ready';
+    chatStatus.textContent = 'Offline';
     mLink.textContent = 'Offline';
-    mLink.className = 'state-chip';
-    mDmtProfile.textContent = 'Standby';
+    mLink.className = 'off';
     linkState = undefined;
     telemetry.reset();
     throughput.reset();
     renderLiveRate();
-    mRate.textContent = 'Raw — kbps';
-    clearMeasurements();
-    dashboard.clearAll();
+    renderMeasurements();
   }
 }
 
-function appendChat(text: string, mine: boolean, seq?: number): void {
-  if (chatEmpty) chatEmpty.style.display = 'none';
-  const el = document.createElement('div');
-  el.className = `msg ${mine ? 'me' : 'peer'}`;
-  const body = document.createElement('div');
+function appendChat(text: string, mine: boolean, seq?: number) {
+  const row = document.createElement('div'),
+    dir = document.createElement('span'),
+    body = document.createElement('div'),
+    meta = document.createElement('time');
+  row.className = 'message';
+  dir.textContent = mine ? 'TX' : 'RX';
+  if (!mine) dir.className = 'in';
   body.textContent = text;
-  const meta = document.createElement('div');
-  meta.className = 'meta';
-  const ts = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  meta.textContent = mine ? `${ts} — sending #${seq}` : `${ts} — received`;
-  el.append(body, meta);
-  chatLog.appendChild(el);
+  meta.textContent = new Date().toTimeString().slice(0, 5);
+  row.append(dir, body, meta);
+  chatLog.append(row);
   chatLog.scrollTop = chatLog.scrollHeight;
-  if (mine && seq !== undefined) pendingMsgEls.set(seq, meta);
+  if (mine && seq !== undefined) {
+    meta.textContent += '\nsending #' + seq;
+    pendingMsgEls.set(seq, meta);
+  } else log('Message received');
 }
 
-function clearMeasurements(): void {
-  for (const field of document.querySelectorAll<HTMLElement>('.telemetry-table .readout-value')) {
-    if (field !== mLiveRate) {
-      field.textContent = '—';
-      field.className = 'readout-value';
-    }
-  }
-  snrHint.textContent = 'Avg — dB';
-  bitsHint.textContent = 'Standby';
-  specFrames.textContent = '— sent, — received';
-}
-
-function updateStatsUi(s: StatsSnapshot): void {
-  const changed = linkState !== s.linkState;
+function updateStatsUi(s: StatsSnapshot) {
+  const linked = s.linkState === 3;
+  voice.setLinkBitrate(linked ? s.txBitrateBps || s.rxBitrateBps : 0);
+  if (linked) telemetry.push(s);
+  if (linkState === s.linkState) return;
   linkState = s.linkState;
-  voice.setLinkBitrate(s.linkState === 3 ? s.txBitrateBps || s.rxBitrateBps : 0);
-  if (s.linkState === 3) telemetry.push(s);
-  if (!changed) return;
-
-  bandwidth.setLink(s.linkState === 3);
-  if (s.linkState === 3) {
-    mLink.textContent = 'Showtime';
-    mLink.className = 'state-chip linked';
-  } else if (s.linkState === 2) {
-    mLink.textContent = 'Training';
-    mLink.className = 'state-chip searching';
-  } else if (s.linkState === 1) {
-    mLink.textContent = 'Dialing';
-    mLink.className = 'state-chip searching';
-  } else {
-    mLink.textContent = 'Offline';
-    mLink.className = 'state-chip';
-  }
-
-  if (s.linkState !== 3) {
-    telemetry.reset();
-    mDmtProfile.textContent = 'Standby';
-    mRate.textContent = formatLinkSpeed(0);
-    clearMeasurements();
-    dashboard.clearAll();
-    return;
-  }
-  // Show the first linked sample immediately.
-  renderMeasurements();
-}
-
-function renderMeasurements(): void {
-  const s = telemetry.take();
-  if (!s) return;
-  const profile = s.activeTones > 0 ? `${s.activeTones} tones · ${modLabel(s.maxModBits)}` : 'Standby';
-  mDmtProfile.textContent = profile;
-  snrHint.textContent = `Avg ${s.snrDb.toFixed(1)} dB`;
-  bitsHint.textContent = profile;
-
-  const linkBps = s.txBitrateBps || s.rxBitrateBps;
-  mRate.textContent = formatLinkSpeed(linkBps);
-  const reading = (value: number | null, digits: number, unit: string) =>
-    value !== null && Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : '—';
-  $('m-loss').textContent = reading(s.attenuationDb, 1, 'dB');
-  $('m-preamble').textContent = reading(s.preambleNoiseMv, 1, 'mV RMS');
-  $('m-noise').textContent = reading(s.noiseFloorDb, 1, 'dBFS');
-  const attempts = s.rxFramesTotal + s.crcErrorsTotal;
-  $('m-errors').textContent = reading(attempts ? 100 * s.crcErrorsTotal / attempts : null, 2, '%');
-  $('m-raw-tx').textContent = reading(s.txBitrateBps / 1000, 1, 'kbps');
-  $('m-raw-rx').textContent = reading(s.rxBitrateBps / 1000, 1, 'kbps');
-  $('m-tx-time').textContent = reading(s.txDurationUs === null ? null : s.txDurationUs / 1000, 2, 'ms');
-  $('m-demod').textContent = reading(s.demodUs === null ? null : s.demodUs / 1000, 2, 'ms');
-  mSnr.textContent = `${s.snrDb.toFixed(1)} dB`;
-  mSnr.className = `readout-value ${s.snrDb >= 16 ? 'good' : s.snrDb >= 8 ? 'warn' : 'poor'}`;
-
-  mVpp.textContent = `${s.signalVppMv.toFixed(0)} mV`;
-  mDc.textContent = `${s.dcOffsetMv.toFixed(0)} mV`;
-  mRc.textContent = `${s.rcRiseTimeUs.toFixed(0)} µs`;
-  mPpm.textContent = `${s.clockDriftPpm.toFixed(0)} ppm`;
-  mFec.textContent = `${s.fecCorrectedTotal} / ${s.crcErrorsTotal}`;
-  mRtt.textContent = `${s.rttMs.toFixed(0)} ms`;
-  specFrames.textContent = `${s.txFramesTotal} sent, ${s.rxFramesTotal} received`;
-
-  dashboard.render(s);
+  bandwidth.setLink(linked);
+  mLink.textContent = ['Offline', 'Dialing', 'Training', 'Showtime'][linkState] ?? 'Unknown';
+  mLink.className = linked ? '' : linkState ? 'wait' : 'off';
+  chatStatus.textContent = linked ? 'ARQ ready' : 'Waiting for link';
+  log('Link · ' + mLink.textContent);
+  if (!linked) telemetry.reset();
+  renderMeasurements(telemetry.take());
 }
 
 setConnectedUi(false, '');
@@ -270,11 +172,13 @@ btnConnect.addEventListener('click', async () => {
         if (!meta) return;
         throughput.recordTx(pendingBytes.get(seq) ?? 0);
         pendingBytes.delete(seq);
-        meta.textContent = meta.textContent?.replace(`sending #${seq}`, `delivered #${seq}`) ?? `delivered #${seq}`;
+        meta.textContent =
+          meta.textContent?.replace(`sending #${seq}`, `delivered #${seq}`) ?? `delivered #${seq}`;
         meta.classList.add('acked');
         pendingMsgEls.delete(seq);
         chatStatus.textContent = `Delivered #${seq}`;
-      } else if (speechEnabled && type === BleMsgType.Voice) {
+        log('Message acknowledged #' + seq);
+      } else if (type === BleMsgType.Voice) {
         const payload = raw.subarray(3);
         throughput.recordRx(payload.length);
         voice.onRxVoiceFrame(raw[1] as VoiceCodecMode, payload);
@@ -288,8 +192,8 @@ btnConnect.addEventListener('click', async () => {
       setConnectedUi(false, '');
     };
 
-    if (speechEnabled) await Promise.all([serial.connect(), voice.preparePlayback().catch(() => undefined)]);
-    else await serial.connect();
+    await Promise.all([serial.connect(), voice.preparePlayback().catch(() => undefined)]);
+
     if (!serial.isConnected) throw new Error('USB Serial disconnected during setup');
     transport = serial;
     setConnectedUi(true, serial.deviceName);
@@ -314,14 +218,16 @@ btnDisconnect.addEventListener('click', async () => {
 
 btnRetrain.addEventListener('click', () => {
   if (!transport?.isConnected || bandwidth.running) return;
-  void transport.writeTx(encodeRetrainPacket());
+  void transport
+    .writeTx(encodeRetrainPacket())
+    .then((ok) => log(ok ? 'Retrain requested' : 'Retrain failed'));
 });
 
 // ARQ text messaging
 chatForm.addEventListener('submit', (ev) => {
   ev.preventDefault();
   const msg = chatText.value.trim();
-  if (!msg || bandwidth.running || !transport?.isConnected) return;
+  if (linkState !== 3 || !msg || bandwidth.running || !transport?.isConnected) return;
   const seq = textSeq;
   let pkt: Uint8Array;
   try {
@@ -350,7 +256,7 @@ chatForm.addEventListener('submit', (ev) => {
 
 // Voice & Audio file streaming controls
 voice.onTxVoiceFrame = (codecMode, seq, data) => {
-  if (!speechEnabled || !transport?.isConnected) return;
+  if (!transport?.isConnected) return;
   void transport.writeTx(encodeVoicePacket(codecMode, seq, data)).then((sent) => {
     if (sent) throughput.recordTx(data.length);
   });
@@ -358,13 +264,13 @@ voice.onTxVoiceFrame = (codecMode, seq, data) => {
 
 let rxDecayTimer: number | null = null;
 voice.onMeterUpdate = (mic, rx, label) => {
-  if (mic >= 0) micBar.style.width = `${Math.round(mic * 100)}%`;
+  if (mic >= 0) micBar.style.setProperty('--level', `${Math.round(mic * 100)}%`);
   if (rx >= 0) {
-    rxBar.style.width = `${Math.round(rx * 100)}%`;
+    rxBar.style.setProperty('--level', `${Math.round(rx * 100)}%`);
     if (rxDecayTimer !== null) window.clearTimeout(rxDecayTimer);
     if (rx > 0) {
       rxDecayTimer = window.setTimeout(() => {
-        rxBar.style.width = '0%';
+        rxBar.style.setProperty('--level', '0%');
         rxDecayTimer = null;
       }, 250);
     }
@@ -375,20 +281,16 @@ voice.onMeterUpdate = (mic, rx, label) => {
 voice.onFileProgress = (playing, currentSec, durationSec, name) => {
   audioFileName.textContent = name || 'No file loaded';
   audioFileTime.textContent = `${formatClock(currentSec)} / ${formatClock(durationSec)}`;
-  const pct = durationSec > 0 ? Math.min(100, (currentSec / durationSec) * 100) : 0;
-  audioFileProgress.style.width = `${pct.toFixed(1)}%`;
+  document.querySelector<HTMLElement>('.filebox')!.hidden = audioFileProgress.hidden = !name;
+  audioFileProgress.value = durationSec ? currentSec / durationSec : 0;
   btnPlayAudio.textContent = playing ? 'Stop' : 'Stream';
   btnPlayAudio.classList.toggle('active-call', playing);
   btnPlayAudio.disabled = !transport?.isConnected || !name;
 };
 
-document.querySelectorAll<HTMLButtonElement>('#codec-control .switch-opt').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('#codec-control .switch-opt').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    voice.setCodecPreference(btn.dataset.codec as CodecPreference);
-  });
-});
+const codec = $<HTMLSelectElement>('codec');
+codec.onchange = () => voice.setCodecPreference(codec.value as CodecPreference);
+$('remove').onclick = () => voice.removeFile();
 
 btnPickAudio.addEventListener('click', () => audioFileInput.click());
 audioFileInput.addEventListener('change', async () => {
@@ -422,32 +324,31 @@ let openMicActive = false;
 function resetVoiceUi(): void {
   openMicActive = false;
   btnOpenMic.textContent = 'Open mic';
-  btnOpenMic.classList.remove('active-call');
-  btnPtt.classList.remove('active-ptt');
-  micBar.style.width = '0%';
-  rxBar.style.width = '0%';
+  btnOpenMic.ariaPressed = 'false';
+  btnPtt.classList.remove('active');
+  micBar.style.setProperty('--level', '0%');
+  rxBar.style.setProperty('--level', '0%');
   btnPlayAudio.textContent = 'Stream';
   btnPlayAudio.classList.remove('active-call');
 }
 
 btnOpenMic.addEventListener('click', async () => {
-  if (!speechEnabled) return;
   openMicActive = !openMicActive;
   try {
     await voice.setCallOpen(openMicActive);
     btnOpenMic.textContent = openMicActive ? 'Mic open' : 'Open mic';
-    btnOpenMic.classList.toggle('active-call', openMicActive);
+    btnOpenMic.ariaPressed = String(openMicActive);
   } catch (err) {
     openMicActive = false;
     btnOpenMic.textContent = 'Open mic';
-    btnOpenMic.classList.remove('active-call');
+    btnOpenMic.ariaPressed = 'false';
     alert(`Microphone error: ${(err as Error).message}`);
   }
 });
 
 const startPtt = async () => {
-  if (!speechEnabled) return;
-  btnPtt.classList.add('active-ptt');
+  if (btnPtt.disabled || !transport?.isConnected) return;
+  btnPtt.classList.add('active');
   try {
     await voice.setPttHeld(true);
   } catch (err) {
@@ -455,9 +356,23 @@ const startPtt = async () => {
     alert(`Microphone error: ${(err as Error).message}`);
   }
 };
-const stopPtt = () => { void voice.setPttHeld(false); btnPtt.classList.remove('active-ptt'); };
+const stopPtt = () => {
+  void voice.setPttHeld(false);
+  btnPtt.classList.remove('active');
+};
 btnPtt.addEventListener('pointerdown', startPtt);
 btnPtt.addEventListener('pointerup', stopPtt);
 btnPtt.addEventListener('pointerleave', stopPtt);
 btnPtt.addEventListener('pointercancel', stopPtt);
 window.addEventListener('blur', stopPtt);
+
+btnPtt.onkeydown = (e) => {
+  if ([' ', 'Enter'].includes(e.key)) {
+    e.preventDefault();
+    if (!e.repeat) void startPtt();
+  }
+};
+btnPtt.onkeyup = (e) => {
+  if ([' ', 'Enter'].includes(e.key)) stopPtt();
+};
+btnPtt.onblur = stopPtt;
