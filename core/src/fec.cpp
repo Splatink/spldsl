@@ -16,37 +16,13 @@ constexpr size_t kTailBits = 4;
 constexpr size_t kNumStates = 16; // 2^(K-1)
 constexpr size_t kInterleaveCols = 16;
 
-inline uint8_t parity5(uint8_t x) {
-    x ^= x >> 4;
-    x ^= x >> 2;
-    x ^= x >> 1;
-    return x & 1u;
-}
+static constexpr uint8_t SPLDSL_RAM_DATA("fec_sym_lut") kSymLut[32] = {
+    0, 3, 2, 1, 3, 0, 1, 2, 1, 2, 3, 0, 2, 1, 0, 3,
+    3, 0, 1, 2, 0, 3, 2, 1, 2, 1, 0, 3, 1, 2, 3, 0,
+};
 
 const uint8_t* sym_lut() {
-    static uint8_t lut[32];
-    static bool init = false;
-    if (!init) {
-        for (uint8_t reg = 0; reg < 32; ++reg) {
-            lut[reg] = static_cast<uint8_t>((parity5(reg & kPoly0) << 1) | parity5(reg & kPoly1));
-        }
-        init = true;
-    }
-    return lut;
-}
-
-std::vector<uint8_t> interleave(const std::vector<uint8_t>& in) {
-    const size_t n = in.size();
-    const size_t rows = (n + kInterleaveCols - 1) / kInterleaveCols;
-    std::vector<uint8_t> out;
-    out.reserve(n);
-    for (size_t c = 0; c < kInterleaveCols; ++c) {
-        for (size_t r = 0; r < rows; ++r) {
-            size_t idx = r * kInterleaveCols + c;
-            if (idx < n) out.push_back(in[idx]);
-        }
-    }
-    return out;
+    return kSymLut;
 }
 
 std::vector<uint8_t> deinterleave(const uint8_t* in, size_t n) {
@@ -64,38 +40,101 @@ std::vector<uint8_t> deinterleave(const uint8_t* in, size_t n) {
     return out;
 }
 
+static inline void init_interleave_col_pos(size_t n, size_t col_pos[kInterleaveCols]) {
+    const size_t full_rows = n / kInterleaveCols;
+    const size_t rem = n - full_rows * kInterleaveCols;
+    size_t offset = 0;
+    for (size_t c = 0; c < kInterleaveCols; ++c) {
+        col_pos[c] = offset;
+        offset += full_rows + (c < rem ? 1u : 0u);
+    }
+}
+
+// Unrolled radix-2 butterfly K=5 (0x17, 0x1D) soft Viterbi trellis in SRAM.
+// Eliminates all branch-metric & LUT memory lookups by exploiting butterfly symmetry:
+// for each pair (lo, lo+8) -> (2*lo, 2*lo+1), branch metrics are simply +m and -m
+// where m is one of {+d_add, -d_add, +d_sub, -d_sub}.
 static void SPLDSL_RAM_FUNC(viterbi_trellis_soft)(const int8_t* deint_ptr, size_t steps,
-                                                  const uint8_t* lut_ptr, uint16_t* prev_hi_ptr) {
+                                                  uint16_t* prev_hi_ptr) {
     constexpr int32_t kInf = 0x3FFFFFFF;
     int32_t metrics[2][kNumStates];
     auto* pm = metrics[0];
     auto* next_pm = metrics[1];
-    for (size_t s = 0; s < kNumStates; ++s) pm[s] = kInf;
     pm[0] = 0;
+    for (size_t s = 1; s < kNumStates; ++s) pm[s] = kInf;
 
     for (size_t t = 0; t < steps; ++t) {
         const int32_t s0 = deint_ptr[t * 2];
         const int32_t s1 = deint_ptr[t * 2 + 1];
-        const int32_t bm[4] = {
-            (127 + s0) + (127 + s1),
-            (127 + s0) + (127 - s1),
-            (127 - s0) + (127 + s1),
-            (127 - s0) + (127 - s1),
-        };
-        uint16_t bits = 0;
+        const int32_t d_add = s0 + s1;
+        const int32_t d_sub = s0 - s1;
+        uint32_t bits = 0;
 
-        // The two predecessors differ in the high bit, which flips both
-        // polynomial outputs. Each destination is written exactly once.
-        for (size_t ns = 0; ns < kNumStates; ++ns) {
-            const size_t lo = ns >> 1;
-            const uint8_t sym = lut_ptr[ns];
-            const int32_t cost_lo = pm[lo] + bm[sym];
-            const int32_t cost_hi = pm[lo + 8] + bm[sym ^ 3u];
-            if (cost_hi < cost_lo) bits |= static_cast<uint16_t>(1u << ns);
-            next_pm[ns] = std::min(cost_lo, cost_hi);
-        }
-        prev_hi_ptr[t] = bits;
+#define VITERBI_BFLY(LO, M)                                                        \
+    do {                                                                           \
+        const int32_t a = pm[(LO)];                                                \
+        const int32_t b = pm[(LO) + 8];                                            \
+        const int32_t m = (M);                                                     \
+        const int32_t c00 = a + m;                                                 \
+        const int32_t c10 = b - m;                                                 \
+        if (c10 < c00) {                                                           \
+            next_pm[(LO) * 2] = c10;                                               \
+            bits |= (1u << ((LO) * 2));                                            \
+        } else {                                                                   \
+            next_pm[(LO) * 2] = c00;                                               \
+        }                                                                          \
+        const int32_t c01 = a - m;                                                 \
+        const int32_t c11 = b + m;                                                 \
+        if (c11 < c01) {                                                           \
+            next_pm[(LO) * 2 + 1] = c11;                                           \
+            bits |= (1u << ((LO) * 2 + 1));                                        \
+        } else {                                                                   \
+            next_pm[(LO) * 2 + 1] = c01;                                           \
+        }                                                                          \
+    } while (0)
+
+        VITERBI_BFLY(0,  d_add);
+        VITERBI_BFLY(1, -d_sub);
+        VITERBI_BFLY(2, -d_add);
+        VITERBI_BFLY(3,  d_sub);
+        VITERBI_BFLY(4,  d_sub);
+        VITERBI_BFLY(5, -d_add);
+        VITERBI_BFLY(6, -d_sub);
+        VITERBI_BFLY(7,  d_add);
+
+#undef VITERBI_BFLY
+
+        prev_hi_ptr[t] = static_cast<uint16_t>(bits);
         std::swap(pm, next_pm);
+    }
+}
+
+static void SPLDSL_RAM_FUNC(fec_encode_interleaved_impl)(const uint8_t* bytes, size_t len,
+                                                         uint8_t* out, size_t out_len,
+                                                         size_t period, uint8_t c0_mask, uint8_t c1_mask) {
+    size_t col_pos[kInterleaveCols];
+    init_interleave_col_pos(out_len, col_pos);
+
+    uint8_t state = 0;
+    size_t p = 0;
+    size_t col = 0;
+    const size_t data_bits = len * 8;
+    const size_t total_in_bits = data_bits + kTailBits;
+
+    for (size_t i = 0; i < total_in_bits; ++i) {
+        uint8_t bit = (i < data_bits) ? static_cast<uint8_t>((bytes[i >> 3] >> (7 - (i & 7))) & 1u) : 0u;
+        uint8_t reg = static_cast<uint8_t>(((state << 1) | bit) & 0x1Fu);
+        uint8_t sym = kSymLut[reg];
+        if ((c0_mask >> p) & 1u) {
+            out[col_pos[col]++] = static_cast<uint8_t>((sym >> 1) & 1u);
+            col = (col + 1u) & (kInterleaveCols - 1u);
+        }
+        if ((c1_mask >> p) & 1u) {
+            out[col_pos[col]++] = static_cast<uint8_t>(sym & 1u);
+            col = (col + 1u) & (kInterleaveCols - 1u);
+        }
+        if (++p == period) p = 0;
+        state = reg & 0x0Fu;
     }
 }
 
@@ -159,30 +198,12 @@ size_t fec_coded_bit_count(size_t num_bytes, FecRate rate) {
 }
 
 std::vector<uint8_t> fec_encode_bits(const uint8_t* bytes, size_t len, FecRate rate) {
-    const size_t total_in_bits = len * 8 + kTailBits;
+    const size_t out_len = fec_coded_bit_count(len, rate);
     const auto spec = puncture_spec(rate);
-    std::vector<uint8_t> coded;
-    coded.reserve(fec_coded_bit_count(len, rate));
-
-    const uint8_t* lut = sym_lut();
-    uint8_t state = 0;
-    size_t p = 0;
-    for (size_t i = 0; i < total_in_bits; ++i) {
-        uint8_t bit = 0;
-        if (i < len * 8) {
-            bit = (bytes[i / 8] >> (7 - (i % 8))) & 1u;
-        }
-        uint8_t reg = static_cast<uint8_t>(((state << 1) | bit) & 0x1Fu);
-        uint8_t sym = lut[reg];
-        uint8_t c0 = (sym >> 1) & 1u;
-        uint8_t c1 = sym & 1u;
-        if ((spec.c0_mask >> p) & 1u) coded.push_back(c0);
-        if ((spec.c1_mask >> p) & 1u) coded.push_back(c1);
-        if (++p == spec.period) p = 0;
-        state = reg & 0x0Fu;
-    }
-
-    return interleave(coded);
+    std::vector<uint8_t> out(out_len);
+    fec_encode_interleaved_impl(bytes, len, out.data(), out_len,
+                                spec.period, spec.c0_mask, spec.c1_mask);
+    return out;
 }
 
 std::vector<uint8_t> fec_decode_bits(const uint8_t* coded_bits, size_t num_coded_bits,
@@ -265,67 +286,69 @@ std::vector<uint8_t> SPLDSL_RAM_FUNC(fec_decode_soft)(const int8_t* soft_bits, s
         return {};
     }
 
-    // De-interleave the transmitted coded LLRs.
-    const size_t rows = (tx_coded + kInterleaveCols - 1) / kInterleaveCols;
-    std::vector<int8_t> deint_tx(tx_coded, 0);
-    size_t pos = 0;
-    for (size_t c = 0; c < kInterleaveCols; ++c) {
-        for (size_t r = 0; r < rows; ++r) {
-            size_t idx = r * kInterleaveCols + c;
-            if (idx < tx_coded && pos < tx_coded) {
-                deint_tx[idx] = soft_bits[pos++];
-            }
-        }
-    }
+    // Fused de-interleave + depuncture directly into full 2*total_steps LLR stream
+    // (0 = neutral erasure for punctured bits). Eliminates intermediate buffer & copy.
+    size_t col_pos[kInterleaveCols];
+    init_interleave_col_pos(tx_coded, col_pos);
 
-    // Depuncture into full 2*total_steps LLR stream (0 = neutral erasure for punctured bits).
-    std::vector<int8_t> deint;
+    std::vector<int8_t> deint(total_steps * 2);
+    int8_t* deint_ptr = deint.data();
+    size_t col = 0;
     if (rate == FecRate::R1_2) {
-        deint.swap(deint_tx);
+        for (size_t i = 0; i < total_steps * 2; ++i) {
+            deint_ptr[i] = soft_bits[col_pos[col]++];
+            col = (col + 1u) & (kInterleaveCols - 1u);
+        }
     } else {
         const auto spec = puncture_spec(rate);
-        deint.assign(total_steps * 2, 0);
-        size_t rp = 0;
         size_t p = 0;
         for (size_t i = 0; i < total_steps; ++i) {
-            if ((spec.c0_mask >> p) & 1u) deint[i * 2] = deint_tx[rp++];
-            if ((spec.c1_mask >> p) & 1u) deint[i * 2 + 1] = deint_tx[rp++];
+            if ((spec.c0_mask >> p) & 1u) {
+                deint_ptr[i * 2] = soft_bits[col_pos[col]++];
+                col = (col + 1u) & (kInterleaveCols - 1u);
+            } else {
+                deint_ptr[i * 2] = 0;
+            }
+            if ((spec.c1_mask >> p) & 1u) {
+                deint_ptr[i * 2 + 1] = soft_bits[col_pos[col]++];
+                col = (col + 1u) & (kInterleaveCols - 1u);
+            } else {
+                deint_ptr[i * 2 + 1] = 0;
+            }
             if (++p == spec.period) p = 0;
         }
     }
 
-    const uint8_t* lut = sym_lut();
-    std::vector<uint16_t> prev_hi_bit(total_steps, 0);
-    viterbi_trellis_soft(deint.data(), total_steps, lut, prev_hi_bit.data());
+    std::vector<uint16_t> prev_hi_bit(total_steps);
+    uint16_t* prev_hi_ptr = prev_hi_bit.data();
+    viterbi_trellis_soft(deint_ptr, total_steps, prev_hi_ptr);
 
+    // Reverse traceback: pack output bytes directly and optionally count corrected hard bits
+    // using reg = (hi << 4) | cur (zero intermediate decoded_bits vector, zero re-encode pass).
+    std::vector<uint8_t> out(expected_bytes, 0);
+    uint8_t* out_ptr = out.data();
     uint8_t cur = 0;
-    std::vector<uint8_t> decoded_bits(total_steps, 0);
+    uint32_t errs = 0;
+    const size_t data_bits = expected_bytes * 8;
+    const bool count_errs = (out_corrected_bits != nullptr);
+
     for (size_t t = total_steps; t > 0; --t) {
-        size_t idx = t - 1;
-        decoded_bits[idx] = cur & 1u;
-        uint8_t hi = static_cast<uint8_t>((prev_hi_bit[idx] >> cur) & 1u);
+        const size_t idx = t - 1;
+        const uint8_t hi = static_cast<uint8_t>((prev_hi_ptr[idx] >> cur) & 1u);
+        if (count_errs) {
+            const uint8_t sym = kSymLut[(hi << 4) | cur];
+            const int8_t l0 = deint_ptr[idx * 2];
+            const int8_t l1 = deint_ptr[idx * 2 + 1];
+            if (l0 != 0 && ((l0 > 0 ? 1u : 0u) != ((sym >> 1) & 1u))) ++errs;
+            if (l1 != 0 && ((l1 > 0 ? 1u : 0u) != (sym & 1u))) ++errs;
+        }
+        if (idx < data_bits && (cur & 1u)) {
+            out_ptr[idx >> 3] |= static_cast<uint8_t>(1u << (7 - (idx & 7)));
+        }
         cur = static_cast<uint8_t>((cur >> 1) | (hi << 3));
     }
 
-    if (out_corrected_bits) {
-        uint32_t errs = 0;
-        uint8_t st = 0;
-        for (size_t t = 0; t < total_steps; ++t) {
-            uint8_t reg = static_cast<uint8_t>(((st << 1) | decoded_bits[t]) & 0x1Fu);
-            uint8_t sym = lut[reg];
-            if (deint[t * 2] != 0 && (deint[t * 2] > 0 ? 1u : 0u) != ((sym >> 1) & 1u)) ++errs;
-            if (deint[t * 2 + 1] != 0 && (deint[t * 2 + 1] > 0 ? 1u : 0u) != (sym & 1u)) ++errs;
-            st = reg & 0x0Fu;
-        }
-        *out_corrected_bits = errs;
-    }
-
-    std::vector<uint8_t> out(expected_bytes, 0);
-    for (size_t i = 0; i < expected_bytes * 8; ++i) {
-        if (decoded_bits[i]) {
-            out[i / 8] |= static_cast<uint8_t>(1u << (7 - (i % 8)));
-        }
-    }
+    if (out_corrected_bits) *out_corrected_bits = errs;
     return out;
 }
 

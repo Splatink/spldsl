@@ -227,10 +227,12 @@ int main() {
     uint64_t last_log_us = 0;
 
     while (true) {
+        bool did_work = false;
         // 1. Read incoming SLIP frames from Web Serial / host over USB CDC.
         for (int n = 0; n < 64; ++n) {
             int ch = getchar_timeout_us(0);
             if (ch == PICO_ERROR_TIMEOUT) break;
+            did_work = true;
             uint8_t b = static_cast<uint8_t>(ch);
             if (b == kSlipEnd) {
                 if (rx_slip_len >= 2 && rx_slip_buf[0] == kChanTx) {
@@ -252,12 +254,14 @@ int main() {
         // 2. Forward Core 1 decoded RX packets -> USB CDC SLIP channel 0x01.
         size_t len = 0;
         while (g_c1_to_c0_rx.pop(pkt_buf, sizeof(pkt_buf), len)) {
+            did_work = true;
             slip_send_frame(kChanRx, pkt_buf, len);
         }
 
         // 3. Forward Core 1 telemetry snapshot -> USB CDC SLIP channel 0x02.
         size_t stats_len = 0;
         if (g_c1_to_c0_stats.consume(stats_raw, sizeof(stats_raw), stats_len, latest_stats, last_stats_seq)) {
+            did_work = true;
             slip_send_frame(kChanStats, stats_raw, stats_len);
         }
 
@@ -267,6 +271,7 @@ int main() {
 
         if (now - last_log_us >= 1000000) {
             last_log_us = now;
+            did_work = true;
             static char log_line[256];
             int snr_x10 = static_cast<int>(latest_stats.snr_db * 10.0f);
             int n = std::snprintf(
@@ -287,7 +292,10 @@ int main() {
                 slip_send_frame(kChanLog, reinterpret_cast<const uint8_t*>(log_line), static_cast<size_t>(n));
             }
         }
-        tight_loop_contents();
+        // Yield briefly when idle so Core 0 does not contend with Core 1 on the shared QSPI Flash XIP cache.
+        if (!did_work) {
+            sleep_us(200);
+        }
     }
     return 0;
 }
