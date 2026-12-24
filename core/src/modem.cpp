@@ -144,17 +144,14 @@ size_t Modem::transmit_burst() {
     bool use_bitload = false;
     std::vector<uint8_t> mac_frame = mac_.build_tx_frame(now_us, use_bitload);
 
-    std::vector<int16_t> waveform = PhyDmt::modulate(
-        mac_frame.data(), mac_frame.size(), mac_.tx_bits_per_tone(), use_bitload);
-
-    if (waveform.empty()) return 0;
-    bool sent = line_hal_.transmit_analog(waveform.data(), waveform.size());
+    size_t sent_samples = PhyDmt::modulate_and_transmit(
+        mac_frame.data(), mac_frame.size(), mac_.tx_bits_per_tone(), use_bitload, line_hal_);
     line_hal_.set_line_high_z();
 
     last_tx_us_ = clock_hal_.now_us();
     last_tx_dur_us_ = static_cast<uint32_t>(last_tx_us_ - now_us);
     sync_stats_from_mac();
-    return sent ? waveform.size() : 0;
+    return sent_samples;
 }
 
 bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {

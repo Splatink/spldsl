@@ -91,7 +91,7 @@ void PicoLineHal::set_line_high_z() {
 }
 
 static bool __not_in_flash_func(stream_sigma_delta_tx_dma)(PIO pio, uint sm, int tx_dma_chan,
-                                                           uint32_t tx_buf[2][512], size_t chunk_words,
+                                                           uint32_t tx_buf[2][1024], size_t chunk_words,
                                                            const int16_t* samples_q15, size_t count) {
     SigmaDeltaTxState st{
         samples_q15,
@@ -136,6 +136,56 @@ static bool __not_in_flash_func(stream_sigma_delta_tx_dma)(PIO pio, uint sm, int
     return stalled;
 }
 
+static bool __not_in_flash_func(stream_sigma_delta_tx_dma_stream)(PIO pio, uint sm, int tx_dma_chan,
+                                                                  uint32_t tx_buf[2][1024], size_t chunk_words,
+                                                                  size_t count,
+                                                                  ILineHal::TxSampleProducer producer, void* ctx) {
+    SigmaDeltaStreamState st{};
+    st.count = count;
+    st.pos = 0;
+    st.total = kWakeChirpSamples + kLeadInSamples + count + kTailSamples;
+    st.prev_x = 4096;
+    st.e1 = 0;
+    st.e2 = 0;
+    st.producer = producer;
+    st.producer_ctx = ctx;
+    st.stage_rd = 0;
+    st.stage_wr = 0;
+    st.eof = false;
+
+    size_t n0 = fill_pdm_chunk_stream(st, tx_buf[0], chunk_words);
+    if (n0 == 0) return false;
+
+    dma_channel_config cfg = dma_channel_get_default_config(tx_dma_chan);
+    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
+    channel_config_set_read_increment(&cfg, true);
+    channel_config_set_write_increment(&cfg, false);
+    channel_config_set_dreq(&cfg, pio_get_dreq(pio, sm, true));
+    dma_channel_configure(tx_dma_chan, &cfg, &pio->txf[sm], tx_buf[0], n0, false);
+
+    // Pre-fill 4 midscale words in the 8-word TX FIFO, clear TXSTALL, then start DMA + PIO.
+    for (int i = 0; i < 4; ++i) pio_sm_put(pio, sm, kPdm32[16]);
+    pio->fdebug = 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);
+    dma_channel_start(tx_dma_chan);
+    pio_sm_set_enabled(pio, sm, true);
+
+    size_t cur = 0;
+    while (true) {
+        size_t next = cur ^ 1u;
+        size_t n_next = fill_pdm_chunk_stream(st, tx_buf[next], chunk_words);
+        dma_channel_wait_for_finish_blocking(tx_dma_chan);
+        if (n_next == 0) break;
+        dma_channel_transfer_from_buffer_now(tx_dma_chan, tx_buf[next], n_next);
+        cur = next;
+    }
+
+    bool stalled = (pio->fdebug & (1u << (PIO_FDEBUG_TXSTALL_LSB + sm))) != 0;
+    while (!pio_sm_is_tx_fifo_empty(pio, sm)) {
+        tight_loop_contents();
+    }
+    return stalled;
+}
+
 bool PicoLineHal::transmit_analog(const int16_t* samples_q15, size_t count) {
     if (!samples_q15 || count == 0) return false;
 
@@ -158,6 +208,42 @@ bool PicoLineHal::transmit_analog(const int16_t* samples_q15, size_t count) {
     pio_sm_restart(pio_, sm_);
 
     if (stream_sigma_delta_tx_dma(pio_, sm_, tx_dma_chan_, tx_pdm_buf_, kTxChunkWords, samples_q15, count)) {
+        ++tx_stalls_;
+    }
+
+    sleep_us(8); // Drain final 32-bit word (1.0 us @ 32 MHz) with margin
+    pio_sm_set_enabled(pio_, sm_, false);
+    pio_sm_set_consecutive_pindirs(pio_, sm_, tx_gpio_, 1, false);
+    set_line_high_z();
+
+    // 350 us post-TX blanking prevents false self-triggering on our own High-Z release transient.
+    blank_until_us_ = time_us_64() + 350;
+    return true;
+}
+
+bool PicoLineHal::transmit_analog_stream(size_t total_samples, TxSampleProducer producer, void* ctx) {
+    if (!producer || total_samples == 0) return false;
+
+    // 500 us TDD turnaround guard so peer's 350 us post-TX blanking has cleanly ended.
+    sleep_us(500);
+
+    if (dma_active_) {
+        dma_channel_abort(dma_chan_);
+        dma_active_ = false;
+    }
+    adc_run(false);
+    adc_fifo_drain();
+
+    // Connect GPIO27 to PIO1 push-pull output for 32 MHz DMA-fed 1-bit Sigma-Delta DAC TX.
+    pio_gpio_init(pio_, tx_gpio_);
+    gpio_set_drive_strength(tx_gpio_, GPIO_DRIVE_STRENGTH_8MA);
+    gpio_set_slew_rate(tx_gpio_, GPIO_SLEW_RATE_FAST);
+    pio_sm_set_consecutive_pindirs(pio_, sm_, tx_gpio_, 1, true);
+    pio_sm_clear_fifos(pio_, sm_);
+    pio_sm_restart(pio_, sm_);
+
+    if (stream_sigma_delta_tx_dma_stream(pio_, sm_, tx_dma_chan_, tx_pdm_buf_, kTxChunkWords,
+                                         total_samples, producer, ctx)) {
         ++tx_stalls_;
     }
 

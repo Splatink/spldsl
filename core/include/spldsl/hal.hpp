@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace spldsl {
 
@@ -9,12 +10,28 @@ namespace spldsl {
 // through 10k + 22pF RC filter, RX via ADC0 on GPIO26, TX switched to High-Z during RX).
 class ILineHal {
 public:
+    using TxSampleProducer = size_t (*)(void* ctx, int16_t* dst, size_t max_samples);
+
     virtual ~ILineHal() = default;
 
     // Transmit Q15 analog baseband samples ([-32768..+32767] mapped to 0..3.3V)
-    // at kSampleRateHz (62.5 kHz) via PIO1 1-bit Sigma-Delta DAC on TX pin.
+    // at kSampleRateHz (250 kHz) via PIO1 1-bit Sigma-Delta DAC on TX pin.
     // Must release TX pin back to High-Z immediately after transmitting.
     virtual bool transmit_analog(const int16_t* samples_q15, size_t count) = 0;
+
+    // Optional streaming TX: pulls Q15 baseband samples on demand while DMA transmits,
+    // overlapping OFDM IFFT synthesis with wire airtime. Default buffers and calls transmit_analog().
+    virtual bool transmit_analog_stream(size_t total_samples, TxSampleProducer producer, void* ctx) {
+        if (!producer || total_samples == 0) return false;
+        std::vector<int16_t> buf(total_samples);
+        size_t pos = 0;
+        while (pos < total_samples) {
+            size_t n = producer(ctx, buf.data() + pos, total_samples - pos);
+            if (n == 0) break;
+            pos += n;
+        }
+        return pos > 0 && transmit_analog(buf.data(), pos);
+    }
 
     // Put TX pin into High-Z so the shared copper node is unloaded during RX.
     virtual void set_line_high_z() = 0;

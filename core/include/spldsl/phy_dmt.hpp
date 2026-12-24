@@ -6,6 +6,7 @@
 #include <vector>
 #include "spldsl/config.hpp"
 #include "spldsl/fec.hpp"
+#include "spldsl/hal.hpp"
 
 namespace spldsl {
 
@@ -68,6 +69,12 @@ public:
     static std::vector<int16_t> modulate(const uint8_t* payload, size_t len,
                                          const uint8_t bits_per_tone[kDmtNumTones],
                                          bool use_bitload);
+
+    // Stream-modulate payload bytes directly through `hal.transmit_analog_stream()`, overlapping
+    // OFDM IFFT synthesis with PIO DMA transmission. Returns number of baseband samples sent (0 on error).
+    static size_t modulate_and_transmit(const uint8_t* payload, size_t len,
+                                        const uint8_t bits_per_tone[kDmtNumTones],
+                                        bool use_bitload, ILineHal& hal);
 
     // Demodulate DC-blocked float samples (normalized ~[-1..+1]) captured at 250 kHz.
     // `rx_bits_per_tone` is the negotiated RX bit-loading table used when header has `use_bitload=1`.

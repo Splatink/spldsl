@@ -18,6 +18,7 @@ public:
     bool init();
 
     bool transmit_analog(const int16_t* samples_q15, size_t count) override;
+    bool transmit_analog_stream(size_t total_samples, TxSampleProducer producer, void* ctx) override;
     void set_line_high_z() override;
     size_t receive_adc(uint16_t* out_adc, size_t max_count) override;
 
@@ -46,7 +47,7 @@ private:
     uint32_t tx_stalls_ = 0;
     uint32_t adc_overs_ = 0;
 
-    static constexpr size_t kTxChunkWords = 512; // 128 baseband samples = 0.512 ms per ping-pong DMA chunk
+    static constexpr size_t kTxChunkWords = 1024; // 256 baseband samples = 1.024 ms per ping-pong DMA chunk
     uint32_t tx_pdm_buf_[2][kTxChunkWords] = {};
 
     static constexpr size_t kMaxDmaSamples = kMaxBurstSamples; // 10240 samples @ 250 kHz = 40.96 ms
