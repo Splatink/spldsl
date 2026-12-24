@@ -166,8 +166,8 @@ int main(int argc, char** argv) {
     lineB.connect_peer(&lineA);
 
     VirtualBleHal bleA, bleB;
-    ModemConfig cfgA; cfgA.role = NodeRole::Master; cfgA.active_tier = PhyTier::Tier3_Manchester;
-    ModemConfig cfgB; cfgB.role = NodeRole::Slave;  cfgB.active_tier = PhyTier::Tier3_Manchester;
+    ModemConfig cfgA; cfgA.role = NodeRole::Master;
+    ModemConfig cfgB; cfgB.role = NodeRole::Slave;
 
     Modem nodeA(lineA, bleA, clock, cfgA);
     Modem nodeB(lineB, bleB, clock, cfgB);

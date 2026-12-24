@@ -3,9 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 set(SPLDSL_CORE_SOURCES
     src/dsp_utils.cpp
     src/fec.cpp
-    src/phy_manchester.cpp
-    src/phy_fsk.cpp
-    src/phy_dsss.cpp
+    src/phy_dmt.cpp
     src/ble_protocol.cpp
     src/mac_tdd.cpp
     src/modem.cpp

@@ -1,17 +1,37 @@
 import { VoiceCodecMode } from '../protocol/codec';
-import { Lpc2400Codec } from './lpc2400';
 
-export type CodecPreference = 'auto' | 'opus' | 'lpc';
+export type CodecPreference = 'auto' | 'opus6' | 'opus12' | 'opus24';
+
+export interface OpusProfile {
+  bitrate: number;
+  frameDurationUs: number;
+  label: string;
+}
+
+const OPUS_PROFILES: Record<Exclude<CodecPreference, 'auto'>, OpusProfile> = {
+  opus6:  { bitrate: 6000,  frameDurationUs: 60000, label: 'Opus 6k' },
+  opus12: { bitrate: 12000, frameDurationUs: 60000, label: 'Opus 12k' },
+  opus24: { bitrate: 24000, frameDurationUs: 60000, label: 'Opus 24k' },
+};
+
+export function selectOpusProfile(pref: CodecPreference, linkBitrateBps: number): OpusProfile {
+  if (pref !== 'auto') return OPUS_PROFILES[pref];
+  // Reserve TDD turnaround and FEC headroom for 180-byte packets.
+  if (linkBitrateBps >= 150_000) return OPUS_PROFILES.opus24;
+  if (linkBitrateBps >= 55_000) return OPUS_PROFILES.opus12;
+  return OPUS_PROFILES.opus6;
+}
 
 export class VoiceEngine {
   private audioCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
   private processor: ScriptProcessorNode | null = null;
-  private lpc = new Lpc2400Codec();
 
   private opusEncoder: AudioEncoder | null = null;
   private opusDecoder: AudioDecoder | null = null;
   private opusSupported = false;
+  private configuredBitrate = 0;
+  private configuredFrameUs = 0;
 
   private active = false;
   private starting: Promise<void> | null = null;
@@ -20,34 +40,57 @@ export class VoiceEngine {
   private callOpen = false;
   private callOpenDesired = false;
   private pref: CodecPreference = 'auto';
-  private currentTier = 3;
+  private linkBitrateBps = 81_250;
   private txSeq = 0;
   private vadHangover = 0;
 
-  // Resampling buffer for 8 kHz LPC frames (400 samples = 50 ms).
-  private pcm8kBuf: number[] = [];
   private nextPlayTime = 0;
+  private rxOpusTimestampUs = 0;
+  private txOpusTimestampUs = 0;
+
+  // Audio file streaming state (decoded mono 48 kHz PCM).
+  private filePcm: Float32Array | null = null;
+  private fileName = '';
+  private fileOffset = 0;
+  private fileTimer: number | null = null;
+  private fileStartWallMs = 0;
+  private fileStartSample = 0;
 
   onTxVoiceFrame: ((codecMode: VoiceCodecMode, seq: number, data: Uint8Array) => void) | null = null;
   onMeterUpdate: ((micLevel: number, rxLevel: number, activeCodecLabel: string) => void) | null = null;
-
-  setCodecPreference(pref: CodecPreference): void {
-    this.pref = pref;
-  }
-
-  setActiveTier(tier: number): void {
-    this.currentTier = tier;
-  }
+  onFileProgress: ((playing: boolean, currentSec: number, durationSec: number, name: string) => void) | null = null;
 
   get isRunning(): boolean {
     return this.active;
   }
 
-  // Call inside a user gesture (e.g. Connect Pico) so incoming voice plays immediately
-  // even if the listener never presses Hold to talk or Open mic.
+  get isFileStreaming(): boolean {
+    return this.fileTimer !== null;
+  }
+
+  get loadedFileName(): string {
+    return this.fileName;
+  }
+
+  setCodecPreference(pref: CodecPreference): void {
+    this.pref = pref;
+    this.applyEncoderProfileIfNeeded();
+  }
+
+  setLinkBitrate(bps: number): void {
+    if (bps > 0) {
+      this.linkBitrateBps = bps;
+      if (this.pref === 'auto') this.applyEncoderProfileIfNeeded();
+    }
+  }
+
+  activeProfile(): OpusProfile {
+    return selectOpusProfile(this.pref, this.linkBitrateBps);
+  }
+
   async preparePlayback(): Promise<void> {
     if (!this.audioCtx) {
-      this.audioCtx = new AudioContext({ sampleRate: 16000 });
+      this.audioCtx = new AudioContext({ sampleRate: 48000 });
     }
     if (this.audioCtx.state === 'suspended') {
       await this.audioCtx.resume();
@@ -57,10 +100,24 @@ export class VoiceEngine {
     }
   }
 
-  private chosenCodec(): VoiceCodecMode {
-    if (this.currentTier === 3 && this.pref === 'opus' && this.opusSupported) return VoiceCodecMode.Opus;
-    // Tier 2 has room for only 11 bytes, enough for one LPC frame.
-    return VoiceCodecMode.Lpc2400;
+  private applyEncoderProfileIfNeeded(): void {
+    if (!this.opusEncoder || this.opusEncoder.state !== 'configured') return;
+    const p = this.activeProfile();
+    if (p.bitrate === this.configuredBitrate && p.frameDurationUs === this.configuredFrameUs) return;
+    try {
+      this.opusEncoder.configure({
+        codec: 'opus',
+        sampleRate: 48000,
+        numberOfChannels: 1,
+        bitrate: p.bitrate,
+        bitrateMode: 'constant',
+        opus: { frameDuration: p.frameDurationUs },
+      } as AudioEncoderConfig);
+      this.configuredBitrate = p.bitrate;
+      this.configuredFrameUs = p.frameDurationUs;
+    } catch {
+      // Keep previous configuration if reconfigure fails
+    }
   }
 
   private async initOpusIfSupported(): Promise<void> {
@@ -69,13 +126,17 @@ export class VoiceEngine {
       return;
     }
     const context = this.audioCtx;
+    const p = this.activeProfile();
     try {
-      const support = await AudioEncoder.isConfigSupported({
+      const config = {
         codec: 'opus',
-        sampleRate: 16000,
+        sampleRate: 48000,
         numberOfChannels: 1,
-        bitrate: 6000,
-      });
+        bitrate: p.bitrate,
+        bitrateMode: 'constant',
+        opus: { frameDuration: p.frameDurationUs },
+      } as AudioEncoderConfig;
+      const support = await AudioEncoder.isConfigSupported(config);
       if (context !== this.audioCtx) return;
       if (!support.supported) {
         this.opusSupported = false;
@@ -86,8 +147,9 @@ export class VoiceEngine {
         output: (chunk) => {
           const data = new Uint8Array(chunk.byteLength);
           chunk.copyTo(data);
-          // Cap frame size to fit single copper TDD burst (kMaxVoicePayload = 24 B).
-          if (this.chosenCodec() === VoiceCodecMode.Opus && data.length <= 24 && (this.callOpen || this.pttHeld)) {
+          // A 240-byte MAC voice field includes one length byte per packet.
+          if (data.length > 0 && data.length <= 239 &&
+              (this.callOpen || this.pttHeld || this.fileTimer !== null)) {
             this.onTxVoiceFrame?.(VoiceCodecMode.Opus, this.txSeq++ & 0xff, data);
           }
         },
@@ -95,12 +157,9 @@ export class VoiceEngine {
           this.opusSupported = false;
         },
       });
-      this.opusEncoder.configure({
-        codec: 'opus',
-        sampleRate: 16000,
-        numberOfChannels: 1,
-        bitrate: 6000,
-      });
+      this.opusEncoder.configure(config);
+      this.configuredBitrate = p.bitrate;
+      this.configuredFrameUs = p.frameDurationUs;
 
       this.opusDecoder = new AudioDecoder({
         output: (audioData) => {
@@ -113,7 +172,7 @@ export class VoiceEngine {
       });
       this.opusDecoder.configure({
         codec: 'opus',
-        sampleRate: 16000,
+        sampleRate: 48000,
         numberOfChannels: 1,
       });
       this.opusSupported = true;
@@ -122,6 +181,108 @@ export class VoiceEngine {
     }
   }
 
+  private encodePcm48k(samples: Float32Array): void {
+    if (!this.opusEncoder || this.opusEncoder.state !== 'configured') return;
+    if (this.opusEncoder.encodeQueueSize >= 8) return;
+    this.applyEncoderProfileIfNeeded();
+    const frame = new AudioData({
+      format: 'f32',
+      sampleRate: 48000,
+      numberOfFrames: samples.length,
+      numberOfChannels: 1,
+      timestamp: this.txOpusTimestampUs,
+      data: new Float32Array(samples),
+    });
+    this.txOpusTimestampUs += Math.round((samples.length / 48000) * 1e6);
+    this.opusEncoder.encode(frame);
+    frame.close();
+  }
+
+  // --- Audio File Streaming ---
+  async loadAudioFile(file: File): Promise<number> {
+    this.stopFileStream();
+    await this.preparePlayback();
+    if (!this.audioCtx) throw new Error('AudioContext unavailable');
+    const decoded = await this.audioCtx.decodeAudioData(await file.arrayBuffer());
+    const len = decoded.length;
+    const mono = new Float32Array(len);
+    const chs = decoded.numberOfChannels;
+    for (let c = 0; c < chs; c++) {
+      const data = decoded.getChannelData(c);
+      for (let i = 0; i < len; i++) mono[i] += data[i] / chs;
+    }
+    this.filePcm = mono;
+    this.fileName = file.name;
+    this.fileOffset = 0;
+    const dur = len / 48000;
+    this.onFileProgress?.(false, 0, dur, this.fileName);
+    return dur;
+  }
+
+  async startFileStream(): Promise<void> {
+    if (!this.filePcm || this.fileTimer !== null) return;
+    await this.preparePlayback();
+    if (!this.opusSupported) throw new Error('WebCodecs Opus is not supported in this browser');
+    if (this.fileOffset >= this.filePcm.length) this.fileOffset = 0;
+
+    this.fileStartWallMs = performance.now();
+    this.fileStartSample = this.fileOffset;
+    const dur = this.filePcm.length / 48000;
+
+    this.fileTimer = window.setInterval(() => {
+      if (!this.filePcm) return this.stopFileStream();
+      const nowMs = performance.now();
+      let targetSample = this.fileStartSample + Math.floor(((nowMs - this.fileStartWallMs) / 1000) * 48000);
+      // If the browser tab was backgrounded/throttled, resync rather than flooding BLE with a burst.
+      if (targetSample - this.fileOffset > 4800) {
+        this.fileStartWallMs = nowMs;
+        this.fileStartSample = this.fileOffset;
+        targetSample = this.fileOffset + 960;
+      }
+      const chunkLen = 960; // 20 ms @ 48 kHz
+      let lastRms = 0;
+      let sentThisTick = 0;
+      while (sentThisTick < 2 && this.fileOffset + chunkLen <= targetSample && this.fileOffset < this.filePcm.length) {
+        const end = Math.min(this.fileOffset + chunkLen, this.filePcm.length);
+        const slice = this.filePcm.subarray(this.fileOffset, end);
+        let sumSq = 0;
+        for (let i = 0; i < slice.length; i++) sumSq += slice[i] * slice[i];
+        lastRms = Math.sqrt(sumSq / slice.length);
+        this.encodePcm48k(slice);
+        this.fileOffset = end;
+        sentThisTick++;
+      }
+      const label = `${this.activeProfile().label} (file)`;
+      this.onMeterUpdate?.(Math.min(1, lastRms * 5), -1, label);
+      this.onFileProgress?.(true, this.fileOffset / 48000, dur, this.fileName);
+      if (this.fileOffset >= this.filePcm.length) {
+        // Keep the output callback enabled while the last encoded packet drains.
+        const timer = this.fileTimer;
+        if (timer !== null) window.clearInterval(timer);
+        const finish = () => {
+          if (this.fileTimer !== timer) return;
+          this.fileOffset = 0;
+          this.stopFileStream();
+        };
+        if (this.opusEncoder?.state === 'configured') void this.opusEncoder.flush().then(finish, finish);
+        else finish();
+      }
+    }, 20);
+  }
+
+  stopFileStream(): void {
+    if (this.fileTimer !== null) {
+      window.clearInterval(this.fileTimer);
+      this.fileTimer = null;
+    }
+    const dur = this.filePcm ? this.filePcm.length / 48000 : 0;
+    this.onFileProgress?.(false, this.fileOffset / 48000, dur, this.fileName);
+    if (!this.callOpen && !this.pttHeld) {
+      this.onMeterUpdate?.(0, -1, 'Standby');
+    }
+  }
+
+  // --- Microphone Capture ---
   async ensureStarted(): Promise<void> {
     if (this.active) return;
     if (this.starting) return this.starting;
@@ -135,7 +296,7 @@ export class VoiceEngine {
   }
 
   private async startMicrophone(): Promise<void> {
-    const context = this.audioCtx ??= new AudioContext({ sampleRate: 16000 });
+    const context = this.audioCtx ??= new AudioContext({ sampleRate: 48000 });
     await context.resume();
     if (context !== this.audioCtx) return;
     if (!this.opusEncoder) await this.initOpusIfSupported();
@@ -150,73 +311,38 @@ export class VoiceEngine {
     this.micStream = stream;
     const src = this.audioCtx.createMediaStreamSource(this.micStream);
 
-    // 512 samples @ 16 kHz = 32 ms callback.
-    this.processor = this.audioCtx.createScriptProcessor(512, 1, 1);
-    let opusTimestampUs = 0;
+    // 1024 samples @ 48 kHz = 21.3 ms callback.
+    this.processor = this.audioCtx.createScriptProcessor(1024, 1, 1);
 
     this.processor.onaudioprocess = (ev) => {
+      if (this.fileTimer !== null) return; // File stream has priority while active
       const input = ev.inputBuffer.getChannelData(0);
       let sumSq = 0;
       for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
       const rms = Math.sqrt(sumSq / input.length);
 
       const transmitting = this.callOpen || this.pttHeld;
-      const mode = this.chosenCodec();
-      const label = this.currentTier <= 1
-        ? 'PAUSED (TIER 1 SURVIVAL)'
-        : !transmitting
-          ? 'STANDBY'
-          : mode === VoiceCodecMode.Opus
-            ? 'OPUS ~6 kbps'
-            : 'LPC ~1.3 kbps';
-
+      const label = !transmitting ? 'Standby' : this.activeProfile().label;
       this.onMeterUpdate?.(transmitting ? Math.min(1, rms * 6) : 0, -1, label);
 
-      // Voice Activity Detection (VAD) with ~380 ms hangover in hands-free mode
-      // so brief pauses between syllables/consonants never chop up speech.
-      if (!transmitting || this.currentTier <= 1) {
-        this.pcm8kBuf.length = 0;
+      if (!transmitting) {
         this.vadHangover = 0;
         return;
       }
       if (!this.pttHeld) {
         if (rms >= 0.012) {
-          this.vadHangover = 12; // ~384 ms hangover (12 * 32 ms callbacks)
+          this.vadHangover = 18; // ~384 ms hangover (18 * 21.3 ms)
         } else if (this.vadHangover > 0) {
           this.vadHangover--;
         } else {
-          this.pcm8kBuf.length = 0;
           return;
         }
       }
 
-      if (mode === VoiceCodecMode.Opus && this.opusEncoder && this.opusEncoder.state === 'configured') {
-        const frame = new AudioData({
-          format: 'f32',
-          sampleRate: 16000,
-          numberOfFrames: input.length,
-          numberOfChannels: 1,
-          timestamp: opusTimestampUs,
-          data: new Float32Array(input),
-        });
-        opusTimestampUs += (input.length / 16000) * 1e6;
-        this.opusEncoder.encode(frame);
-        frame.close();
-      } else {
-        // Downsample 16 kHz -> 8 kHz (2:1) and emit 400-sample (50 ms) LPC frames (8 bytes).
-        for (let i = 0; i + 1 < input.length; i += 2) {
-          this.pcm8kBuf.push(0.5 * (input[i] + input[i + 1]));
-        }
-        while (this.pcm8kBuf.length >= Lpc2400Codec.FRAME_SAMPLES) {
-          const slice = new Float32Array(this.pcm8kBuf.splice(0, Lpc2400Codec.FRAME_SAMPLES));
-          const encoded = this.lpc.encode(slice);
-          this.onTxVoiceFrame?.(VoiceCodecMode.Lpc2400, this.txSeq++ & 0xff, encoded);
-        }
-      }
+      this.encodePcm48k(input);
     };
 
     src.connect(this.processor);
-    // Connect to destination with 0 gain so ScriptProcessor stays alive without local mic echo.
     const mute = this.audioCtx.createGain();
     mute.gain.value = 0;
     this.processor.connect(mute);
@@ -227,6 +353,7 @@ export class VoiceEngine {
   async setCallOpen(open: boolean): Promise<void> {
     this.callOpenDesired = open;
     if (open) {
+      this.stopFileStream();
       try { await this.ensureStarted(); }
       catch (error) { this.callOpenDesired = false; throw error; }
     }
@@ -237,6 +364,7 @@ export class VoiceEngine {
   async setPttHeld(held: boolean): Promise<void> {
     this.pttDesired = held;
     if (held) {
+      this.stopFileStream();
       try { await this.ensureStarted(); }
       catch (error) { this.pttDesired = false; throw error; }
     }
@@ -246,7 +374,6 @@ export class VoiceEngine {
 
   private releaseMicrophone(): void {
     this.active = false;
-    this.pcm8kBuf.length = 0;
     this.vadHangover = 0;
     if (this.processor) {
       this.processor.onaudioprocess = null;
@@ -255,10 +382,11 @@ export class VoiceEngine {
     }
     this.micStream?.getTracks().forEach((track) => track.stop());
     this.micStream = null;
-    this.onMeterUpdate?.(0, -1, 'STANDBY');
+    this.onMeterUpdate?.(0, -1, 'Standby');
   }
 
   async stop(): Promise<void> {
+    this.stopFileStream();
     this.callOpen = false;
     this.callOpenDesired = false;
     this.pttHeld = false;
@@ -266,8 +394,9 @@ export class VoiceEngine {
     this.releaseMicrophone();
     this.starting = null;
     this.opusSupported = false;
+    this.configuredBitrate = 0;
+    this.configuredFrameUs = 0;
     this.nextPlayTime = 0;
-    this.lpc.reset();
     if (this.opusEncoder?.state !== 'closed') this.opusEncoder?.close();
     if (this.opusDecoder?.state !== 'closed') this.opusDecoder?.close();
     this.opusEncoder = null;
@@ -275,46 +404,50 @@ export class VoiceEngine {
     const context = this.audioCtx;
     this.audioCtx = null;
     if (context && context.state !== 'closed') await context.close();
-    this.onMeterUpdate?.(0, 0, 'STANDBY');
+    this.onMeterUpdate?.(0, 0, 'Standby');
   }
 
   onRxVoiceFrame(codecMode: VoiceCodecMode, payload: Uint8Array): void {
+    if (codecMode !== VoiceCodecMode.Opus) return;
     if (!this.audioCtx) {
-      this.audioCtx = new AudioContext({ sampleRate: 16000 });
+      this.audioCtx = new AudioContext({ sampleRate: 48000 });
     }
     if (this.audioCtx.state === 'suspended') {
       void this.audioCtx.resume();
     }
+    if (!this.opusDecoder || this.opusDecoder.state === 'closed') {
+      void this.initOpusIfSupported();
+      return;
+    }
+    if (this.opusDecoder.state !== 'configured') return;
 
-    if (codecMode === VoiceCodecMode.Opus) {
-      if (!this.opusDecoder || this.opusDecoder.state === 'closed') {
-        void this.initOpusIfSupported();
-        return;
+    // Unpack 1-byte length-prefixed coalesced Opus frames emitted by MacTdd.
+    const frames: Uint8Array[] = [];
+    let pos = 0;
+    let validFramed = payload.length >= 2;
+    while (validFramed && pos < payload.length) {
+      const flen = payload[pos++];
+      if (flen === 0 || pos + flen > payload.length) {
+        validFramed = false;
+        break;
       }
-      if (this.opusDecoder.state === 'configured') {
-        try {
-          const chunk = new EncodedAudioChunk({
-            type: 'key',
-            timestamp: performance.now() * 1000,
-            data: payload,
-          });
-          this.opusDecoder.decode(chunk);
-        } catch {
-          // Ignore malformed Opus packet
-        }
+      frames.push(payload.subarray(pos, pos + flen));
+      pos += flen;
+    }
+    if (!validFramed) frames.push(payload);
+
+    for (const f of frames) {
+      try {
+        const chunk = new EncodedAudioChunk({
+          type: 'key',
+          timestamp: this.rxOpusTimestampUs,
+          data: f,
+        });
+        this.rxOpusTimestampUs += 60000;
+        this.opusDecoder.decode(chunk);
+      } catch {
+        // Ignore malformed Opus packet
       }
-    } else if (codecMode === VoiceCodecMode.Lpc2400) {
-      const frameBytes = Lpc2400Codec.PACKED_BYTES;
-      const numFrames = Math.floor(payload.length / frameBytes);
-      if (numFrames <= 0) return;
-      const totalSamples = numFrames * Lpc2400Codec.FRAME_SAMPLES;
-      const combined = new Float32Array(totalSamples);
-      for (let f = 0; f < numFrames; f++) {
-        const sub = payload.subarray(f * frameBytes, (f + 1) * frameBytes);
-        const pcm8k = this.lpc.decode(sub);
-        combined.set(pcm8k, f * Lpc2400Codec.FRAME_SAMPLES);
-      }
-      this.playPcm(combined, Lpc2400Codec.SAMPLE_RATE);
     }
   }
 
@@ -332,11 +465,10 @@ export class VoiceEngine {
     src.connect(this.audioCtx.destination);
 
     const now = this.audioCtx.currentTime;
-    // Jitter buffer sized for 150 ms TDD burst cadence without overlapping audio.
     if (this.nextPlayTime < now) {
-      this.nextPlayTime = now + 0.12;
-    } else if (this.nextPlayTime > now + 0.65) {
-      this.nextPlayTime = now + 0.15;
+      this.nextPlayTime = now + 0.14;
+    } else if (this.nextPlayTime > now + 0.50) {
+      this.nextPlayTime = now + 0.16;
     }
     src.start(this.nextPlayTime);
     this.nextPlayTime += buf.duration;

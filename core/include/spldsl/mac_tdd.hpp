@@ -7,15 +7,18 @@
 #include <vector>
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
+#include "spldsl/phy_dmt.hpp"
 
 namespace spldsl {
 
 enum class MacFrameType : uint8_t {
     Dial = 0,      // Master -> Slave handshake beacon
     DialAck = 1,   // Slave -> Master handshake ACK
-    Train = 2,     // Master -> Slave training burst (step 0..3)
-    TrainAck = 3,  // Slave -> Master training ACK
-    Data = 4,      // Showtime synchronous TDD payload (Voice + ARQ Text)
+    Train = 2,     // Master -> Slave channel sounding & bit-loading exchange (steps 0..4)
+    TrainAck = 3,  // Slave -> Master channel sounding & bit-loading ACK
+    Data = 4,      // Showtime synchronous TDD-DMT payload (Voice + ARQ Text)
+    BitSwap = 5,   // Master -> Slave atomic Showtime bit-loading update (SRA, robust BPSK)
+    BitSwapAck = 6,// Slave -> Master atomic Showtime bit-loading ACK (SRA, robust BPSK)
 };
 
 struct PendingText {
@@ -35,35 +38,52 @@ struct VoicePacket {
     std::vector<uint8_t> data;
 };
 
-// ADSL-style Dialing -> Training -> Showtime MAC + Synchronous TDD + ARQ Text + Voice.
+struct SpeedTestStatus {
+    SpeedTestState state = SpeedTestState::Idle;
+    uint16_t elapsed_ms = 0;
+    uint32_t bytes_acked = 0;
+    uint32_t bps = 0;
+};
+
+// ADSL-style Offline -> Dialing -> Training (Sounding, Bit-Loading & Verification) -> Showtime MAC.
 class MacTdd {
 public:
-    static constexpr uint8_t kTrainingSteps = 4;
+    static constexpr uint8_t kSoundingSteps = 32; // Steps 0..31: wideband channel sounding (trimmed linear NSR)
+    static constexpr uint8_t kBitloadStep = 32;   // Step 32: exchange negotiated bit-loading tables + margin
+    static constexpr uint8_t kVerifySteps = 6;    // Steps 33..38: bit-loaded PRBS verification bursts
+    static constexpr uint8_t kTrainingSteps = kSoundingSteps + 1 + kVerifySteps;
+    static constexpr uint64_t kSpeedTestDurationUs = 12000000; // 12 s Pico-to-Pico wire speedtest
 
     explicit MacTdd(const ModemConfig& cfg = {});
 
     void set_config(const ModemConfig& cfg);
+    void retrain();
     const ModemConfig& config() const { return cfg_; }
 
     void enqueue_text(uint16_t seq, const uint8_t* data, size_t len);
     void enqueue_voice(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len);
 
-    // Build next over-the-wire MAC frame for the current handshake/showtime phase.
-    std::vector<uint8_t> build_tx_frame(uint64_t now_us, PhyTier& out_tx_tier);
+    // Pico-to-Pico copper wire speedtest (zero BLE traffic in the data path).
+    void start_speedtest(uint64_t now_us);
+    void stop_speedtest(uint64_t now_us, SpeedTestState reason = SpeedTestState::Stopped);
+    SpeedTestStatus speedtest_status(uint64_t now_us);
+    bool speedtest_running() const { return st_state_ == SpeedTestState::Running; }
+
+    // Build next over-the-wire MAC frame. Sets `out_use_bitload` = true during Showtime.
+    std::vector<uint8_t> build_tx_frame(uint64_t now_us, bool& out_use_bitload);
 
     // Process a successfully demodulated MAC frame from the wire.
-    // Returns true if this frame belongs to our active session and should trigger a Slave reply / Master next-turn.
-    bool on_rx_frame(const uint8_t* frame, size_t len, PhyTier rx_tier, float rx_snr_db,
+    bool on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_tone_db[kDmtNumTones],
                      uint64_t now_us,
                      const std::function<void(uint16_t seq, const uint8_t*, size_t)>& on_text,
                      const std::function<void(uint16_t seq)>& on_text_ack,
                      const std::function<void(uint8_t mode, uint8_t seq, const uint8_t*, size_t)>& on_voice);
 
     void on_rx_failure(uint64_t now_us);
+    void on_reply_timeout();
     void check_timeout(uint64_t now_us);
 
     LinkState link_state() const { return link_state_; }
-    PhyTier active_tier() const { return cfg_.active_tier; }
     uint8_t session_id() const { return session_id_; }
     uint8_t train_step() const { return train_step_; }
     uint16_t rtt_ms() const { return rtt_ms_; }
@@ -71,13 +91,36 @@ public:
     uint32_t rx_frames_total() const { return rx_frames_total_; }
     uint32_t crc_errors_total() const { return crc_errors_total_; }
 
+    const uint8_t* tx_bits_per_tone() const { return tx_bits_; }
+    const uint8_t* rx_bits_per_tone() const { return rx_bits_; }
+
 private:
     void reset_to_dialing();
+    void accumulate_sounding(const float snr_per_tone_db[kDmtNumTones]);
+    void finalize_rx_bit_loading();
+    bool propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency);
 
     ModemConfig cfg_;
-    LinkState link_state_ = LinkState::Dialing;
+    LinkState link_state_ = LinkState::Idle;
     uint8_t session_id_ = 1;
     uint8_t train_step_ = 0;
+
+    // Per-tone bit-loading tables negotiated during Training & updated via Showtime Bit-Swap (SRA).
+    uint8_t tx_bits_[kDmtNumTones] = {};
+    uint8_t rx_bits_[kDmtNumTones] = {};
+    uint8_t pending_rx_bits_[kDmtNumTones] = {};
+    uint8_t snr_hist_[kSoundingSteps][kDmtNumTones] = {}; // 0.25 dB Q2 per-tone sounding history
+    float showtime_snr_ema_[kDmtNumTones] = {};
+    uint8_t snr_samples_ = 0;
+    uint8_t train_margin_db_ = 0;
+    uint8_t verify_attempts_ = 0;
+    uint16_t showtime_rx_since_swap_ = 0;
+    uint8_t showtime_crc_streak_ = 0;
+    uint8_t missed_replies_ = 0;
+    bool peer_requests_swap_ = false;
+    bool bit_swap_pending_ = false;
+    bool pending_bitswap_ack_ = false;
+    uint8_t bit_swap_seq_ = 0;
 
     std::deque<PendingText> text_queue_;
     std::deque<VoicePacket> voice_queue_;
@@ -97,6 +140,16 @@ private:
     uint32_t tx_frames_total_ = 0;
     uint32_t rx_frames_total_ = 0;
     uint32_t crc_errors_total_ = 0;
+
+    // Pico-to-Pico wire speedtest state.
+    SpeedTestState st_state_ = SpeedTestState::Idle;
+    uint64_t st_start_us_ = 0;
+    uint64_t st_end_us_ = 0;
+    uint32_t st_bytes_acked_ = 0;
+    uint8_t st_seq_ = 0;
+    uint8_t st_in_flight_seq_ = 0;
+    uint16_t st_in_flight_len_ = 0;
+    uint8_t pending_st_ack_seq_ = 0;
 };
 
 } // namespace spldsl

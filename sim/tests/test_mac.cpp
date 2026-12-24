@@ -1,20 +1,30 @@
 #include "spldsl/mac_tdd.hpp"
-#include "spldsl/phy_manchester.hpp"
+#include "spldsl/phy_dmt.hpp"
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
-#include <string>
 #include <random>
+#include <string>
 
 using namespace spldsl;
 using Bytes = std::vector<uint8_t>;
 #define CHECK(x) do { if (!(x)) { std::cerr << __LINE__ << ": " #x "\n"; std::exit(1); } } while (0)
 
-// Exercise both directions with a repeatable pattern of lost bursts and
-// varying turnaround times. Missing requests also suppress the slave reply.
-static void test_lossy_link(PhyTier tier) {
+static void fill_snr(float snr[kDmtNumTones], float base_db) {
+    std::memset(snr, 0, sizeof(float) * kDmtNumTones);
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        snr[k] = base_db - 0.3f * static_cast<float>(k - kDmtFirstTone);
+    }
+}
+
+// Exercise both directions with a repeatable pattern of lost bursts and varying turnaround times.
+static void test_lossy_link() {
     std::mt19937 rng(4711);
-    MacTdd nodes[] = {MacTdd({NodeRole::Master, tier}), MacTdd({NodeRole::Slave, tier})};
+    MacTdd nodes[] = {MacTdd({NodeRole::Master}), MacTdd({NodeRole::Slave})};
     uint64_t now = 0;
+    float snr[kDmtNumTones];
+    fill_snr(snr, 24.0f);
+
     for (unsigned len = 1; len <= kMaxTextPayload; ++len) {
         Bytes messages[2];
         int delivered[2] = {}, acked[2] = {};
@@ -25,12 +35,11 @@ static void test_lossy_link(PhyTier tier) {
         }
         auto send = [&](int from) {
             const int to = 1 - from;
-            PhyTier selected;
-            auto packet = nodes[from].build_tx_frame(now, selected);
-            CHECK(selected == tier);
-            now += 30000 + rng() % 120000;
+            bool use_bl = false;
+            auto packet = nodes[from].build_tx_frame(now, use_bl);
+            now += 20000 + rng() % 80000;
             if (rng() % 8 == 0) return false;
-            return nodes[to].on_rx_frame(packet.data(), packet.size(), tier, 20, now,
+            return nodes[to].on_rx_frame(packet.data(), packet.size(), snr, now,
                 [&](uint16_t seq, const uint8_t* data, size_t size) {
                     CHECK(seq == len && messages[from] == Bytes(data, data + size));
                     CHECK(++delivered[from] == 1);
@@ -42,101 +51,195 @@ static void test_lossy_link(PhyTier tier) {
         };
         for (int step = 0; step < 500 && (!acked[0] || !acked[1]); ++step) {
             if (send(0)) send(1);
-            else now += 360000;
+            else now += 260000;
         }
         CHECK(acked[0] && acked[1]);
     }
 }
 
 int main() {
-    test_lossy_link(PhyTier::Tier3_Manchester);
-    test_lossy_link(PhyTier::Tier2_Fsk4);
-    test_lossy_link(PhyTier::Tier1_Dsss);
-    MacTdd master, slave({NodeRole::Slave});
+    test_lossy_link();
+
+    MacTdd master({NodeRole::Master}), slave({NodeRole::Slave});
     uint64_t now = 0;
-    PhyTier tier = master.active_tier();
+    float snr_a[kDmtNumTones], snr_b[kDmtNumTones];
+    fill_snr(snr_a, 24.0f); // High SNR -> mostly 16-QAM
+    fill_snr(snr_b, 14.0f); // Mid SNR -> mostly QPSK/BPSK
+
     std::string received;
     int deliveries = 0, acks = 0;
-    auto receive = [&](MacTdd& node, const Bytes& packet) {
-        return node.on_rx_frame(packet.data(), packet.size(), tier, 20, now,
+    auto receive = [&](MacTdd& node, const Bytes& packet, const float snr[kDmtNumTones]) {
+        return node.on_rx_frame(packet.data(), packet.size(), snr, now,
             [&](uint16_t, const uint8_t* data, size_t length) {
                 received.assign(reinterpret_cast<const char*>(data), length);
                 ++deliveries;
             }, [&](uint16_t) { ++acks; }, {});
     };
     auto exchange = [&] {
-        now += 100000;
-        CHECK(receive(slave, master.build_tx_frame(now, tier)));
-        CHECK(receive(master, slave.build_tx_frame(now, tier)));
+        now += 40000;
+        bool bl_m = false, bl_s = false;
+        CHECK(receive(slave, master.build_tx_frame(now, bl_m), snr_b));
+        CHECK(receive(master, slave.build_tx_frame(now, bl_s), snr_a));
     };
     auto train = [&] {
-        for (int i = 0; i < 5; ++i) exchange();
+        // 1 Dial + kTrainingSteps (32 sounding + 1 bitload + 4 bit-loaded verify) = 38 exchanges to Showtime.
+        for (int i = 0; i < 1 + MacTdd::kTrainingSteps; ++i) exchange();
         CHECK(master.link_state() == LinkState::Showtime);
+        // Verify asymmetric bit-loading synchronization: Master TX == Slave RX, Slave TX == Master RX!
+        CHECK(std::memcmp(master.tx_bits_per_tone(), slave.rx_bits_per_tone(), kDmtNumTones) == 0);
+        CHECK(std::memcmp(slave.tx_bits_per_tone(), master.rx_bits_per_tone(), kDmtNumTones) == 0);
     };
     train();
+
     const std::string msg = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!!";
     auto enqueue = [&](int seq) {
         master.enqueue_text(seq, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
     };
     enqueue(1);
-    exchange();
-    uint8_t voice[8] = {};
-    master.enqueue_voice(2, 1, voice, sizeof voice);
-    auto fragment = master.build_tx_frame(now, tier);
-    CHECK(receive(slave, fragment));
-    auto lost = slave.build_tx_frame(now, tier);
-    auto stale = lost;
-    ++stale[1];
-    CHECK(!receive(master, stale));
-    auto truncated = lost;
-    truncated[0] |= 0x10;
-    CHECK(!receive(master, truncated));
-    now += 400000;
-    auto retry = master.build_tx_frame(now, tier);
-    CHECK(retry[9] == fragment[20]);
-    CHECK(receive(slave, retry));
-    CHECK(receive(master, slave.build_tx_frame(now, tier)));
-    exchange();
-    exchange();
+    exchange(); // Full 64B message fits in a single DMT frame!
+    exchange(); // ACK returns on next turn
     CHECK(received == msg && deliveries == 1 && acks == 1);
 
-    enqueue(2);
-    auto first = master.build_tx_frame(now, tier);
-    auto gap = first;
-    gap[8] |= 4;
-    CHECK(receive(slave, gap));
-    CHECK(!(slave.build_tx_frame(now, tier)[0] & 8));
-    CHECK(receive(slave, first));
-    CHECK(receive(master, slave.build_tx_frame(now, tier)));
-    now += 4000000;
+    // Verify stale session & malformed frames are rejected.
+    bool bl = false;
+    auto lost = slave.build_tx_frame(now, bl);
+    auto stale = lost;
+    ++stale[1];
+    CHECK(!receive(master, stale, snr_a));
+    auto truncated = lost;
+    truncated[0] |= 0x10;
+    CHECK(!receive(master, truncated, snr_a));
+
+    // Disconnect timeout -> Offline (Idle), then retrain -> Showtime!
+    now += 3000000;
     master.check_timeout(now);
+    slave.check_timeout(now);
     CHECK(master.link_state() == LinkState::Idle);
+    CHECK(slave.link_state() == LinkState::Idle);
     train();
-    for (int i = 0; i < 3; ++i) exchange();
-    CHECK(received == msg && deliveries == 2 && acks == 2);
 
     // Continuous full voice bursts must still allow text to make progress.
+    uint8_t voice[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     enqueue(4);
     for (int i = 0; i < 6; ++i) {
-        for (int j = 0; j < 3; ++j) master.enqueue_voice(2, j, voice, sizeof voice);
+        for (int j = 0; j < 6; ++j) master.enqueue_voice(2, j, voice, sizeof voice);
         exchange();
     }
-    CHECK(deliveries == 3 && acks == 3);
+    CHECK(received == msg && deliveries == 2 && acks == 2);
 
-    master.set_config({NodeRole::Master, PhyTier::Tier1_Dsss});
-    slave.set_config({NodeRole::Slave, PhyTier::Tier1_Dsss});
-    train();
-    enqueue(3);
-    for (int i = 0; i < 64; ++i) exchange();
-    CHECK(received == msg && deliveries == 4 && acks == 4);
-
-    // Flip a different Manchester length bit in each of the three copies.
-    auto wave = PhyManchester::modulate(voice, sizeof voice);
-    for (int copy = 0; copy < 3; ++copy) {
-        size_t start = (32 + 16 + 8 * copy + copy) * PhyManchester::kSamplesPerBit;
-        for (size_t j = 0; j < PhyManchester::kSamplesPerBit; ++j) wave[start + j] ^= 1;
+    // Only the Slave's receive path improves. Its hint must trigger a robust
+    // exchange even when the Master has no local changes to request.
+    const auto old_rate = dmt_raw_bitrate(master.tx_bits_per_tone());
+    std::fill_n(snr_b, kDmtNumTones, 40.0f);
+    bool hinted = false;
+    for (int i = 0; i < 50 && !hinted; ++i) {
+        now += 40000;
+        CHECK(receive(slave, master.build_tx_frame(now, bl), snr_b));
+        auto reply = slave.build_tx_frame(now, bl);
+        hinted = !(reply[0] & 8) && PhyDmt::is_data_tone(reply[4]) && reply[5] == 6;
+        CHECK(receive(master, reply, snr_a));
     }
-    std::vector<float> samples;
-    for (auto bit : wave) samples.push_back(bit ? 1.f : -1.f);
-    CHECK(PhyManchester::demodulate(samples.data(), samples.size()).valid);
+    CHECK(hinted);
+    auto request = master.build_tx_frame(now, bl);
+    CHECK(!bl && request[0] == static_cast<uint8_t>(MacFrameType::BitSwap));
+    auto invalid = request;
+    std::fill(invalid.begin() + 8, invalid.end(), 0);
+    CHECK(!receive(slave, invalid, snr_b));
+    CHECK(receive(slave, request, snr_b));
+    auto lost_ack = slave.build_tx_frame(now, bl);
+    CHECK(!bl && lost_ack[0] == static_cast<uint8_t>(MacFrameType::BitSwapAck));
+    CHECK(dmt_raw_bitrate(master.tx_bits_per_tone()) == old_rate);
+    auto wrong_ack = lost_ack;
+    ++wrong_ack[6];
+    CHECK(!receive(master, wrong_ack, snr_a));
+    now += 70000;
+    auto retry = master.build_tx_frame(now, bl);
+    CHECK(!bl && retry[6] == request[6]);
+    CHECK(receive(slave, retry, snr_b));
+    auto ack = slave.build_tx_frame(now, bl);
+    CHECK(std::equal(ack.begin() + 6, ack.end(), lost_ack.begin() + 6));
+    CHECK(receive(master, ack, snr_a));
+    CHECK(dmt_raw_bitrate(master.tx_bits_per_tone()) > old_rate);
+    CHECK(!std::memcmp(master.tx_bits_per_tone(), slave.rx_bits_per_tone(), kDmtNumTones));
+
+    master.start_speedtest(now);
+    auto bulk = master.build_tx_frame(now, bl);
+    CHECK(bl && bulk.size() == 1024);
+    CHECK(receive(slave, bulk, snr_b));
+    CHECK(receive(master, slave.build_tx_frame(now, bl), snr_a));
+    CHECK(master.speedtest_status(now).bytes_acked == 1014);
+    // A completely undecodable forward path produces no CRC event at the Master.
+    for (int i = 0; i < 3; ++i) {
+        slave.on_rx_failure(now);
+        master.on_reply_timeout();
+    }
+    exchange();
+    CHECK(dmt_raw_bitrate(master.tx_bits_per_tone()) < 513000);
+    CHECK(!std::memcmp(master.tx_bits_per_tone(), slave.rx_bits_per_tone(), kDmtNumTones));
+    CHECK(master.link_state() == LinkState::Showtime && slave.link_state() == LinkState::Showtime);
+    std::fill_n(snr_b, kDmtNumTones, 0.0f);
+    for (int i = 0; i < 55; ++i) exchange();
+    CHECK(dmt_raw_bitrate(master.tx_bits_per_tone()) == 8 * kSampleRateHz / kDmtSymLen);
+    enqueue(7);
+    for (int i = 0; i < 6; ++i) {
+        now += 70000;
+        master.enqueue_voice(2, i, voice, sizeof voice);
+        auto mixed = master.build_tx_frame(now, bl);
+        CHECK(PhyDmt::estimate_burst_samples(mixed.size(), master.tx_bits_per_tone(), bl)
+              <= kMaxBurstSamples - 400);
+        CHECK(receive(slave, mixed, snr_b));
+        CHECK(receive(master, slave.build_tx_frame(now, bl), snr_a));
+    }
+    CHECK(deliveries == 3 && acks == 3 && received == msg);
+
+    // Verify automatic +3 dB margin backoff when bit-loaded verification fails!
+    {
+        MacTdd m2({NodeRole::Master}), s2({NodeRole::Slave});
+        uint64_t t = 0;
+        float high_snr[kDmtNumTones];
+        fill_snr(high_snr, 31.0f); // Mixed profile with some 64-QAM tones near the backoff threshold
+        auto ex2 = [&] {
+            t += 40000;
+            bool bl_m = false, bl_s = false;
+            auto mf = m2.build_tx_frame(t, bl_m);
+            CHECK(s2.on_rx_frame(mf.data(), mf.size(), high_snr, t, {}, {}, {}));
+            auto sf = s2.build_tx_frame(t, bl_s);
+            CHECK(m2.on_rx_frame(sf.data(), sf.size(), high_snr, t, {}, {}, {}));
+        };
+        // Complete Dial + 32 sounding + 1 bitload exchange -> now at first verify step (33).
+        for (int i = 0; i < 1 + MacTdd::kSoundingSteps + 1; ++i) ex2();
+        CHECK(m2.link_state() == LinkState::Training);
+        CHECK(m2.train_step() == MacTdd::kBitloadStep + 1);
+        uint32_t initial_bps = dmt_raw_bitrate(m2.rx_bits_per_tone());
+
+        // Drop 2 consecutive bit-loaded verify bursts -> 3rd build_tx_frame must back off to kBitloadStep in BPSK!
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            t += 180000;
+            bool bl_m = false;
+            auto mf = m2.build_tx_frame(t, bl_m);
+            CHECK(bl_m); // Still bit-loaded verification attempt
+            CHECK(mf[6] == MacTdd::kBitloadStep + 1);
+        }
+        t += 180000;
+        bool bl_m = false, bl_s = false;
+        auto backoff_frame = m2.build_tx_frame(t, bl_m);
+        CHECK(!bl_m); // Backed off to robust BPSK kBitloadStep!
+        CHECK(backoff_frame[6] == MacTdd::kBitloadStep);
+        CHECK(backoff_frame[7] == 3); // +3 dB margin backoff requested!
+        CHECK(s2.on_rx_frame(backoff_frame.data(), backoff_frame.size(), high_snr, t, {}, {}, {}));
+        auto backoff_ack = s2.build_tx_frame(t, bl_s);
+        CHECK(!bl_s);
+        CHECK(backoff_ack[7] == 3);
+        CHECK(m2.on_rx_frame(backoff_ack.data(), backoff_ack.size(), high_snr, t, {}, {}, {}));
+        CHECK(dmt_raw_bitrate(m2.rx_bits_per_tone()) < initial_bps); // Lower, safer bit-loading!
+        CHECK(std::memcmp(m2.tx_bits_per_tone(), s2.rx_bits_per_tone(), kDmtNumTones) == 0);
+        CHECK(std::memcmp(s2.tx_bits_per_tone(), m2.rx_bits_per_tone(), kDmtNumTones) == 0);
+
+        // Now pass all 4 verify exchanges -> Showtime!
+        for (int i = 0; i < MacTdd::kVerifySteps; ++i) ex2();
+        CHECK(m2.link_state() == LinkState::Showtime);
+    }
+
+    std::cout << "All MAC TDD-DMT unit tests passed!\n";
+    return 0;
 }

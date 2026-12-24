@@ -1,5 +1,5 @@
-; Zero-stall autopull PIO program for exact 32.000 kHz rail-to-rail digital TX on LINE_PIN.
-; 1 PIO clock cycle per bit with autopull enabled at 32 bits -> 0 ppm inter-word jitter!
+; Autopull PIO1 program for 32.000 MHz DMA-fed 1-bit Sigma-Delta DAC TX on GPIO27.
+; 1 PIO clock cycle per bit with autopull enabled at 32 bits (OSR=128 @ 250 kHz).
 
 .program line_tx
 

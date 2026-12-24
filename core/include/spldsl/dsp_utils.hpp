@@ -21,6 +21,7 @@ public:
     void reset();
     float process(float x);
     void process_block(const uint16_t* adc_in, float* out, size_t n, float& out_dc_mv);
+    void process_block_q12(const uint16_t* adc_in, int16_t* out_q12, size_t n, float& out_dc_mv);
 
 private:
     float alpha_;

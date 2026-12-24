@@ -3,37 +3,51 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+#include "pico.h"
+#define SPLDSL_RAM_FUNC(fn) __no_inline_not_in_flash_func(fn)
+#define SPLDSL_RAM_DATA(name) __not_in_flash(name)
+#else
+#define SPLDSL_RAM_FUNC(fn) fn
+#define SPLDSL_RAM_DATA(name)
+#endif
+
 namespace spldsl {
 
-// Baseband sample rate for both PIO digital TX and ADC DMA RX.
-constexpr uint32_t kSampleRateHz = 32000;
+// Baseband sample rate for both PIO1 Sigma-Delta DAC TX and ADC DMA RX.
+// 48 MHz / 192 = 250,000 Hz exact (0 ppm ADC error); PIO1 Sigma-Delta @ 32 MHz (OSR=128, 0 ppm on RP2040 & RP2350).
+constexpr uint32_t kSampleRateHz = 250000;
 
-// Maximum payload size per TDD burst (bytes, before FEC).
-constexpr size_t kMaxFrameBytes = 34;
+// DMT / OFDM parameters (real baseband DMT via 64-point conjugate-symmetric Q15 FFT/IFFT).
+constexpr size_t kDmtN = 64;
+constexpr size_t kDmtCp = 12;                 // 48 us CP @ 250 kHz (covers >3*tau of 10 kHz RC & multi-km echoes)
+constexpr size_t kDmtSymLen = kDmtN + kDmtCp; // 76 samples = 304 us (3289.47 sym/s)
+constexpr size_t kDmtNumTones = kDmtN / 2;    // 32 frequency bins (0 .. 125.0 kHz, 3906.25 Hz spacing)
+constexpr size_t kDmtFirstTone = 2;           // 7.81 kHz (above DC blocker & 50/60 Hz mains hum)
+constexpr size_t kDmtLastTone = 29;           // 113.28 kHz (cleanly inside 125.0 kHz Nyquist)
+constexpr size_t kDmtPilotToneA = 8;          // 31.25 kHz known BPSK pilot tone for residual CPE tracking
+constexpr size_t kDmtPilotToneB = 24;         // 93.75 kHz known BPSK pilot tone for residual CPE tracking
+constexpr size_t kDmtDataTones = (kDmtLastTone - kDmtFirstTone + 1) - 2; // 26 data tones
+
+// Maximum payload size per TDD burst (bytes, before CRC-16 + FEC).
+// 1024 bytes fits 7B MAC header + 3B speedtest header + 1014B bulk payload, or coalesced Opus frames + ARQ text.
+constexpr size_t kMaxFrameBytes = 1024;
 constexpr size_t kMaxTextPayload = 64;
-constexpr size_t kMaxVoicePayload = 24;
+constexpr size_t kMaxVoicePayload = 240;
 
-// Maximum digital TX / ADC RX burst buffer size in samples.
-// 4608 samples @ 32 kHz = 144 ms max burst (covers Tier 1 DSSS survival frames with margin).
-constexpr size_t kMaxBurstSamples = 4608;
+// Maximum TX / ADC RX burst buffer size in samples.
+// 10240 samples @ 250 kHz = 40.96 ms (covers 512B QPSK / 1024B 16-QAM & 64-QAM bursts & fits in RP2040 SRAM).
+constexpr size_t kMaxBurstSamples = 10240;
 
-// Telemetry visualization buffer sizes.
+// Telemetry visualization buffer sizes (total BLE stats packet = 214 bytes, single MTU notify).
 constexpr size_t kScopeSamples = 64;
-constexpr size_t kEyeSamples = 64;
-constexpr size_t kSpectrumBins = 32;
-
-// Manually selected PHY modulation tier (no auto-negotiation).
-enum class PhyTier : uint8_t {
-    Tier1_Dsss = 1,       // DSSS spread-spectrum survival (~533 bps raw, < 0 dB SNR)
-    Tier2_Fsk4 = 2,       // Square-wave 4-FSK + Goertzel soft-decision (~4000 bps raw)
-    Tier3_Manchester = 3, // Differential Manchester fast mode (~8000 bps raw, self-clocking)
-};
+constexpr size_t kSpectrumBins = kDmtNumTones; // 32 bins
 
 enum class LinkState : uint8_t {
-    Idle = 0,
+    Idle = 0,      // Offline (wire unplugged or no peer response)
     Dialing = 1,   // Phase 1: Handshake (DIAL / DIAL_ACK) locking session ID & TDD phase
-    Training = 2,  // Phase 2: 4x clean training round-trips verifying SNR & timing
-    Showtime = 3,  // Phase 3: Locked synchronous TDD carrying voice + ARQ text
+    Training = 2,  // Phase 2: Channel sounding, per-tone SNR measurement & bit-loading negotiation
+    Showtime = 3,  // Phase 3: Locked synchronous TDD-DMT carrying voice + ARQ text
 };
 
 enum class NodeRole : uint8_t {
@@ -51,19 +65,18 @@ enum class LogicalChannel : uint8_t {
 
 struct ModemConfig {
     NodeRole role = NodeRole::Master;
-    PhyTier active_tier = PhyTier::Tier3_Manchester;
-    uint32_t tdd_slot_us = 100000;       // 100 ms default TDD cadence
+    uint32_t tdd_slot_us = 120000;       // Upper bound for training and adaptive Showtime retries
     uint32_t stats_interval_us = 250000; // 4 Hz BLE telemetry updates
 };
 
-// Nominal raw bitrates per tier at Fs = 32000 Hz.
-inline uint32_t tier_raw_bitrate(PhyTier tier) {
-    switch (tier) {
-        case PhyTier::Tier3_Manchester: return 8000;
-        case PhyTier::Tier2_Fsk4:       return 4000;
-        case PhyTier::Tier1_Dsss:       return 2133;
+// Compute nominal raw DMT bitrate (bps) from a 32-tone bit-loading table.
+inline uint32_t dmt_raw_bitrate(const uint8_t bits_per_tone[kDmtNumTones]) {
+    uint32_t bits_per_sym = 0;
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
+        bits_per_sym += bits_per_tone[k];
     }
-    return 2133;
+    return (bits_per_sym * kSampleRateHz) / kDmtSymLen;
 }
 
 } // namespace spldsl

@@ -1,9 +1,11 @@
 #include "pico_line_hal.hpp"
+#include "sigma_delta_tx.hpp"
 
 #include "hardware/adc.h"
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
+#include "hardware/sync.h"
 #include "line_tx.pio.h"
 #include "pico/stdlib.h"
 #include "spldsl/config.hpp"
@@ -14,11 +16,11 @@ uint64_t PicoClockHal::now_us() const {
     return time_us_64();
 }
 
-PicoLineHal::PicoLineHal(uint line_gpio)
-    : line_gpio_(line_gpio), adc_input_(line_gpio - 26) {}
+PicoLineHal::PicoLineHal(uint tx_gpio, uint rx_gpio)
+    : tx_gpio_(tx_gpio), rx_gpio_(rx_gpio), adc_input_(rx_gpio - 26) {}
 
 void PicoLineHal::set_rx_window_samples(size_t samples) {
-    if (samples < 1000) samples = 1000;
+    if (samples < 512) samples = 512;
     if (samples > kMaxDmaSamples) samples = kMaxDmaSamples;
     if (dma_active_ && samples != rx_window_samples_) set_line_high_z();
     rx_window_samples_ = samples;
@@ -28,21 +30,25 @@ bool PicoLineHal::init() {
     pio_offset_ = pio_add_program(pio_, &line_tx_program);
     sm_ = pio_claim_unused_sm(pio_, true);
     pio_sm_config c = line_tx_program_get_default_config(pio_offset_);
-    sm_config_set_out_pins(&c, line_gpio_, 1);
-    sm_config_set_set_pins(&c, line_gpio_, 1);
+    sm_config_set_out_pins(&c, tx_gpio_, 1);
+    sm_config_set_set_pins(&c, tx_gpio_, 1);
     sm_config_set_out_shift(&c, true, true, 32); // Shift right, autopull at 32 bits
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
 
-    float div = static_cast<float>(clock_get_hz(clk_sys)) / static_cast<float>(kSampleRateHz);
+    float div = static_cast<float>(clock_get_hz(clk_sys)) / static_cast<float>(kSigmaDeltaClockHz);
     sm_config_set_clkdiv(&c, div);
     pio_sm_init(pio_, sm_, pio_offset_, &c);
 
+    // Initialize ADC0 on GPIO26 @ exact 250.000 kHz (48 MHz / 192 = 250,000 Hz, 0 ppm).
     adc_init();
-    adc_gpio_init(line_gpio_);
+    adc_gpio_init(rx_gpio_);
     adc_select_input(adc_input_);
     adc_fifo_setup(true, true, 1, false, false);
-    adc_set_clkdiv(1500.0f - 1.0f);
+    adc_set_clkdiv(192.0f - 1.0f);
 
+    // Claim unused DMA channels for ADC RX and PIO1 Sigma-Delta TX.
     dma_chan_ = dma_claim_unused_channel(true);
+    tx_dma_chan_ = dma_claim_unused_channel(true);
     set_line_high_z();
     return true;
 }
@@ -50,6 +56,7 @@ bool PicoLineHal::init() {
 void PicoLineHal::start_adc_dma() {
     adc_run(false);
     adc_fifo_drain();
+    hw_set_bits(&adc_hw->fcs, ADC_FCS_OVER_BITS);
 
     dma_channel_config cfg = dma_channel_get_default_config(dma_chan_);
     channel_config_set_transfer_data_size(&cfg, DMA_SIZE_16);
@@ -65,51 +72,102 @@ void PicoLineHal::start_adc_dma() {
 
 void PicoLineHal::set_line_high_z() {
     pio_sm_set_enabled(pio_, sm_, false);
+    if (dma_active_) {
+        // Safe per-channel abort BEFORE stopping ADC (avoids RP2040 DREQ abort stall; never write al1_ctrl = 0!).
+        dma_channel_abort(dma_chan_);
+        dma_active_ = false;
+    }
     adc_run(false);
-    if (dma_active_) dma_channel_abort(dma_chan_);
-    adc_gpio_init(line_gpio_); // High-Z analog input
+    // Switch TX pin (GPIO27) to true High-Z so the shared copper node is unloaded during RX.
+    gpio_init(tx_gpio_);
+    gpio_set_dir(tx_gpio_, GPIO_IN);
+    gpio_disable_pulls(tx_gpio_);
+    gpio_set_input_enabled(tx_gpio_, false);
+
+    // Ensure RX pin (GPIO26 / ADC0) is ready for ADC capture.
+    adc_gpio_init(rx_gpio_);
     adc_select_input(adc_input_);
     adc_fifo_drain();
-    dma_active_ = false;
 }
 
-bool PicoLineHal::transmit_digital(const uint8_t* samples_01, size_t count) {
-    if (!samples_01 || count == 0) return false;
+static bool __not_in_flash_func(stream_sigma_delta_tx_dma)(PIO pio, uint sm, int tx_dma_chan,
+                                                           uint32_t tx_buf[2][512], size_t chunk_words,
+                                                           const int16_t* samples_q15, size_t count) {
+    SigmaDeltaTxState st{
+        samples_q15,
+        count,
+        0,
+        kWakeChirpSamples + kLeadInSamples + count + kTailSamples,
+        4096,
+        0,
+        0,
+    };
 
-    // 6 ms TDD turnaround guard so peer's 4 ms post-TX blanking has cleanly ended.
-    sleep_ms(6);
+    size_t n0 = fill_pdm_chunk(st, tx_buf[0], chunk_words);
+    if (n0 == 0) return false;
 
-    adc_run(false);
+    dma_channel_config cfg = dma_channel_get_default_config(tx_dma_chan);
+    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
+    channel_config_set_read_increment(&cfg, true);
+    channel_config_set_write_increment(&cfg, false);
+    channel_config_set_dreq(&cfg, pio_get_dreq(pio, sm, true));
+    dma_channel_configure(tx_dma_chan, &cfg, &pio->txf[sm], tx_buf[0], n0, false);
+
+    // Pre-fill 4 midscale words in the 8-word TX FIFO, clear TXSTALL, then start DMA + PIO.
+    for (int i = 0; i < 4; ++i) pio_sm_put(pio, sm, kPdm32[16]);
+    pio->fdebug = 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);
+    dma_channel_start(tx_dma_chan);
+    pio_sm_set_enabled(pio, sm, true);
+
+    size_t cur = 0;
+    while (true) {
+        size_t next = cur ^ 1u;
+        size_t n_next = fill_pdm_chunk(st, tx_buf[next], chunk_words);
+        dma_channel_wait_for_finish_blocking(tx_dma_chan);
+        if (n_next == 0) break;
+        dma_channel_transfer_from_buffer_now(tx_dma_chan, tx_buf[next], n_next);
+        cur = next;
+    }
+
+    bool stalled = (pio->fdebug & (1u << (PIO_FDEBUG_TXSTALL_LSB + sm))) != 0;
+    while (!pio_sm_is_tx_fifo_empty(pio, sm)) {
+        tight_loop_contents();
+    }
+    return stalled;
+}
+
+bool PicoLineHal::transmit_analog(const int16_t* samples_q15, size_t count) {
+    if (!samples_q15 || count == 0) return false;
+
+    // 500 us TDD turnaround guard so peer's 350 us post-TX blanking has cleanly ended.
+    sleep_us(500);
+
     if (dma_active_) {
         dma_channel_abort(dma_chan_);
         dma_active_ = false;
     }
+    adc_run(false);
     adc_fifo_drain();
 
-    pio_gpio_init(pio_, line_gpio_);
-    pio_sm_set_consecutive_pindirs(pio_, sm_, line_gpio_, 1, true);
+    // Connect GPIO27 to PIO1 push-pull output for 32 MHz DMA-fed 1-bit Sigma-Delta DAC TX.
+    pio_gpio_init(pio_, tx_gpio_);
+    gpio_set_drive_strength(tx_gpio_, GPIO_DRIVE_STRENGTH_8MA);
+    gpio_set_slew_rate(tx_gpio_, GPIO_SLEW_RATE_FAST);
+    pio_sm_set_consecutive_pindirs(pio_, sm_, tx_gpio_, 1, true);
     pio_sm_clear_fifos(pio_, sm_);
     pio_sm_restart(pio_, sm_);
-    pio_sm_set_enabled(pio_, sm_, true);
 
-    for (size_t i = 0; i < count; i += 32) {
-        uint32_t word = 0;
-        for (size_t b = 0; b < 32 && (i + b) < count; ++b) {
-            if (samples_01[i + b]) word |= (1u << b);
-        }
-        pio_sm_put_blocking(pio_, sm_, word);
+    if (stream_sigma_delta_tx_dma(pio_, sm_, tx_dma_chan_, tx_pdm_buf_, kTxChunkWords, samples_q15, count)) {
+        ++tx_stalls_;
     }
 
-    while (!pio_sm_is_tx_fifo_empty(pio_, sm_)) {
-        tight_loop_contents();
-    }
-    sleep_us(1100); // Drain final 32-bit word (1 ms @ 32 kHz)
+    sleep_us(8); // Drain final 32-bit word (1.0 us @ 32 MHz) with margin
     pio_sm_set_enabled(pio_, sm_, false);
-    pio_sm_set_consecutive_pindirs(pio_, sm_, line_gpio_, 1, false);
+    pio_sm_set_consecutive_pindirs(pio_, sm_, tx_gpio_, 1, false);
     set_line_high_z();
 
-    // 4 ms post-TX blanking prevents false self-triggering on our own pin release decay!
-    blank_until_us_ = time_us_64() + 4000;
+    // 350 us post-TX blanking prevents false self-triggering on our own High-Z release transient.
+    blank_until_us_ = time_us_64() + 350;
     return true;
 }
 
@@ -119,21 +177,20 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
     if (dma_active_) {
         if (dma_channel_is_busy(dma_chan_)) {
             // Early-stop end-of-burst detection: once the peer finishes TX and releases
-            // the wire to High-Z, stop DMA after 8 ms of silence instead of waiting the
-            // full 90-128 ms window. Cuts TDD RTT in half for real-time voice!
+            // GPIO27 to High-Z, stop DMA after ~768 us of silence instead of waiting full 40.96 ms.
             size_t remaining = dma_hw->ch[dma_chan_].transfer_count;
             size_t written = (remaining <= rx_window_samples_) ? (rx_window_samples_ - remaining) : 0;
-            if (written >= 800 && written >= last_checked_written_ + 128) {
+            if (written >= 280 && written >= last_checked_written_ + 96) {
                 uint32_t sum_abs_diff = 0;
-                uint16_t prev = dma_buf_[written - 128] & 0x0FFFu;
-                for (size_t i = written - 127; i < written; ++i) {
+                uint16_t prev = dma_buf_[written - 96] & 0x0FFFu;
+                for (size_t i = written - 95; i < written; ++i) {
                     uint16_t cur = dma_buf_[i] & 0x0FFFu;
                     int32_t d = static_cast<int32_t>(cur) - static_cast<int32_t>(prev);
                     sum_abs_diff += static_cast<uint32_t>(d < 0 ? -d : d);
                     prev = cur;
                 }
                 last_checked_written_ = written;
-                if (sum_abs_diff < 127u * 8u) {
+                if (sum_abs_diff < 95u * 40u) {
                     ++quiet_chunks_;
                 } else {
                     quiet_chunks_ = 0;
@@ -149,7 +206,7 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
                     return n;
                 }
             }
-            return 0; // Non-blocking: let BLE poll run at full speed while DMA fills
+            return 0;
         }
         dma_active_ = false;
         adc_run(false);
@@ -160,20 +217,27 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
         return n;
     }
 
-    // Respect post-TX blanking window so we never self-trigger on our own release transient.
+    // Respect post-TX blanking window so we never self-trigger.
     if (time_us_64() < blank_until_us_) {
         return 0;
     }
 
-    // Fast 120 us edge-trigger: 50/60 Hz hum moves <3 counts, real preamble jumps >400 counts.
+    // Fast 28 us energy/slew trigger: rejects floating-wire hum & RF glitches, triggers cleanly on chirp.
     uint16_t min_v = 4095, max_v = 0;
-    for (int i = 0; i < 6; ++i) {
+    uint32_t slew_sum = 0;
+    uint16_t prev_v = 0;
+    for (int i = 0; i < 8; ++i) {
         uint16_t v = adc_read();
         if (v < min_v) min_v = v;
         if (v > max_v) max_v = v;
-        if (i < 5) sleep_us(20);
+        if (i > 0) {
+            int32_t d = static_cast<int32_t>(v) - static_cast<int32_t>(prev_v);
+            slew_sum += static_cast<uint32_t>(d < 0 ? -d : d);
+        }
+        prev_v = v;
+        if (i < 7) sleep_us(4);
     }
-    if ((max_v - min_v) >= 400) {
+    if ((max_v - min_v) >= 400 && slew_sum >= 450) {
         start_adc_dma();
     }
     return 0;

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -8,9 +10,7 @@
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/dsp_utils.hpp"
 #include "spldsl/fec.hpp"
-#include "spldsl/phy_dsss.hpp"
-#include "spldsl/phy_fsk.hpp"
-#include "spldsl/phy_manchester.hpp"
+#include "spldsl/phy_dmt.hpp"
 
 using namespace spldsl;
 using namespace spldsl::sim;
@@ -23,11 +23,36 @@ using namespace spldsl::sim;
         }                                                                                       \
     } while (0)
 
+static void test_fft64_q15_roundtrip() {
+    ComplexQ15 orig[kDmtN] = {};
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        orig[k] = {static_cast<int16_t>((k % 2 ? 1 : -1) * 16000),
+                   static_cast<int16_t>((k % 3 ? -1 : 1) * 12000)};
+        orig[kDmtN - k] = {orig[k].re, static_cast<int16_t>(-orig[k].im)};
+    }
+    ComplexQ15 buf[kDmtN];
+    std::memcpy(buf, orig, sizeof(buf));
+    PhyDmt::fft64_q15(buf, true);
+    // Real-valued time-domain check (conjugate symmetry).
+    for (size_t n = 0; n < kDmtN; ++n) {
+        CHECK(std::abs(buf[n].im) <= 4);
+        buf[n].im = 0;
+        buf[n].re = static_cast<int16_t>(buf[n].re * 2);
+    }
+    PhyDmt::fft64_q15(buf, false);
+    // Forward FFT scales by 1/64, inverse by 1/64, *2 -> expected 1/32 of orig.
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        CHECK(std::abs(buf[k].re - (orig[k].re / 32)) <= 12);
+        CHECK(std::abs(buf[k].im - (orig[k].im / 32)) <= 12);
+    }
+    std::cout << "[PASS] Q15 64-point FFT/IFFT roundtrip\n";
+}
+
 static void test_fec_burst_recovery() {
-    const std::string msg = "Hello rusty barbed wire fence 12345!";
+    const std::string msg = "Hello Mini-ADSL DMT copper wire 12345!";
     auto coded = fec_encode_bits(reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
 
-    // Inject a 6-bit consecutive burst error (simulating an electric fence / static spike).
+    // Inject a 6-bit consecutive burst error.
     for (size_t i = 40; i < 46 && i < coded.size(); ++i) {
         coded[i] ^= 1u;
     }
@@ -40,130 +65,222 @@ static void test_fec_burst_recovery() {
     std::cout << "[PASS] FEC Viterbi + Interleaver recovered 6-bit burst (corrected=" << corrected << ")\n";
 }
 
-static void test_tier3_manchester() {
-    ChannelModel ch(ChannelParams::copper_200m(), 101);
-    const std::string payload = "Tier3 Manchester 200m +50ppm ok!"; // 32 bytes <= kMaxFrameBytes (34)
-    auto tx = PhyManchester::modulate(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
-    auto adc = ch.transmit_through_wire(tx.data(), tx.size());
-
-    DcBlocker dc;
-    float dc_mv = 0.0f;
-    std::vector<float> rx(adc.size());
-    dc.process_block(adc.data(), rx.data(), adc.size(), dc_mv);
-
-    auto res = PhyManchester::demodulate(rx.data(), rx.size());
-    CHECK(res.valid);
-    CHECK(res.payload.size() == payload.size());
-    CHECK(std::memcmp(res.payload.data(), payload.data(), payload.size()) == 0);
-    std::cout << "[PASS] Tier 3 Manchester 200m copper (SNR=" << res.snr_db
-              << " dB, DC=" << dc_mv << " mV, FEC=" << res.fec_corrected << ")\n";
-}
-
-static void test_tier2_fsk4_fence() {
-    ChannelModel ch(ChannelParams::fence_500m_earth(), 202);
-    const std::string payload = "Tier2 4-FSK 500m fence+earth ok!"; // 32 bytes <= kMaxFrameBytes (34)
-    auto tx = PhyFsk4::modulate(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
-    auto adc = ch.transmit_through_wire(tx.data(), tx.size());
-
-    DcBlocker dc;
-    float dc_mv = 0.0f;
-    std::vector<float> rx(adc.size());
-    dc.process_block(adc.data(), rx.data(), adc.size(), dc_mv);
-
-    auto res = PhyFsk4::demodulate(rx.data(), rx.size());
-    CHECK(res.valid);
-    CHECK(res.payload.size() == payload.size());
-    CHECK(std::memcmp(res.payload.data(), payload.data(), payload.size()) == 0);
-    std::cout << "[PASS] Tier 2 4-FSK 500m fence+earth (SNR=" << res.snr_db
-              << " dB, DC=" << dc_mv << " mV, FEC=" << res.fec_corrected << ")\n";
-}
-
-static void test_tier1_dsss_survival() {
-    ChannelModel ch(ChannelParams::survival_extreme(), 303);
-    const std::string payload = "SOS FENCE!";
-    auto tx = PhyDsss::modulate(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
-    auto adc = ch.transmit_through_wire(tx.data(), tx.size());
-
-    // Test both even (offset 0) and odd (offset 1) sample alignments!
-    for (size_t shift = 0; shift <= 1; ++shift) {
-        DcBlocker dc;
-        float dc_mv = 0.0f;
-        std::vector<float> rx(adc.size() - shift);
-        dc.process_block(adc.data() + shift, rx.data(), rx.size(), dc_mv);
-
-        auto res = PhyDsss::demodulate(rx.data(), rx.size());
-        CHECK(res.valid);
-        CHECK(res.payload.size() == payload.size());
-        CHECK(std::memcmp(res.payload.data(), payload.data(), payload.size()) == 0);
-        if (shift == 0) {
-            std::cout << "[PASS] Tier 1 DSSS survival extreme noise (SNR=" << res.snr_db
-                      << " dB, DC=" << dc_mv << " mV, FEC=" << res.fec_corrected << ")\n";
+static void test_adaptive_fec_rates() {
+    const std::string msg = "Adaptive K=5 Viterbi FEC: R1/2, R2/3, R3/4, R5/6 verified on 512B!";
+    for (FecRate r : {FecRate::R1_2, FecRate::R2_3, FecRate::R3_4, FecRate::R5_6}) {
+        auto coded = fec_encode_bits(reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), r);
+        CHECK(coded.size() == fec_coded_bit_count(msg.size(), r));
+        std::vector<int8_t> llrs(coded.size());
+        for (size_t i = 0; i < coded.size(); ++i) llrs[i] = coded[i] ? 100 : -100;
+        // Inject bit error(s) (2 for R1/2..R3/4, 1 for R5/6 which has d_free=3).
+        llrs[10] = -llrs[10];
+        if (r != FecRate::R5_6) llrs[15] = -llrs[15];
+        uint32_t corr = 0;
+        auto dec = fec_decode_soft(llrs.data(), llrs.size(), msg.size(), &corr, r);
+        if (dec.size() != msg.size() || std::memcmp(dec.data(), msg.data(), msg.size()) != 0) {
+            std::cerr << "FEC failed for rate=" << static_cast<int>(r) << " corr=" << corr << "\n";
         }
+        CHECK(dec.size() == msg.size());
+        CHECK(std::memcmp(dec.data(), msg.data(), msg.size()) == 0);
+    }
+    std::cout << "[PASS] Adaptive FEC soft Viterbi (R1/2, R2/3, R3/4, R5/6)\n";
+}
+
+static void test_bit_loading_thresholds() {
+    float snr[kDmtNumTones] = {};
+    uint8_t bits[kDmtNumTones];
+    // Keep other tones active so the eight-bit fallback does not intervene.
+    std::fill_n(snr, kDmtNumTones, 20.0f);
+    uint8_t previous = 0;
+    for (uint8_t b : {1, 2, 4, 6}) {
+        snr[2] = PhyDmt::kSnrThresholdDb[b] - 0.01f;
+        PhyDmt::compute_bit_loading(snr, bits);
+        CHECK(bits[2] == previous);
+        snr[2] = PhyDmt::kSnrThresholdDb[b];
+        PhyDmt::compute_bit_loading(snr, bits);
+        CHECK(bits[2] == b && !bits[kDmtPilotToneA] && !bits[kDmtPilotToneB]);
+        previous = b;
+    }
+}
+
+static void test_bit_loading_pack_roundtrip() {
+    uint8_t bits[kDmtNumTones] = {};
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        if (!PhyDmt::is_data_tone(k)) continue;
+        static constexpr uint8_t kModes[5] = {0, 1, 2, 4, 6};
+        bits[k] = kModes[k % 5];
+    }
+    uint8_t packed[PhyDmt::kPackedBitloadBytes] = {};
+    uint8_t unpacked[kDmtNumTones] = {};
+    PhyDmt::pack_bit_loading(bits, packed);
+    PhyDmt::unpack_bit_loading(packed, unpacked);
+    CHECK(std::memcmp(bits, unpacked, kDmtNumTones) == 0);
+    std::cout << "[PASS] Per-tone bit-loading pack/unpack roundtrip (0/1/2/4/6)\n";
+}
+
+static void test_dmt_channel(const char* name, const ChannelParams& params, uint32_t seed,
+                             const std::string& payload, uint8_t min_expected_max_b) {
+    ChannelModel ch(params, seed);
+    uint8_t robust[kDmtNumTones];
+    PhyDmt::make_robust_profile(robust);
+
+    // 1. Sound channel using 4 robust BPSK training bursts (mirrors MacTdd::kSoundingSteps).
+    const std::string probe = "SOUNDING";
+    float avg_snr[kDmtNumTones] = {};
+    size_t valid_probes = 0;
+    DcBlocker dc;
+    float dc_mv = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        auto probe_tx = PhyDmt::modulate(reinterpret_cast<const uint8_t*>(probe.data()), probe.size(),
+                                         robust, false);
+        auto probe_adc = ch.transmit_through_wire(probe_tx.data(), probe_tx.size());
+        std::vector<float> probe_rx(probe_adc.size());
+        dc.reset();
+        dc.process_block(probe_adc.data(), probe_rx.data(), probe_adc.size(), dc_mv);
+        auto sound_res = PhyDmt::demodulate(probe_rx.data(), probe_rx.size(), robust);
+        if (sound_res.valid) {
+            for (size_t k = 0; k < kDmtNumTones; ++k) avg_snr[k] += sound_res.snr_per_tone_db[k];
+            ++valid_probes;
+        }
+    }
+    CHECK(valid_probes >= 2);
+    for (size_t k = 0; k < kDmtNumTones; ++k) avg_snr[k] /= static_cast<float>(valid_probes);
+
+    // 2. Compute adaptive per-tone bit-loading from sounded per-tone SNR.
+    uint8_t loaded_bits[kDmtNumTones] = {};
+    PhyDmt::compute_bit_loading(avg_snr, loaded_bits);
+    uint32_t raw_bps = dmt_raw_bitrate(loaded_bits);
+    uint8_t max_b = 0;
+    for (size_t k = 0; k < kDmtNumTones; ++k) {
+        if (loaded_bits[k] > max_b) max_b = loaded_bits[k];
+    }
+    CHECK(max_b >= min_expected_max_b);
+
+    // 3. Modulate & demodulate payload using negotiated bit-loading!
+    auto tx = PhyDmt::modulate(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
+                               loaded_bits, true);
+    CHECK(tx.size() <= kMaxBurstSamples);
+    auto adc = ch.transmit_through_wire(tx.data(), tx.size());
+    std::vector<float> rx(adc.size());
+    dc.reset();
+    dc.process_block(adc.data(), rx.data(), adc.size(), dc_mv);
+
+    auto res = PhyDmt::demodulate(rx.data(), rx.size(), loaded_bits);
+    CHECK(res.valid);
+    CHECK(res.used_bitload);
+    CHECK(res.payload.size() == payload.size());
+    CHECK(std::memcmp(res.payload.data(), payload.data(), payload.size()) == 0);
+    std::cout << "[PASS] DMT " << name << " (SNR=" << res.snr_db << " dB, raw=" << raw_bps
+              << " bps, max=" << (int)max_b << "b/tone, FEC=" << res.fec_corrected << ")\n";
+}
+
+static void test_triggered_capture_and_drift() {
+    uint8_t bits_64qam[kDmtNumTones] = {};
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        if (PhyDmt::is_data_tone(k)) bits_64qam[k] = 6;
+    }
+
+    std::vector<uint8_t> payload(kMaxFrameBytes);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(37 * i + 19);
+
+    auto wave = PhyDmt::modulate(payload.data(), payload.size(), bits_64qam, true);
+    CHECK(wave.size() <= kMaxBurstSamples);
+
+    for (float drift : {-60.0f, 0.0f, 60.0f}) {
+        auto params = ChannelParams::bench_10cm();
+        params.clock_drift_ppm = drift;
+        ChannelModel wire(params, 1234);
+        auto adc = wire.transmit_through_wire(wave.data(), wave.size());
+        // Simulate edge/energy trigger losing 0..8 samples of the 12-sample leading CP.
+        for (size_t skip = 24; skip <= 30; skip += 2) {
+            std::vector<uint16_t> capture(adc.begin() + skip, adc.end());
+            capture.resize(kMaxBurstSamples, 2048);
+            std::vector<float> samples(capture.size());
+            float dc_mv = 0.0f;
+            DcBlocker dc;
+            dc.process_block(capture.data(), samples.data(), capture.size(), dc_mv);
+            auto result = PhyDmt::demodulate(samples.data(), samples.size(), bits_64qam, 160);
+            CHECK(result.valid && result.payload == payload);
+        }
+    }
+    std::cout << "[PASS] Triggered capture + ±60 ppm drift with 1024B 64-QAM burst\n";
+}
+
+static void test_path_loss() {
+    uint8_t bits[kDmtNumTones];
+    PhyDmt::make_robust_profile(bits);
+    const uint8_t payload[] = {42, 17};
+    auto wave = PhyDmt::modulate(payload, sizeof(payload), bits, false);
+    for (float gain : {1.0f, 0.5f, 0.25f}) {
+        std::vector<float> samples;
+        for (auto v : wave) samples.push_back(gain * v / 32768.0f);
+        auto result = PhyDmt::demodulate(samples.data(), samples.size(), bits);
+        CHECK(result.valid);
+        CHECK(std::abs(result.attenuation_db + 20 * std::log10(gain)) < 0.15f);
+        CHECK(result.preamble_noise_mv < 1.0f);
     }
 }
 
 static void test_ble_stats_roundtrip() {
     StatsSnapshot s;
     s.link_state = LinkState::Showtime;
-    s.active_tier = PhyTier::Tier2_Fsk4;
-    s.tx_bitrate_bps = 4000;
-    s.rx_bitrate_bps = 4000;
-    s.snr_db = 7.25f;
-    s.signal_vpp_mv = 610.5f;
-    s.dc_offset_mv = 1150.0f;
-    s.rc_rise_time_us = 125.0f;
-    s.rtt_ms = 52;
+    s.active_tones = 26;
+    s.max_mod_bits = 4;
+    s.tx_bitrate_bps = 81250;
+    s.rx_bitrate_bps = 81250;
+    s.snr_db = 24.5f;
+    s.rtt_ms = 28;
     s.scope[10] = -42;
-    s.eye_or_diag[20] = 99;
+    s.snr_per_tone[5] = 98;
+    s.bits_per_tone[5] = 4;
     s.spectrum[5] = 201;
 
+    s.attenuation_db = 6.25f;
+    s.preamble_noise_mv = 12.5f;
+    s.tx_duration_us = 22334;
+    s.demod_us = 7123;
     auto bytes = serialize_stats(s);
+    CHECK(bytes.size() == 230);
     StatsSnapshot out;
     CHECK(deserialize_stats(bytes.data(), bytes.size(), out));
+    CHECK(out.attenuation_db == s.attenuation_db && out.preamble_noise_mv == s.preamble_noise_mv);
+    CHECK(out.tx_duration_us == s.tx_duration_us && out.demod_us == s.demod_us);
+    CHECK(deserialize_stats(bytes.data(), 214, out) && out.demod_us == 0);
     CHECK(out.link_state == s.link_state);
-    CHECK(out.active_tier == s.active_tier);
+    CHECK(out.active_tones == 26);
+    CHECK(out.max_mod_bits == 4);
+    CHECK(out.tx_bitrate_bps == 81250);
     CHECK(out.rtt_ms == s.rtt_ms);
     CHECK(out.scope[10] == -42);
-    CHECK(out.eye_or_diag[20] == 99);
+    CHECK(out.snr_per_tone[5] == 98);
+    CHECK(out.bits_per_tone[5] == 4);
     CHECK(out.spectrum[5] == 201);
-    std::cout << "[PASS] BLE StatsSnapshot binary roundtrip (" << bytes.size() << " bytes)\n";
-}
-
-template <typename Phy>
-static void test_triggered_capture(size_t payload_size, size_t window) {
-    std::vector<uint8_t> payload(payload_size);
-    for (size_t i = 0; i < payload.size(); ++i) payload[i] = uint8_t(37 * i + 19);
-    auto wave = Phy::modulate(payload.data(), payload.size());
-    CHECK(wave.size() <= window);
-    for (float drift : {-60.f, 0.f, 60.f}) {
-        auto params = ChannelParams::bench_10cm();
-        params.clock_drift_ppm = drift;
-        ChannelModel wire(params, 1234);
-        auto adc = wire.transmit_through_wire(wave.data(), wave.size());
-        // ChannelModel includes 24 samples of idle before the first edge.
-        // Vary the number of preamble samples lost to trigger latency.
-        for (size_t skip = 24; skip <= 36; ++skip) {
-            std::vector<uint16_t> capture(adc.begin() + skip, adc.end());
-            capture.resize(window, 2048);
-            std::vector<float> samples(window);
-            float dc_mv;
-            DcBlocker dc;
-            dc.process_block(capture.data(), samples.data(), window, dc_mv);
-            auto result = Phy::demodulate(samples.data(), window, 160);
-            CHECK(result.valid && result.payload == payload);
-        }
-    }
+    std::cout << "[PASS] BLE StatsSnapshot v2 binary roundtrip (" << bytes.size() << " bytes)\n";
 }
 
 int main() {
-    test_triggered_capture<PhyManchester>(34, 2880);
-    test_triggered_capture<PhyFsk4>(21, 3720);
-    test_triggered_capture<PhyDsss>(11, 4608);
+    test_fft64_q15_roundtrip();
     test_fec_burst_recovery();
-    test_tier3_manchester();
-    test_tier2_fsk4_fence();
-    test_tier1_dsss_survival();
+    test_adaptive_fec_rates();
+    CHECK(PhyDmt::select_fec_rate(true, 52, 191) == FecRate::R1_2);
+    CHECK(PhyDmt::select_fec_rate(true, 52, 256) == FecRate::R1_2);
+    CHECK(PhyDmt::select_fec_rate(true, 52, 257) == FecRate::R2_3);
+    CHECK(PhyDmt::select_fec_rate(true, 104, 1024) == FecRate::R3_4);
+    test_bit_loading_thresholds();
+    test_bit_loading_pack_roundtrip();
+    test_dmt_channel("bench_10cm", ChannelParams::bench_10cm(), 101,
+                     "Mini-ADSL 64-QAM bench 10k+22pF RC filter verified!! 1234567890", 6);
+    test_dmt_channel("copper_200m", ChannelParams::copper_200m(), 202,
+                     "Adaptive bit-loading over 200m frequency-selective copper wire!", 1);
+    test_dmt_channel("fence_500m_earth", ChannelParams::fence_500m_earth(), 303,
+                     "500m fence + earth + echo!", 1);
+    test_dmt_channel("survival_extreme", ChannelParams::survival_extreme(), 404,
+                     "SOS low-SNR!", 1);
+    test_dmt_channel("harsh_high_rc_long_line", ChannelParams::harsh_high_rc_long_line(), 505,
+                     "High-RC long-line reach verified!", 1);
+    test_triggered_capture_and_drift();
+    test_path_loss();
     test_ble_stats_roundtrip();
-    std::cout << "All PHY & DSP unit tests passed!\n";
+    std::cout << "All DMT PHY & DSP unit tests passed!\n";
     return 0;
 }

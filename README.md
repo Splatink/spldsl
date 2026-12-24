@@ -1,30 +1,50 @@
-# SPLDSL — Single-Wire Digital Line Protocol over Copper & Fences
+# SPLDSL — Mini-ADSL (TDD-DMT / OFDM) Copper Wireline Modem
 
-Custom digital wireline modem (`core/libspldsl`), PIO firmware for **Raspberry Pi Pico W (RP2040)** and **Pico 2 W (RP2350)** (`firmware/pico-sdk/`), desktop channel simulator/tests (`sim/`), and **Web Bluetooth** analyzer with a bandwidth test (`web/`).
+Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico W (RP2040, Master, `SPLDSL-PICO-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-PICO-B`)** (`firmware/pico-sdk/`), desktop channel simulator and unit tests (`sim/`), and **Web Serial (USB)** ADSL analyzer with live per-tone SNR, bit-loading, Pico-to-Pico wire speedtest, ARQ chat, and Opus audio/file streaming (`web/`).
 
-## Hardware Wiring (Zero External Components)
-- **Pico W `GPIO26`** ↔ **Pico 2 W `GPIO26`** (single signal wire / fence)
-- **Pico W `GND`** ↔ **Pico 2 W `GND`** (return wire or earth ground)
+## Hardware Wiring (Both Boards)
+- **TX**: `GPIO27` → `10 kΩ` resistor → shared **Copper Line** node → `22 pF` capacitor → `GND`
+  - Driven by a 32.000 MHz DMA-fed **PIO1 1-bit Sigma-Delta DAC** (OSR = 128 at 250 kHz baseband, 0 ppm on RP2040 & RP2350); switched to **High-Z** during RX.
+- **RX**: `GPIO26` (`ADC0`) connected directly to the shared **Copper Line** node, plus shared `GND` between both boards.
+- **Status LED (`GPIO15`)**:
+  - **Offline** (`Idle`): off
+  - **Dialing**: slow blink (1 Hz)
+  - **Training**: fast blink (5 Hz)
+  - **Showtime**: solid on
 
-## Architecture
-- The main loop handles the modem, USB diagnostics and BLE queues. BTstack runs in the background. PIO transmits at 32 kHz and a single edge-triggered ADC DMA buffer captures replies at 32 kHz.
-- Both nodes must select the same tier.
-  - **Tier 3** uses Manchester encoding at 8 kbps raw.
-  - **Tier 2** uses square-wave 4-FSK and Goertzel detection at 4 kbps raw.
-  - **Tier 1** uses 15-chip DSSS at about 2.13 kbps raw and carries text only.
-- Browser speech is temporarily disabled because continuous speech loses frames on the bench setup. To re-enable the existing controls, microphone and playback, set `speechEnabled` to `true` in `web/src/main.ts` and rebuild. The firmware still supports voice packets.
+## Dual-Core & DMT/OFDM Architecture
+- **Core 0**: SLIP-framed USB CDC **Web Serial** host bridge (12 Mbps, zero BLE overhead) and `GPIO15` status LED.
+- **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, SRAM ping-pong DMA-fed 32 MHz PIO1 Sigma-Delta TX, 250 kHz ADC DMA RX (`48 MHz / 192`, 0 ppm) with early silence stop, 64-point rounded Q15 FFT/IFFT, 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
+- **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
+- **ADSL Handshake**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged.
 
-## Bandwidth test
+## Showtime timing and rate changes
 
-Connect to either Pico in the web app. Once the link shows **Showtime**, select **Start test**. The meter shows the average upload rate from this browser to the other Pico. Select **Stop test** to cancel. To measure the other direction, connect to the opposite Pico and start a separate run.
+Both boards need matching firmware. The transmitter interpolates each 250 kHz sample into four 1 MHz density values. Second-order error feedback shapes the rounding error at that stage. Each value selects a 32-bit pulse pattern for the 32 MHz PIO output. The sync scan, FFT, and soft Viterbi decoder run from SRAM on both boards.
 
-The test divides the number of acknowledged payload bits by 12 seconds. It includes time spent on Bluetooth, coding, retries and turnaround. The raw modulation rate is displayed separately. The test uses the existing reliable text channel and needs no firmware update or second browser. If a browser is open at the far end, use the updated frontend there too so it filters test packets from chat.
+A 10,240-sample capture lasts 40.96 ms. The MAC reserves 400 samples for capture timing and fits a single frame to the remaining window using the current tone profile and FEC rate. A full 1024-byte frame can carry 1014 speed-test bytes. The Master waits for a reply after TX ends, using three times the measured RTT plus 25 ms, bounded to 65–100 ms by default. An active ADC capture defers retransmission.
 
-Each probe fills one fragment (24, 11 or 1 payload bytes on tiers 3, 2 or 1). The browser keeps at most two probes outstanding. It ignores duplicate, unrelated and late acknowledgments. Local chat and tier changes pause during a run. After measurement the meter allows up to three seconds for outstanding probes to clear before another test or tier change. Other traffic on the wire can affect the result.
+The base SNR thresholds for BPSK, QPSK, 16-QAM and 64-QAM are 4, 10, 17 and 24 dB respectively. Training adds 2 dB before any verification backoff. The dashboard shows those nominal training levels. Showtime upgrades require another 2.5 dB of headroom and downgrades allow a 1.5 dB dip. A single burst’s average SNR can differ from the filtered SNR of individual tones.
+
+Both receivers track per-tone SNR. Every 48 received data frames they check for changes with hysteresis. The Slave can request a change using two spare header bytes when there is no text ACK. The Master coordinates a robust BPSK exchange of both tables, also polling after three missing replies. A lost ACK causes the same exchange to repeat before data resumes. Voice stays best effort.
+
+The desktop simulator exercises baseband waveforms and clock drift. The separate transmitter test checks pulse density and error feedback across DMA chunk boundaries. Measure line SNR, TX stalls (`st`), demodulation time (`dmu`), and acknowledged goodput on the boards.
+
+## Bandwidth Test & Audio Streaming
+- **Pico-to-Pico Wire Speedtest**: Connect to either Pico over USB Serial in the web app (`web/`). Once in **Showtime**, select **Start test** — the two Picos run a 12-second acknowledged transfer directly over the copper wire and report live wire goodput to the speed dial.
+- **Audio & Voice**: Powered by WebCodecs **Opus** (`Auto`, `Opus 6k`, `Opus 12k`, `Opus 24k`). Supports **Hold to talk**, **Open mic**, and **Pick audio file → Stream** to play any local `.mp3`/`.wav`/`.ogg`/`.m4a` file directly over the copper line.
+
+Auto selects 24 kbps at 150 kbps raw TX and above, 12 kbps at 55 kbps and above, and 6 kbps below that. The 24 kbps profile sends one 180-byte constant-rate packet every 60 ms. Frames up to 256 bytes use rate-1/2 FEC for extra protection. Larger frames use the negotiated profile’s coding rate. Raw link speed alone cannot guarantee continuous delivery, especially with traffic in both directions.
+
+### Reading the line measurements
+
+Line attenuation compares the received power shared by both preamble copies with the nominal transmitted tone power. It includes the transmitter, filter, wire and receiver. Preamble noise estimates in-band RMS disagreement between the copies, including switching ripple and timing effects. The quiet floor uses the least variable 16-sample window in a capture. RX error rate counts rejected captures, including sync failures, and excludes missed triggers.
+
+The original 214-byte telemetry packet is still readable. New firmware appends 16 bytes for attenuation, preamble noise and TX and demodulation times. The desktop diagnostic `build/sim/pdm_sweep` runs the firmware pulse generator through a one-pole 10 kΩ RC model, then sweeps ADC sampling phase and clock offset without adding cable noise. Capacitance is the total at the shared node. This model omits ADC aperture and nonlinearity, GPIO jitter and supply noise.
 
 ## Tests
 
-From the repository root, run the native simulator and browser logic tests.
+From the repository root, run the native C++ simulator tests and browser tests:
 
 ```bash
 cmake -S . -B build
@@ -33,19 +53,17 @@ ctest --test-dir build --output-on-failure
 (cd web && npm ci && npm test && npm run build)
 ```
 
-For the hardware test, connect both boards as described above, flash the corresponding firmware, and disconnect other BLE clients. The script selects tiers 3, 2, 1 and 3 again, checks 214-byte telemetry and sends test messages in both directions. It checks voice packets on tiers 2 and 3 and restores the original tiers on exit.
+For live hardware verification, connect both wired boards over USB, flash the firmware, close browser Web Serial tabs, and run:
 
 ```bash
-python -m venv /tmp/spldsl-ble
-/tmp/spldsl-ble/bin/python -m pip install bleak
-/tmp/spldsl-ble/bin/python firmware/pico-sdk/tests/ble_roundtrip.py
+python -m venv /tmp/spldsl-serial
+/tmp/spldsl-serial/bin/python -m pip install pyserial
+/tmp/spldsl-serial/bin/python firmware/pico-sdk/tests/serial_roundtrip.py --stream --bitrate 24
 ```
-
-Add `--stream` to send 100 numbered test frames from A to B at 20 frames per second on each voice-capable tier. This check exits with a failure if any frames are missing. It measures packet delivery without using a microphone or speaker.
 
 ## Building & Flashing
 
-### Node A — Pico W (RP2040, Master, BLE: `SPLDSL-PICO-A`)
+### Node A — Pico W (RP2040, Master, `SPLDSL-PICO-A`)
 ```bash
 cd firmware/pico-sdk
 cmake -B build-rp2040 -DPICO_BOARD=pico_w -DSPLDSL_NODE_ROLE=MASTER
@@ -53,7 +71,7 @@ cmake --build build-rp2040 -j
 # Copy build-rp2040/spldsl_pico.uf2 to the RPI-RP2 drive
 ```
 
-### Node B — Pico 2 W (RP2350, Slave, BLE: `SPLDSL-PICO-B`)
+### Node B — Pico 2 W (RP2350, Slave, `SPLDSL-PICO-B`)
 ```bash
 cd firmware/pico-sdk
 cmake -B build-rp2350 -DPICO_BOARD=pico2_w -DSPLDSL_NODE_ROLE=SLAVE
@@ -65,4 +83,4 @@ cmake --build build-rp2350 -j
 ```bash
 cd web && npm install && npm run dev
 ```
-Open two Chrome tabs at `http://localhost:5173` and connect to `SPLDSL-PICO-A` and `SPLDSL-PICO-B`.
+Open two Chrome/Edge tabs at `http://localhost:5173`, click **Connect Pico (USB)**, and pick Pico A and Pico B.

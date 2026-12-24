@@ -15,10 +15,10 @@ if(NOT DEFINED SPLDSL_NODE_ROLE)
 endif()
 
 if(SPLDSL_NODE_ROLE STREQUAL "MASTER")
-    set(SPLDSL_BLE_NAME "SPLDSL-PICO-A")
+    set(SPLDSL_NODE_NAME "SPLDSL-PICO-A")
     set(SPLDSL_IS_MASTER 1)
 else()
-    set(SPLDSL_BLE_NAME "SPLDSL-PICO-B")
+    set(SPLDSL_NODE_NAME "SPLDSL-PICO-B")
     set(SPLDSL_IS_MASTER 0)
 endif()
 
@@ -31,26 +31,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 pico_sdk_init()
 
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../core" spldsl_core_build)
-
-# Generate board-specific GATT file with the chosen BLE device name.
-configure_file(
-    "${CMAKE_CURRENT_LIST_DIR}/spldsl.gatt.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/spldsl.gatt"
-    @ONLY
-)
+target_link_libraries(spldsl_core PRIVATE pico_platform)
 
 add_executable(spldsl_pico
     src/main.cpp
     src/pico_line_hal.cpp
-    src/pico_ble_gatt.cpp
 )
 
 pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio")
-pico_btstack_make_gatt_header(spldsl_pico PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/spldsl.gatt")
 
 target_compile_definitions(spldsl_pico PRIVATE
     SPLDSL_IS_MASTER=${SPLDSL_IS_MASTER}
-    SPLDSL_BLE_NAME="${SPLDSL_BLE_NAME}"
+    SPLDSL_NODE_NAME="${SPLDSL_NODE_NAME}"
 )
 
 target_include_directories(spldsl_pico PRIVATE
@@ -63,9 +55,6 @@ target_link_libraries(spldsl_pico
     pico_stdlib
     pico_multicore
     pico_sync
-    pico_cyw43_arch_none
-    pico_btstack_ble
-    pico_btstack_cyw43
     hardware_pio
     hardware_adc
     hardware_dma

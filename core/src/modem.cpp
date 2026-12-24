@@ -1,7 +1,5 @@
 #include "spldsl/modem.hpp"
-#include "spldsl/phy_dsss.hpp"
-#include "spldsl/phy_fsk.hpp"
-#include "spldsl/phy_manchester.hpp"
+#include "spldsl/phy_dmt.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,34 +7,37 @@
 
 namespace spldsl {
 
-namespace {
-size_t rx_window_for_tier(PhyTier tier) {
-    switch (tier) {
-        case PhyTier::Tier3_Manchester: return 2880; // 90.0 ms @ 32 kHz (fits full 34-byte frame = 2704 samples + margin)
-        case PhyTier::Tier2_Fsk4:       return 3720; // 116.25 ms @ 32 kHz (fits 21-byte voice/text frame = 3552 samples + margin)
-        case PhyTier::Tier1_Dsss:       return 4608; // 144.0 ms @ 32 kHz (fits 11-byte survival frame = 4170 samples + margin)
-    }
-    return 2880;
-}
-} // namespace
-
 Modem::Modem(ILineHal& line_hal, IBleHal& ble_hal, IClockHal& clock_hal, const ModemConfig& cfg)
     : line_hal_(line_hal), ble_hal_(ble_hal), clock_hal_(clock_hal), mac_(cfg) {
     rx_adc_buf_.resize(kMaxBurstSamples);
-    rx_float_buf_.resize(kMaxBurstSamples);
-    line_hal_.set_rx_window_samples(rx_window_for_tier(cfg.active_tier));
+    rx_q12_buf_.resize(kMaxBurstSamples);
+    line_hal_.set_rx_window_samples(kMaxBurstSamples);
     line_hal_.set_line_high_z();
 }
 
 void Modem::set_config(const ModemConfig& cfg) {
-    if (cfg.active_tier != mac_.active_tier() || cfg.role != mac_.config().role) {
-        stats_.rx_bitrate_bps = stats_.tx_bitrate_bps = 0;
+    bool role_changed = (cfg.role != mac_.config().role);
+    mac_.set_config(cfg);
+    if (role_changed) {
+        stats_.rx_bitrate_bps = 0;
+        stats_.tx_bitrate_bps = 0;
         stats_.rtt_ms = 0;
         stats_.link_state = LinkState::Idle;
-        stats_.active_tier = cfg.active_tier;
+        std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
+        std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
     }
-    mac_.set_config(cfg);
-    line_hal_.set_rx_window_samples(rx_window_for_tier(cfg.active_tier));
+    awaiting_reply_ = false;
+    next_master_tx_us_ = 0;
+}
+
+void Modem::retrain() {
+    mac_.retrain();
+    stats_.rx_bitrate_bps = 0;
+    stats_.tx_bitrate_bps = 0;
+    stats_.rtt_ms = 0;
+    stats_.link_state = LinkState::Idle;
+    std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
+    std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
     awaiting_reply_ = false;
     next_master_tx_us_ = 0;
 }
@@ -62,15 +63,31 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
         }
         case BleMsgType::Config: {
             if (len >= 3) {
+                uint8_t action = data[1];
                 ModemConfig cfg = mac_.config();
-                if (data[1] >= 1 && data[1] <= 3) {
-                    cfg.active_tier = static_cast<PhyTier>(data[1]);
-                }
-                // Role 0 (Auto) preserves the node's configured Master/Slave role.
                 if (data[2] == 1 || data[2] == 2) {
                     cfg.role = static_cast<NodeRole>(data[2]);
                 }
-                if (cfg.active_tier != mac_.active_tier() || cfg.role != mac_.config().role) set_config(cfg);
+                if (cfg.role != mac_.config().role) {
+                    set_config(cfg);
+                } else if (action == 1) {
+                    retrain();
+                }
+            }
+            break;
+        }
+        case BleMsgType::SpeedTest: {
+            if (len >= 2) {
+                uint64_t now_us = clock_hal_.now_us();
+                if (data[1] == 1) {
+                    mac_.start_speedtest(now_us);
+                } else {
+                    mac_.stop_speedtest(now_us, SpeedTestState::Stopped);
+                }
+                auto st = mac_.speedtest_status(now_us);
+                last_reported_st_state_ = st.state;
+                auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps);
+                ble_hal_.send_rx_notification(pkt.data(), pkt.size());
             }
             break;
         }
@@ -79,102 +96,136 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
     }
 }
 
-size_t Modem::transmit_burst() {
-    uint64_t now_us = clock_hal_.now_us();
-    PhyTier tx_tier = PhyTier::Tier3_Manchester;
-    std::vector<uint8_t> mac_frame = mac_.build_tx_frame(now_us, tx_tier);
+void Modem::sync_stats_from_mac() {
+    stats_.link_state = mac_.link_state();
+    stats_.tx_frames_total = mac_.tx_frames_total();
+    stats_.rx_frames_total = mac_.rx_frames_total();
+    stats_.crc_errors_total = mac_.crc_errors_total();
+    stats_.rtt_ms = mac_.rtt_ms();
 
-    std::vector<uint8_t> waveform;
-    switch (tx_tier) {
-        case PhyTier::Tier3_Manchester:
-            waveform = PhyManchester::modulate(mac_frame.data(), mac_frame.size());
-            break;
-        case PhyTier::Tier2_Fsk4:
-            waveform = PhyFsk4::modulate(mac_frame.data(), mac_frame.size());
-            break;
-        case PhyTier::Tier1_Dsss:
-            waveform = PhyDsss::modulate(mac_frame.data(), mac_frame.size());
-            break;
+    if (stats_.link_state == LinkState::Idle) {
+        stats_.tx_bitrate_bps = 0;
+        stats_.rx_bitrate_bps = 0;
+        stats_.active_tones = 0;
+        stats_.max_mod_bits = 0;
+        stats_.rtt_ms = 0;
+        std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
+        std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
+        return;
     }
 
+    const uint8_t* rx_b = mac_.rx_bits_per_tone();
+    const uint8_t* tx_b = mac_.tx_bits_per_tone();
+    uint8_t active = 0;
+    uint8_t max_b = 0;
+    for (size_t k = 0; k < kDmtNumTones; ++k) {
+        stats_.bits_per_tone[k] = rx_b[k];
+        if (rx_b[k] > 0) {
+            ++active;
+            if (rx_b[k] > max_b) max_b = rx_b[k];
+        }
+    }
+    stats_.active_tones = active;
+    stats_.max_mod_bits = max_b;
+    if (stats_.link_state == LinkState::Showtime) {
+        stats_.tx_bitrate_bps = dmt_raw_bitrate(tx_b);
+        stats_.rx_bitrate_bps = dmt_raw_bitrate(rx_b);
+    } else {
+        uint8_t robust[kDmtNumTones];
+        PhyDmt::make_robust_profile(robust);
+        uint32_t rb = dmt_raw_bitrate(robust);
+        stats_.tx_bitrate_bps = rb;
+        stats_.rx_bitrate_bps = rb;
+    }
+}
+
+size_t Modem::transmit_burst() {
+    uint64_t now_us = clock_hal_.now_us();
+    bool use_bitload = false;
+    std::vector<uint8_t> mac_frame = mac_.build_tx_frame(now_us, use_bitload);
+
+    std::vector<int16_t> waveform = PhyDmt::modulate(
+        mac_frame.data(), mac_frame.size(), mac_.tx_bits_per_tone(), use_bitload);
+
     if (waveform.empty()) return 0;
-    bool sent = line_hal_.transmit_digital(waveform.data(), waveform.size());
+    bool sent = line_hal_.transmit_analog(waveform.data(), waveform.size());
     line_hal_.set_line_high_z();
 
     last_tx_us_ = clock_hal_.now_us();
-    stats_.active_tier = tx_tier;
-    stats_.tx_bitrate_bps = tier_raw_bitrate(tx_tier);
-    stats_.tx_frames_total = mac_.tx_frames_total();
+    last_tx_dur_us_ = static_cast<uint32_t>(last_tx_us_ - now_us);
+    sync_stats_from_mac();
     return sent ? waveform.size() : 0;
 }
 
 bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
-    if (!adc_samples || count < 64) return false;
-    if (count > rx_float_buf_.size()) rx_float_buf_.resize(count);
+    if (!adc_samples || count < PhyDmt::kPreambleSamples + 2 * kDmtSymLen) return false;
+    if (count > rx_q12_buf_.size()) rx_q12_buf_.resize(count);
 
     uint64_t now_us = clock_hal_.now_us();
+    const bool stats_due = (now_us - last_waveform_us_) >= mac_.config().stats_interval_us || stats_.signal_vpp_mv == 0.0f;
 
-    // 1. Analyze raw wire waveform (mV peak-to-peak, DC offset, rise time, noise floor).
-    LineMetrics lm = analyze_line_waveform(adc_samples, count);
-    stats_.dc_offset_mv = lm.dc_offset_mv;
-    stats_.signal_vpp_mv = lm.signal_vpp_mv;
-    stats_.rc_rise_time_us = lm.rc_rise_time_us;
-    stats_.noise_floor_db = lm.noise_floor_db;
-
-    // 2. DC-block and normalize ADC samples into [-1, +1].
-    float dc_mv = 1650.0f;
-    dc_blocker_.process_block(adc_samples, rx_float_buf_.data(), count, dc_mv);
-
-    // 3. Populate oscilloscope snapshot (64 evenly spaced samples from active burst).
-    size_t step = std::max<size_t>(1, count / kScopeSamples);
-    for (size_t i = 0; i < kScopeSamples; ++i) {
-        size_t idx = std::min(i * step, count - 1);
-        float centered_v = (static_cast<float>(adc_samples[idx]) - 2048.0f) / 2048.0f;
-        stats_.scope[i] = static_cast<int8_t>(std::clamp(centered_v * 127.0f, -127.0f, 127.0f));
-    }
-
-    // 4. Compute 32-bin live spectrum FFT (0..16 kHz).
-    compute_spectrum_32(rx_float_buf_.data(), count, stats_.spectrum);
-
-    // High-frequency slope gate: rejects 50/60 Hz floating mains hum (~2 counts/sample)
-    // in <0.05 ms while passing any real digital burst (even attenuated on a 500m fence).
+    // 1. Fast integer Vpp + slope gate (rejects floating 50/60 Hz hum in <0.1 ms on RP2040).
+    uint16_t min_v = 4095, max_v = 0;
     uint32_t sum_abs_diff = 0;
-    for (size_t i = 1; i < count; ++i) {
-        int32_t d = static_cast<int32_t>(adc_samples[i]) - static_cast<int32_t>(adc_samples[i - 1]);
-        sum_abs_diff += static_cast<uint32_t>(d < 0 ? -d : d);
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t v = adc_samples[i];
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+        if (i > 0) {
+            int32_t d = static_cast<int32_t>(v) - static_cast<int32_t>(adc_samples[i - 1]);
+            sum_abs_diff += static_cast<uint32_t>(d < 0 ? -d : d);
+        }
     }
-    float avg_slope_counts = static_cast<float>(sum_abs_diff) / static_cast<float>(count - 1);
-    if (lm.signal_vpp_mv < 120.0f || avg_slope_counts < 8.0f) {
+    if (static_cast<uint32_t>(max_v - min_v) < 100u || sum_abs_diff < (count - 1) * 4u) {
         publish_stats_if_due(now_us);
         return false;
     }
 
-    // 5. Strictly demodulate on the manually selected PHY tier (no auto-negotiation).
-    PhyTier selected = mac_.active_tier();
-    PhyRxResult best;
-    switch (selected) {
-        case PhyTier::Tier3_Manchester:
-            best = PhyManchester::demodulate(rx_float_buf_.data(), count, line_hal_.max_sync_offset());
-            break;
-        case PhyTier::Tier2_Fsk4:
-            best = PhyFsk4::demodulate(rx_float_buf_.data(), count, line_hal_.max_sync_offset());
-            break;
-        case PhyTier::Tier1_Dsss:
-            best = PhyDsss::demodulate(rx_float_buf_.data(), count, line_hal_.max_sync_offset());
-            break;
+    // 2. Pure-integer DC-block directly into Q12 [-4095..+4095] (zero soft-float on RP2040!).
+    float dc_mv = 1650.0f;
+    dc_blocker_.process_block_q12(adc_samples, rx_q12_buf_.data(), count, dc_mv);
+
+    // 3. Heavy waveform metrics, scope & spectrum only when 4 Hz BLE stats are due.
+    if (stats_due) {
+        last_waveform_us_ = now_us;
+        LineMetrics lm = analyze_line_waveform(adc_samples, count);
+        stats_.dc_offset_mv = lm.dc_offset_mv;
+        stats_.signal_vpp_mv = lm.signal_vpp_mv;
+        stats_.rc_rise_time_us = lm.rc_rise_time_us;
+        stats_.noise_floor_db = lm.noise_floor_db;
+
+        size_t step = std::max<size_t>(1, count / kScopeSamples);
+        for (size_t i = 0; i < kScopeSamples; ++i) {
+            size_t idx = std::min(i * step, count - 1);
+            int32_t centered = ((static_cast<int32_t>(adc_samples[idx]) - 2048) * 127) >> 11;
+            stats_.scope[i] = static_cast<int8_t>(std::clamp<int32_t>(centered, -127, 127));
+        }
+        float spec_win[64];
+        size_t start = (count > 64) ? (count / 3) : 0;
+        if (start + 64 > count) start = (count >= 64) ? (count - 64) : 0;
+        for (size_t i = 0; i < 64; ++i) {
+            spec_win[i] = (start + i < count) ? (static_cast<float>(rx_q12_buf_[start + i]) * (1.0f / 2048.0f)) : 0.0f;
+        }
+        compute_spectrum_32(spec_win, 64, stats_.spectrum);
     }
 
-    if (!best.valid) {
+    // 5. Demodulate DMT / OFDM burst in fixed-point Q12 using our negotiated RX bit-loading table.
+    uint64_t demod_t0 = clock_hal_.now_us();
+    DmtRxResult res = PhyDmt::demodulate_q12(rx_q12_buf_.data(), count,
+                                             mac_.rx_bits_per_tone(), line_hal_.max_sync_offset());
+    last_demod_us_ = static_cast<uint32_t>(clock_hal_.now_us() - demod_t0);
+
+    if (!res.valid) {
+        if (res.fail_stage < 7) ++fail_stages_[res.fail_stage];
         mac_.on_rx_failure(now_us);
-        stats_.link_state = mac_.link_state();
-        stats_.crc_errors_total = mac_.crc_errors_total();
+        sync_stats_from_mac();
         publish_stats_if_due(now_us);
         return false;
     }
 
     // 6. Deliver valid MAC frame & forward decoded Text / ACK / Voice to BLE.
     bool accepted = mac_.on_rx_frame(
-        best.payload.data(), best.payload.size(), best.tier, best.snr_db, now_us,
+        res.payload.data(), res.payload.size(), res.snr_per_tone_db, now_us,
         [this](uint16_t seq, const uint8_t* txt, size_t tlen) {
             auto pkt = make_ble_text_packet(seq, txt, tlen);
             ble_hal_.send_rx_notification(pkt.data(), pkt.size());
@@ -188,16 +239,13 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
             ble_hal_.send_rx_notification(pkt.data(), pkt.size());
         });
 
-    stats_.link_state = mac_.link_state();
-    stats_.active_tier = best.tier;
-    stats_.rx_bitrate_bps = tier_raw_bitrate(best.tier);
-    stats_.snr_db = best.snr_db;
-    stats_.clock_drift_ppm = best.clock_drift_ppm;
-    stats_.fec_corrected_total += best.fec_corrected;
-    stats_.rx_frames_total = mac_.rx_frames_total();
-    stats_.crc_errors_total = mac_.crc_errors_total();
-    stats_.rtt_ms = mac_.rtt_ms();
-    std::memcpy(stats_.eye_or_diag, best.eye_or_diag, kEyeSamples);
+    stats_.snr_db = res.snr_db;
+    stats_.attenuation_db = res.attenuation_db;
+    stats_.preamble_noise_mv = res.preamble_noise_mv;
+    stats_.clock_drift_ppm = res.clock_drift_ppm;
+    stats_.fec_corrected_total += res.fec_corrected;
+    std::memcpy(stats_.snr_per_tone, res.snr_per_tone_q2, kDmtNumTones);
+    sync_stats_from_mac();
 
     publish_stats_if_due(now_us);
     return accepted;
@@ -211,30 +259,44 @@ void Modem::tick() {
 
     // Drain any new ADC samples.
     size_t n = line_hal_.receive_adc(rx_adc_buf_.data(), rx_adc_buf_.size());
-    if (n >= 400) {
+    if (n >= PhyDmt::kPreambleSamples + 2 * kDmtSymLen) {
         bool ok = process_rx_adc(rx_adc_buf_.data(), n);
         if (ok) {
             if (!is_master) {
                 // Slave replies immediately in its synchronous TDD turn!
                 transmit_burst();
             } else {
-                // Master received Slave's reply cleanly -> phase-lock next Master TX 2 ms later
-                // (HAL transmit_digital enforces the 6 ms TDD turnaround guard).
+                // Master received Slave's reply cleanly.
+                // Space out sounding bursts (~25 ms) so 32 sounding steps span ~1.5 s across many
+                // 50/60 Hz mains cycles & intermittent noise; keep 250 us turnaround in Showtime/verify.
                 awaiting_reply_ = false;
-                next_master_tx_us_ = clock_hal_.now_us() + 2000;
+                uint32_t pace_us = (mac_.link_state() == LinkState::Training &&
+                                    mac_.train_step() < MacTdd::kBitloadStep)
+                                       ? 25000u
+                                       : 250u;
+                next_master_tx_us_ = clock_hal_.now_us() + pace_us;
             }
         }
     }
 
-    // Master initiates bursts either immediately on phase-locked reply, or after a timeout retry.
+    // Master initiates bursts either immediately on phase-locked reply, or after a dynamic timeout retry.
     if (is_master) {
         uint64_t now_after_rx = clock_hal_.now_us();
-        uint32_t timeout_us = (mac_.link_state() == LinkState::Idle || mac_.link_state() == LinkState::Dialing)
-                                  ? std::max<uint32_t>(360000, mac_.config().tdd_slot_us)
-                                  : mac_.config().tdd_slot_us;
+        uint32_t timeout_us = mac_.config().tdd_slot_us;
+        if (mac_.link_state() == LinkState::Idle || mac_.link_state() == LinkState::Dialing) {
+            timeout_us = std::max<uint32_t>(200000, timeout_us);
+        } else if (mac_.link_state() == LinkState::Training) {
+            timeout_us = std::min<uint32_t>(120000, timeout_us);
+        } else {
+            // Dynamic Showtime retry timeout (~65..100 ms instead of 180 ms) cuts CRC-loss stalls ~2-3x.
+            const uint32_t dyn = 3000u * mac_.rtt_ms() + 25000u;
+            timeout_us = std::min(timeout_us, std::clamp<uint32_t>(dyn, 65000u, 100000u));
+        }
         bool due_sync = (!awaiting_reply_ && now_after_rx >= next_master_tx_us_);
-        bool due_timeout = (awaiting_reply_ && now_after_rx >= last_tx_us_ && (now_after_rx - last_tx_us_) >= timeout_us);
+        bool due_timeout = (awaiting_reply_ && now_after_rx >= last_tx_us_ &&
+                            (now_after_rx - last_tx_us_) >= timeout_us);
         if ((due_sync || due_timeout) && !line_hal_.capture_in_progress()) {
+            if (due_timeout) mac_.on_reply_timeout();
             transmit_burst();
             awaiting_reply_ = true;
         }
@@ -244,12 +306,24 @@ void Modem::tick() {
 }
 
 void Modem::publish_stats_if_due(uint64_t now_us) {
+    auto st = mac_.speedtest_status(now_us);
+    bool st_transition = (st.state != last_reported_st_state_);
     if ((now_us - last_stats_us_) >= mac_.config().stats_interval_us) {
         last_stats_us_ = now_us;
-        stats_.link_state = mac_.link_state();
-        stats_.active_tier = mac_.active_tier();
+        sync_stats_from_mac();
+        stats_.tx_duration_us = last_tx_dur_us_;
+        stats_.demod_us = last_demod_us_;
         auto bytes = serialize_stats(stats_);
         ble_hal_.send_stats_notification(bytes.data(), bytes.size());
+        if (st.state == SpeedTestState::Running || st_transition) {
+            last_reported_st_state_ = st.state;
+            auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps);
+            ble_hal_.send_rx_notification(pkt.data(), pkt.size());
+        }
+    } else if (st_transition) {
+        last_reported_st_state_ = st.state;
+        auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps);
+        ble_hal_.send_rx_notification(pkt.data(), pkt.size());
     }
 }
 

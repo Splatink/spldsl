@@ -18,3 +18,12 @@ target_link_libraries(spldsl_sim_server PRIVATE spldsl_sim pthread)
 add_executable(test_mac tests/test_mac.cpp)
 target_link_libraries(test_mac PRIVATE spldsl_core)
 add_test(NAME test_mac COMMAND test_mac)
+
+add_executable(test_sigma_delta ../firmware/pico-sdk/tests/test_sigma_delta.cpp)
+target_include_directories(test_sigma_delta PRIVATE ../firmware/pico-sdk/src)
+target_link_libraries(test_sigma_delta PRIVATE spldsl_core)
+add_test(NAME test_sigma_delta COMMAND test_sigma_delta)
+
+add_executable(pdm_sweep pdm_sweep.cpp)
+target_include_directories(pdm_sweep PRIVATE ../firmware/pico-sdk/src)
+target_link_libraries(pdm_sweep PRIVATE spldsl_core)

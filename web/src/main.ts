@@ -1,17 +1,18 @@
 import './style.css';
-import { CHAT_MASK, isProbe, isProbeAck } from './protocol/bandwidth';
+import { CHAT_MASK } from './protocol/bandwidth';
 import { BandwidthPanel } from './ui/bandwidth';
 import {
   BleMsgType,
   VoiceCodecMode,
+  decodeSpeedTest,
   decodeStats,
-  encodeConfigPacket,
+  encodeRetrainPacket,
   encodeTextPacket,
   encodeVoicePacket,
   type StatsSnapshot,
 } from './protocol/codec';
 import type { ModemTransport } from './transport/transport';
-import { WebBluetoothTransport } from './transport/web_bluetooth';
+import { WebSerialTransport } from './transport/web_serial';
 import { VoiceEngine, type CodecPreference } from './audio/voice_engine';
 import { SignalDashboard } from './ui/dashboard';
 import { ThroughputMeter } from './ui/throughput';
@@ -20,11 +21,12 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 
 const connDot = $('conn-dot');
 const deviceNameEl = $('device-name');
-const btnBle = $<HTMLButtonElement>('btn-ble');
+const btnConnect = $<HTMLButtonElement>('btn-connect');
 const btnDisconnect = $<HTMLButtonElement>('btn-disconnect');
+const btnRetrain = $<HTMLButtonElement>('btn-retrain');
 
 const mLink = $('m-link');
-const mTier = $('m-tier');
+const mDmtProfile = $('m-dmt-profile');
 const mLiveRate = $('m-live-rate');
 const mRate = $('m-rate');
 const mSnr = $('m-snr');
@@ -35,8 +37,8 @@ const mPpm = $('m-ppm');
 const mFec = $('m-fec');
 const mRtt = $('m-rtt');
 
-const eyeTitle = $('eye-title');
-const eyeHint = $('eye-hint');
+const snrHint = $('snr-hint');
+const bitsHint = $('bits-hint');
 const specFrames = $('spec-frames');
 
 const chatLog = $('chat-log');
@@ -47,28 +49,38 @@ const chatStatus = $('chat-status');
 
 const btnPtt = $<HTMLButtonElement>('btn-ptt');
 const btnOpenMic = $<HTMLButtonElement>('btn-open-mic');
+const audioFileInput = $<HTMLInputElement>('audio-file');
+const btnPickAudio = $<HTMLButtonElement>('btn-pick-audio');
+const btnPlayAudio = $<HTMLButtonElement>('btn-play-audio');
+const audioFileName = $('audio-file-name');
+const audioFileTime = $('audio-file-time');
+const audioFileProgress = $('audio-file-progress');
 const micBar = $('mic-bar');
 const rxBar = $('rx-bar');
 const voiceBadge = $('voice-codec-badge');
 
 const dashboard = new SignalDashboard(
   $<HTMLCanvasElement>('cv-scope'),
-  $<HTMLCanvasElement>('cv-eye'),
-  $<HTMLCanvasElement>('cv-spectrum'),
+  $<HTMLCanvasElement>('cv-snr'),
+  $<HTMLCanvasElement>('cv-bits'),
 );
 
-// Temporary until the modem can sustain the speech frame rate.
-const speechEnabled = false;
+const speechEnabled = true;
 $('speech-panel').hidden = !speechEnabled;
 const voice = new VoiceEngine();
 const throughput = new ThroughputMeter(1000);
 let transport: ModemTransport | null = null;
 const bandwidth = new BandwidthPanel(() => transport);
-let requestedTier = 0;
-let tierDeadline = 0;
 let textSeq = Math.floor(Math.random() * (CHAT_MASK + 1));
 const pendingBytes = new Map<number, number>();
 const pendingMsgEls = new Map<number, HTMLElement>();
+
+function formatClock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${r.toString().padStart(2, '0')}`;
+}
 
 function renderLiveRate(): void {
   const { txKbps, rxKbps, totalKbps } = throughput.snapshot();
@@ -78,6 +90,14 @@ function renderLiveRate(): void {
 
 function formatLinkSpeed(bps: number): string {
   return bps > 0 ? `Raw ${(bps / 1000).toFixed(1)} kbps` : 'Raw — kbps';
+}
+
+function modLabel(maxBits: number): string {
+  if (maxBits >= 6) return '64-QAM';
+  if (maxBits >= 4) return '16-QAM';
+  if (maxBits >= 2) return 'QPSK';
+  if (maxBits >= 1) return 'BPSK';
+  return 'Standby';
 }
 
 window.setInterval(() => {
@@ -90,24 +110,27 @@ function setConnectedUi(connected: boolean, name: string): void {
   connDot.classList.toggle('connected', connected);
   deviceNameEl.textContent = connected ? name : 'Disconnected';
   deviceNameEl.classList.toggle('live', connected);
-  btnBle.disabled = connected;
+  btnConnect.disabled = connected;
   chatEmpty.textContent = connected
     ? 'No messages yet.'
-    : 'Connect a Pico over Bluetooth to inspect the wire and send messages.';
+    : 'Connect a Pico over USB Serial to inspect the wire and send messages.';
   btnDisconnect.disabled = !connected;
-  btnOpenMic.disabled = btnPtt.disabled = !connected || !speechEnabled;
+  btnRetrain.disabled = !connected;
+  btnOpenMic.disabled = btnPtt.disabled = btnPickAudio.disabled = !connected || !speechEnabled;
+  btnPlayAudio.disabled = !connected || !voice.loadedFileName;
   if (!connected) {
     for (const [seq, meta] of pendingMsgEls) meta.textContent = `Unconfirmed #${seq}`;
     pendingMsgEls.clear();
     pendingBytes.clear();
-    requestedTier = 0;
-    bandwidth.setLink(0);
+    bandwidth.setLink(false);
     chatStatus.textContent = 'ARQ ready';
     mLink.textContent = 'Offline';
     mLink.className = 'state-chip';
+    mDmtProfile.textContent = 'Standby';
     throughput.reset();
     renderLiveRate();
     mRate.textContent = 'Raw — kbps';
+    clearMeasurements();
     dashboard.clearAll();
   }
 }
@@ -128,16 +151,16 @@ function appendChat(text: string, mine: boolean, seq?: number): void {
   if (mine && seq !== undefined) pendingMsgEls.set(seq, meta);
 }
 
-function tierLabel(t: number): string {
-  if (t === 3) return 'Manchester';
-  if (t === 2) return '4-FSK';
-  return 'DSSS';
-}
-
-function syncTierButtons(activeTier: number): void {
-  document.querySelectorAll<HTMLButtonElement>('#tier-control .tier-btn').forEach((btn) => {
-    btn.classList.toggle('active', Number(btn.dataset.tier) === activeTier);
-  });
+function clearMeasurements(): void {
+  for (const field of document.querySelectorAll<HTMLElement>('.telemetry-table .readout-value')) {
+    if (field !== mLiveRate) {
+      field.textContent = '—';
+      field.className = 'readout-value';
+    }
+  }
+  snrHint.textContent = 'Avg — dB';
+  bitsHint.textContent = 'Standby';
+  specFrames.textContent = '— sent, — received';
 }
 
 function updateStatsUi(s: StatsSnapshot): void {
@@ -155,15 +178,34 @@ function updateStatsUi(s: StatsSnapshot): void {
     mLink.className = 'state-chip';
   }
 
-  const tName = tierLabel(s.activeTier);
-  mTier.textContent = tName;
-  syncTierButtons(s.activeTier);
+  const profile = s.activeTones > 0 ? `${s.activeTones} tones · ${modLabel(s.maxModBits)}` : 'Standby';
+  mDmtProfile.textContent = profile;
+  snrHint.textContent = `Avg ${s.snrDb.toFixed(1)} dB`;
+  bitsHint.textContent = profile;
 
-  const linkBps = s.rxBitrateBps || s.txBitrateBps;
+  const linkBps = s.txBitrateBps || s.rxBitrateBps;
   mRate.textContent = formatLinkSpeed(linkBps);
+  voice.setLinkBitrate(s.linkState === 3 ? linkBps : 0);
   renderLiveRate();
+  if (s.linkState !== 3) {
+    clearMeasurements();
+    bandwidth.setLink(false);
+    dashboard.clearAll();
+    return;
+  }
+  const reading = (value: number | null, digits: number, unit: string) =>
+    value !== null && Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : '—';
+  $('m-loss').textContent = reading(s.attenuationDb, 1, 'dB');
+  $('m-preamble').textContent = reading(s.preambleNoiseMv, 1, 'mV RMS');
+  $('m-noise').textContent = reading(s.noiseFloorDb, 1, 'dBFS');
+  const attempts = s.rxFramesTotal + s.crcErrorsTotal;
+  $('m-errors').textContent = reading(attempts ? 100 * s.crcErrorsTotal / attempts : null, 2, '%');
+  $('m-raw-tx').textContent = reading(s.txBitrateBps / 1000, 1, 'kbps');
+  $('m-raw-rx').textContent = reading(s.rxBitrateBps / 1000, 1, 'kbps');
+  $('m-tx-time').textContent = reading(s.txDurationUs === null ? null : s.txDurationUs / 1000, 2, 'ms');
+  $('m-demod').textContent = reading(s.demodUs === null ? null : s.demodUs / 1000, 2, 'ms');
   mSnr.textContent = `${s.snrDb.toFixed(1)} dB`;
-  mSnr.className = `readout-value ${s.snrDb >= 10 ? 'good' : s.snrDb >= 3 ? 'warn' : 'poor'}`;
+  mSnr.className = `readout-value ${s.snrDb >= 16 ? 'good' : s.snrDb >= 8 ? 'warn' : 'poor'}`;
 
   mVpp.textContent = `${s.signalVppMv.toFixed(0)} mV`;
   mDc.textContent = `${s.dcOffsetMv.toFixed(0)} mV`;
@@ -173,48 +215,39 @@ function updateStatsUi(s: StatsSnapshot): void {
   mRtt.textContent = `${s.rttMs} ms`;
   specFrames.textContent = `${s.txFramesTotal} sent, ${s.rxFramesTotal} received`;
 
-  if (s.activeTier === 3) {
-    eyeTitle.textContent = 'Eye diagram';
-  } else if (s.activeTier === 2) {
-    eyeTitle.textContent = '4-FSK tone energy';
-  } else {
-    eyeTitle.textContent = 'DSSS correlation peak';
-  }
-  eyeHint.textContent = tName;
-
-  // Ignore a queued Showtime notification from the previous tier.
-  if (s.activeTier === requestedTier || performance.now() >= tierDeadline) requestedTier = 0;
-  bandwidth.setLink(!requestedTier && s.linkState === 3 ? s.activeTier : 0);
-  if (speechEnabled) voice.setActiveTier(s.activeTier);
+  bandwidth.setLink(s.linkState === 3);
   dashboard.render(s);
 }
 
 setConnectedUi(false, '');
 
-btnBle.addEventListener('click', async () => {
-  btnBle.disabled = true;
-  const ble = new WebBluetoothTransport();
+btnConnect.addEventListener('click', async () => {
+  btnConnect.disabled = true;
+  const serial = new WebSerialTransport();
   try {
-    ble.onStatsData = (raw) => {
+    serial.onNodeName = (name) => {
+      if (transport === serial) deviceNameEl.textContent = name;
+    };
+    serial.onStatsData = (raw) => {
       const stats = decodeStats(raw);
       if (stats) updateStatsUi(stats);
     };
-    ble.onRxData = (raw) => {
-      if (raw.length < 3) return;
+    serial.onRxData = (raw) => {
+      if (raw.length < 2) return;
       const type = raw[0];
+      if (type === BleMsgType.SpeedTest) {
+        const report = decodeSpeedTest(raw);
+        if (report) bandwidth.onReport(report);
+        return;
+      }
+      if (raw.length < 3) return;
       if (type === BleMsgType.Text) {
         const payload = raw.subarray(3);
         throughput.recordRx(payload.length);
         renderLiveRate();
-        if (isProbe(raw)) return;
         appendChat(new TextDecoder().decode(payload), false);
       } else if (type === BleMsgType.TextAck) {
         const seq = raw[1] | (raw[2] << 8);
-        if (isProbeAck(seq)) {
-          throughput.recordTx(bandwidth.acknowledge(seq));
-          renderLiveRate();
-          return;
-        }
         const meta = pendingMsgEls.get(seq);
         if (!meta) return;
         throughput.recordTx(pendingBytes.get(seq) ?? 0);
@@ -231,21 +264,21 @@ btnBle.addEventListener('click', async () => {
         voice.onRxVoiceFrame(raw[1] as VoiceCodecMode, payload);
       }
     };
-    ble.onDisconnect = () => {
-      if (transport !== ble) return;
+    serial.onDisconnect = () => {
+      if (transport !== serial) return;
       transport = null;
       resetVoiceUi();
       void voice.stop();
       setConnectedUi(false, '');
     };
 
-    if (speechEnabled) await Promise.all([ble.connect(), voice.preparePlayback().catch(() => undefined)]);
-    else await ble.connect();
-    if (!ble.isConnected) throw new Error('Bluetooth disconnected during setup');
-    transport = ble;
-    setConnectedUi(true, ble.deviceName);
+    if (speechEnabled) await Promise.all([serial.connect(), voice.preparePlayback().catch(() => undefined)]);
+    else await serial.connect();
+    if (!serial.isConnected) throw new Error('USB Serial disconnected during setup');
+    transport = serial;
+    setConnectedUi(true, serial.deviceName);
   } catch (err) {
-    await ble.disconnect();
+    await serial.disconnect();
     await voice.stop();
     setConnectedUi(false, '');
     const e = err as Error;
@@ -263,20 +296,9 @@ btnDisconnect.addEventListener('click', async () => {
   setConnectedUi(false, '');
 });
 
-// Strictly manual PHY tier selection (no auto-negotiation).
-document.querySelectorAll<HTMLButtonElement>('#tier-control .tier-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const tier = Number(btn.dataset.tier);
-    syncTierButtons(tier);
-    mTier.textContent = tierLabel(tier);
-    if (!transport?.isConnected) return;
-    requestedTier = tier;
-    tierDeadline = performance.now() + 4000;
-    bandwidth.setLink(0);
-    void transport.writeTx(encodeConfigPacket(tier, 0)).then(sent => {
-      if (!sent && requestedTier === tier) requestedTier = 0;
-    });
-  });
+btnRetrain.addEventListener('click', () => {
+  if (!transport?.isConnected || bandwidth.running) return;
+  void transport.writeTx(encodeRetrainPacket());
 });
 
 // ARQ text messaging
@@ -310,7 +332,7 @@ chatForm.addEventListener('submit', (ev) => {
   chatText.value = '';
 });
 
-// Voice controls
+// Voice & Audio file streaming controls
 voice.onTxVoiceFrame = (codecMode, seq, data) => {
   if (!speechEnabled || !transport?.isConnected) return;
   void transport.writeTx(encodeVoicePacket(codecMode, seq, data)).then((sent) => {
@@ -320,6 +342,7 @@ voice.onTxVoiceFrame = (codecMode, seq, data) => {
     }
   });
 };
+
 let rxDecayTimer: number | null = null;
 voice.onMeterUpdate = (mic, rx, label) => {
   if (mic >= 0) micBar.style.width = `${Math.round(mic * 100)}%`;
@@ -336,12 +359,50 @@ voice.onMeterUpdate = (mic, rx, label) => {
   if (label) voiceBadge.textContent = label;
 };
 
+voice.onFileProgress = (playing, currentSec, durationSec, name) => {
+  audioFileName.textContent = name || 'No file loaded';
+  audioFileTime.textContent = `${formatClock(currentSec)} / ${formatClock(durationSec)}`;
+  const pct = durationSec > 0 ? Math.min(100, (currentSec / durationSec) * 100) : 0;
+  audioFileProgress.style.width = `${pct.toFixed(1)}%`;
+  btnPlayAudio.textContent = playing ? 'Stop' : 'Stream';
+  btnPlayAudio.classList.toggle('active-call', playing);
+  btnPlayAudio.disabled = !transport?.isConnected || !name;
+};
+
 document.querySelectorAll<HTMLButtonElement>('#codec-control .switch-opt').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('#codec-control .switch-opt').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     voice.setCodecPreference(btn.dataset.codec as CodecPreference);
   });
+});
+
+btnPickAudio.addEventListener('click', () => audioFileInput.click());
+audioFileInput.addEventListener('change', async () => {
+  const file = audioFileInput.files?.[0];
+  if (!file) return;
+  audioFileName.textContent = `Decoding ${file.name}…`;
+  try {
+    await voice.loadAudioFile(file);
+    btnPlayAudio.disabled = !transport?.isConnected;
+  } catch (err) {
+    audioFileName.textContent = 'Decode failed';
+    alert(`Audio decode error: ${(err as Error).message}`);
+  }
+  audioFileInput.value = '';
+});
+
+btnPlayAudio.addEventListener('click', async () => {
+  if (!transport?.isConnected) return;
+  if (voice.isFileStreaming) {
+    voice.stopFileStream();
+  } else {
+    try {
+      await voice.startFileStream();
+    } catch (err) {
+      alert(`Stream error: ${(err as Error).message}`);
+    }
+  }
 });
 
 let openMicActive = false;
@@ -352,6 +413,8 @@ function resetVoiceUi(): void {
   btnPtt.classList.remove('active-ptt');
   micBar.style.width = '0%';
   rxBar.style.width = '0%';
+  btnPlayAudio.textContent = 'Stream';
+  btnPlayAudio.classList.remove('active-call');
 }
 
 btnOpenMic.addEventListener('click', async () => {

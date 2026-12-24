@@ -12,8 +12,17 @@ async function loadModule(entry) {
   return import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 }
 
-const { encodeTextPacket } = await loadModule('src/protocol/codec.ts');
-const { VoiceEngine } = await loadModule('src/audio/voice_engine.ts');
+const {
+  BleMsgType,
+  SpeedTestState,
+  STATS_MAGIC_V2,
+  decodeSpeedTest,
+  decodeStats,
+  encodeSpeedTestPacket,
+  encodeTextPacket,
+} = await loadModule('src/protocol/codec.ts');
+const { VoiceEngine, selectOpusProfile } = await loadModule('src/audio/voice_engine.ts');
+const { nextDialLimit, speedTestLabel } = await loadModule('src/protocol/bandwidth.ts');
 
 test('text limit counts UTF-8 bytes and preserves the sequence number', () => {
   const text = '😀'.repeat(16);
@@ -22,6 +31,84 @@ test('text limit counts UTF-8 bytes and preserves the sequence number', () => {
   assert.deepEqual([...bytes.slice(0, 3)], [1, 0xcd, 0xab]);
   assert.equal(new TextDecoder().decode(bytes.slice(3)), text);
   assert.throws(() => encodeTextPacket(1, text + 'a'), RangeError);
+});
+
+test('DMT stats v2 decodes per-tone SNR and bit-loading arrays (including 64-QAM)', () => {
+  const buf = new Uint8Array(214);
+  const dv = new DataView(buf.buffer);
+  buf[0] = STATS_MAGIC_V2;
+  buf[1] = 3;  // Showtime
+  buf[2] = 26; // activeTones
+  buf[3] = 6;  // 64-QAM
+  dv.setUint32(4, 513157, true);
+  dv.setUint32(8, 513157, true);
+  dv.setFloat32(12, 30.5, true);
+  buf[54 + 64 + 5] = 120; // tone 5 SNR = 30.0 dB
+  buf[54 + 64 + 32 + 5] = 6; // tone 5 bits = 6 (64-QAM)
+  const stats = decodeStats(buf);
+  assert.ok(stats);
+  assert.equal(stats.linkState, 3);
+  assert.equal(stats.activeTones, 26);
+  assert.equal(stats.maxModBits, 6);
+  assert.equal(stats.txBitrateBps, 513157);
+  assert.equal(stats.snrPerTone[5], 30.0);
+  assert.equal(stats.bitsPerTone[5], 6);
+  assert.equal(stats.attenuationDb, null);
+  const extended = new Uint8Array(230);
+  extended.set(buf);
+  const tail = new DataView(extended.buffer, 214);
+  tail.setFloat32(0, 2.25, true);
+  tail.setFloat32(4, 39.5, true);
+  tail.setUint32(8, 4150, true);
+  tail.setUint32(12, 7311, true);
+  const diagnostics = decodeStats(extended);
+  assert.equal(diagnostics.attenuationDb, 2.25);
+  assert.equal(diagnostics.preambleNoiseMv, 39.5);
+  assert.equal(diagnostics.txDurationUs, 4150);
+  assert.equal(diagnostics.demodUs, 7311);
+  assert.equal(diagnostics.bitsPerTone[5], 6);
+});
+
+test('Pico-to-Pico wire speedtest control and progress report codec', () => {
+  assert.deepEqual([...encodeSpeedTestPacket(true)], [BleMsgType.SpeedTest, 1]);
+  assert.deepEqual([...encodeSpeedTestPacket(false)], [BleMsgType.SpeedTest, 0]);
+
+  const raw = new Uint8Array(12);
+  const dv = new DataView(raw.buffer);
+  raw[0] = BleMsgType.SpeedTest;
+  raw[1] = SpeedTestState.Complete;
+  dv.setUint16(2, 12000, true);
+  dv.setUint32(4, 31200, true);
+  dv.setUint32(8, 20800, true);
+
+  const report = decodeSpeedTest(raw);
+  assert.deepEqual(report, {
+    state: SpeedTestState.Complete,
+    elapsedMs: 12000,
+    bytesAcked: 31200,
+    bps: 20800,
+  });
+  assert.equal(speedTestLabel(SpeedTestState.Running, true), 'Testing wire');
+  assert.equal(nextDialLimit(20800, 10000), 40000);
+});
+
+const { slipEncode } = await loadModule('src/transport/web_serial.ts');
+
+test('automatic Opus bitrate selection scales with negotiated DMT link speed', () => {
+  const high = selectOpusProfile('opus24', 20_000);
+  assert.equal(high.bitrate, 24000);
+  assert.equal(high.frameDurationUs * high.bitrate / 8e6, 180);
+  assert.equal(selectOpusProfile('auto', 150_000).bitrate, 24000);
+  assert.equal(selectOpusProfile('auto', 149_999).bitrate, 12000);
+  assert.equal(selectOpusProfile('auto', 81_250).bitrate, 12000);
+  assert.equal(selectOpusProfile('auto', 35_000).bitrate, 6000);
+  assert.equal(selectOpusProfile('opus6', 162_500).bitrate, 6000);
+  assert.equal(selectOpusProfile('opus12', 20_000).bitrate, 12000);
+});
+
+test('SLIP framing escapes END and ESC bytes cleanly', () => {
+  const encoded = slipEncode(0x03, new Uint8Array([0x01, 0xc0, 0xdb, 0x02]));
+  assert.deepEqual([...encoded], [0xc0, 0x03, 0x01, 0xdb, 0xdc, 0xdb, 0xdd, 0x02, 0xc0]);
 });
 
 test('overlapping talk requests share one microphone and disconnect cancels late permission', async () => {
@@ -46,80 +133,4 @@ test('overlapping talk requests share one microphone and disconnect cancels late
   await Promise.all(calls);
   assert.equal(stops, 1);
   assert.equal(engine.isRunning, false);
-});
-
-const { BandwidthTest, TEST_MS, isProbe, isProbeAck } = await loadModule('src/protocol/bandwidth.ts');
-const sequence = packet => packet[1] | (packet[2] << 8);
-
-test('bandwidth uses only unique peer ACKs inside the measurement window', () => {
-  for (const [tier, size] of [[3, 24], [2, 11], [1, 1]]) {
-    const run = new BandwidthTest(tier, 500);
-    const first = run.next(500);
-    const second = run.next(500);
-    assert.equal(first.length, size + 3);
-    assert.equal(run.next(500), null);
-    assert.equal(run.snapshot(1000).bps, 0);
-    assert.equal(run.acknowledge(1, 1050), 0);
-    assert.equal(run.acknowledge(sequence(second), 1200), size);
-    assert.equal(run.acknowledge(sequence(second), 1250), 0);
-    const late = run.next(1300);
-    assert.equal(run.acknowledge(sequence(first), 1500), size);
-    assert.equal(run.snapshot(1500).bps, size * 16);
-    assert.equal(run.acknowledge(sequence(late), 500 + TEST_MS), 0);
-    assert.deepEqual(run.snapshot(50000), {
-      elapsed: TEST_MS, bytes: 2 * size, bps: size * 16000 / TEST_MS, status: 'Complete',
-    });
-    assert.equal(run.next(50000), null);
-  }
-});
-
-test('probe IDs survive wire truncation without consuming chat or a previous run’s ACK', () => {
-  const run = new BandwidthTest(3, 0);
-  const old = run.next(1);
-  run.stop(100, 'Cancelled');
-  assert.equal(run.next(200), null);
-  assert.equal(run.acknowledge(sequence(old), 300), 0);
-  const restart = new BandwidthTest(3, 500);
-  const ids = new Set();
-  for (let i = 0; i < 1025; ++i) {
-    const packet = restart.next(500 + i);
-    const id = sequence(packet);
-    assert.ok(isProbeAck(id));
-    assert.ok(!ids.has(id));
-    ids.add(id);
-    packet[2] &= 3;
-    assert.ok(isProbe(packet));
-    assert.equal(restart.acknowledge(sequence(old), 500 + i), 0);
-    assert.equal(restart.acknowledge(id, 500 + i), 24);
-  }
-  assert.ok(!isProbe(encodeTextPacket(0x3ff, '普通のメッセージ')));
-  assert.ok(!isProbeAck(0x1ff));
-});
-
-test('no ACKs time out and a stopped test freezes its partial result', () => {
-  const run = new BandwidthTest(2, 0);
-  run.next(0);
-  assert.equal(run.snapshot(TEST_MS + 1).status, 'No acknowledgments');
-  const stopped = new BandwidthTest(1, 0);
-  stopped.acknowledge(sequence(stopped.next(0)), 500);
-  stopped.stop(1000, 'Write failed');
-  assert.equal(stopped.snapshot(20000).bps, 8);
-  assert.equal(stopped.snapshot(20000).status, 'Write failed');
-});
-
-test('let queued probes finish before changing tier without inflating the result', () => {
-  const run = new BandwidthTest(3, 0);
-  const a = run.next(0);
-  const b = run.next(0);
-  run.acknowledge(sequence(a), 250);
-  const result = run.snapshot(TEST_MS);
-  assert.equal(run.settling(TEST_MS), true);
-  assert.equal(run.next(TEST_MS), null);
-  assert.equal(run.acknowledge(sequence(b), TEST_MS + 250), 0);
-  assert.equal(run.settling(TEST_MS + 250), false);
-  assert.deepEqual(run.snapshot(TEST_MS + 250), result);
-  const lost = new BandwidthTest(3, 0);
-  lost.next(0);
-  lost.stop(100, 'Cancelled');
-  assert.equal(lost.settling(3100), false);
 });

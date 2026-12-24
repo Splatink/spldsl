@@ -7,26 +7,41 @@
 
 namespace spldsl {
 
-// Shared 128-bit BLE GATT UUIDs (used by NimBLE, BTstack, and Web Bluetooth).
+// Shared 128-bit BLE GATT UUIDs (used by BTstack and Web Bluetooth).
 constexpr const char* kBleServiceUuid     = "7e570001-5b1d-4d51-a100-000000000001";
 constexpr const char* kBleCharTxUuid      = "7e570002-5b1d-4d51-a100-000000000001";
 constexpr const char* kBleCharRxUuid      = "7e570003-5b1d-4d51-a100-000000000001";
 constexpr const char* kBleCharStatsUuid   = "7e570004-5b1d-4d51-a100-000000000001";
 
+constexpr uint8_t kStatsMagicV2 = 0xA6; // Mini-ADSL DMT telemetry format (214-byte base + 16-byte extension)
+
 enum class BleMsgType : uint8_t {
     Text = 0x01,       // [type][seq_lo][seq_hi][utf8 bytes...]
     TextAck = 0x02,    // [type][seq_lo][seq_hi]
     Voice = 0x03,      // [type][codec_mode][seq][voice bytes...]
-    Config = 0x04,     // [type][active_tier][role]
+    Config = 0x04,     // [type][action: 0=noop, 1=retrain][role: 0=keep, 1=Master, 2=Slave]
     Ping = 0x05,       // [type][id]
+    SpeedTest = 0x06,  // TX: [0x06][action: 0=stop, 1=start] | RX: [0x06][state][elapsed_ms:u16][bytes:u32][bps:u32]
+};
+
+enum class SpeedTestState : uint8_t {
+    Idle = 0,
+    Running = 1,
+    Complete = 2,
+    Stopped = 3,
+    LinkLost = 4,
+    NoAcks = 5,
 };
 
 struct StatsSnapshot {
-    LinkState link_state = LinkState::Dialing;
-    PhyTier active_tier = PhyTier::Tier3_Manchester;
+    LinkState link_state = LinkState::Idle;
+    uint8_t active_tones = 0;       // Number of active loaded data tones (0..26)
+    uint8_t max_mod_bits = 0;       // Max constellation order loaded (0, 1=BPSK, 2=QPSK, 4=16-QAM)
     uint32_t tx_bitrate_bps = 0;
     uint32_t rx_bitrate_bps = 0;
     float snr_db = 0.0f;
+    float attenuation_db = 0.0f; // Estimated DMT path loss, including DAC and receiver
+    float preamble_noise_mv = 0.0f; // In-band RMS from repeated preamble differences
     float signal_vpp_mv = 0.0f;
     float dc_offset_mv = 1650.0f;
     float noise_floor_db = -60.0f;
@@ -37,18 +52,23 @@ struct StatsSnapshot {
     uint32_t tx_frames_total = 0;
     uint32_t rx_frames_total = 0;
     uint16_t rtt_ms = 0;
+    uint32_t tx_duration_us = 0;
+    uint32_t demod_us = 0;
     int8_t scope[kScopeSamples] = {};
-    int8_t eye_or_diag[kEyeSamples] = {};
+    uint8_t snr_per_tone[kDmtNumTones] = {};   // Per-tone SNR in 0.25 dB units (0..255 -> 0..63.75 dB)
+    uint8_t bits_per_tone[kDmtNumTones] = {};  // Per-tone bit-loading (0, 1, 2, 4)
     uint8_t spectrum[kSpectrumBins] = {};
 };
 
-// Serialize/deserialize StatsSnapshot into a compact little-endian BLE notification (~196 bytes).
+// Serialize/deserialize StatsSnapshot into little-endian serial telemetry.
 std::vector<uint8_t> serialize_stats(const StatsSnapshot& s);
 bool deserialize_stats(const uint8_t* data, size_t len, StatsSnapshot& out);
 
-// Build/parse BLE TX/RX packets.
+// Build BLE TX/RX packets.
 std::vector<uint8_t> make_ble_text_packet(uint16_t seq, const uint8_t* text, size_t len);
 std::vector<uint8_t> make_ble_text_ack_packet(uint16_t seq);
 std::vector<uint8_t> make_ble_voice_packet(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len);
+std::vector<uint8_t> make_ble_speedtest_packet(SpeedTestState state, uint16_t elapsed_ms,
+                                               uint32_t bytes_acked, uint32_t bps);
 
 } // namespace spldsl

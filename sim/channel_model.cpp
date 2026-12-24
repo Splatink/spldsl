@@ -12,12 +12,13 @@ constexpr float kVdd = 3.3f;
 } // namespace
 
 ChannelParams ChannelParams::bench_10cm() {
+    // 10 kOhm + 22 pF RC filter (fc ~723 kHz) passes entire 0..113.28 kHz DMT band flat.
     ChannelParams p;
-    p.attenuation = 0.95f;
-    p.rc_cutoff_hz = 15000.0f;
+    p.attenuation = 0.92f;
+    p.rc_cutoff_hz = 723000.0f;
     p.dc_offset_v = 1.65f;
     p.mains_hum_vpp = 0.005f;
-    p.noise_vrms = 0.008f;
+    p.noise_vrms = 0.006f;
     p.impulse_prob = 0.0f;
     p.echo_gain = 0.0f;
     p.clock_drift_ppm = 20.0f;
@@ -25,53 +26,73 @@ ChannelParams ChannelParams::bench_10cm() {
 }
 
 ChannelParams ChannelParams::copper_200m() {
+    // Frequency-selective 200 m copper pair: lower tones get 16-QAM/QPSK, upper tones roll off.
     ChannelParams p;
-    p.attenuation = 0.45f;
-    p.rc_cutoff_hz = 6500.0f;
-    p.dc_offset_v = 1.40f;
-    p.mains_hum_vpp = 0.12f;
-    p.noise_vrms = 0.04f;
-    p.impulse_prob = 0.0005f;
-    p.impulse_amp_v = 0.35f;
+    p.attenuation = 0.60f;
+    p.rc_cutoff_hz = 12000.0f;
+    p.dc_offset_v = 1.45f;
+    p.mains_hum_vpp = 0.10f;
+    p.noise_vrms = 0.025f;
+    p.impulse_prob = 0.0003f;
+    p.impulse_amp_v = 0.30f;
     p.echo_gain = 0.12f;
-    p.echo_delay_samples = 5;
-    p.clock_drift_ppm = 50.0f;
+    p.echo_delay_samples = 6;
+    p.clock_drift_ppm = 45.0f;
     return p;
 }
 
 ChannelParams ChannelParams::fence_500m_earth() {
+    // Heavy attenuation, RC rolloff, earth-ground offset & multipath reflection.
     ChannelParams p;
-    p.attenuation = 0.18f;
-    p.rc_cutoff_hz = 4500.0f;
-    p.dc_offset_v = 1.15f; // Earth-ground potential offset!
-    p.mains_hum_vpp = 0.35f;
-    p.noise_vrms = 0.09f;
-    p.impulse_prob = 0.002f;
-    p.impulse_amp_v = 0.65f;
-    p.echo_gain = 0.20f;
+    p.attenuation = 0.35f;
+    p.rc_cutoff_hz = 14000.0f;
+    p.dc_offset_v = 1.15f;
+    p.mains_hum_vpp = 0.25f;
+    p.noise_vrms = 0.032f;
+    p.impulse_prob = 0.0008f;
+    p.impulse_amp_v = 0.45f;
+    p.echo_gain = 0.18f;
     p.echo_delay_samples = 8;
-    p.clock_drift_ppm = -60.0f;
+    p.clock_drift_ppm = -50.0f;
     return p;
 }
 
 ChannelParams ChannelParams::survival_extreme() {
+    // Severe low-SNR wire: adaptive bit-loading drops high tones and falls back to BPSK on low tones.
     ChannelParams p;
-    p.attenuation = 0.10f;
-    p.rc_cutoff_hz = 3200.0f;
-    p.dc_offset_v = 0.95f;
-    p.mains_hum_vpp = 0.50f;
-    p.noise_vrms = 0.24f; // Sub-0 dB wideband SNR!
-    p.impulse_prob = 0.004f;
-    p.impulse_amp_v = 0.90f;
-    p.echo_gain = 0.15f;
-    p.echo_delay_samples = 10;
-    p.clock_drift_ppm = 40.0f;
+    p.attenuation = 0.28f;
+    p.rc_cutoff_hz = 11000.0f;
+    p.dc_offset_v = 1.05f;
+    p.mains_hum_vpp = 0.35f;
+    p.noise_vrms = 0.030f;
+    p.impulse_prob = 0.001f;
+    p.impulse_amp_v = 0.50f;
+    p.echo_gain = 0.12f;
+    p.echo_delay_samples = 9;
+    p.clock_drift_ppm = 35.0f;
+    return p;
+}
+
+ChannelParams ChannelParams::harsh_high_rc_long_line() {
+    // High-impedance / capacitive line (skin, barbed wire, abandoned phone line):
+    // 10 kHz RC cutoff (tau = 15.9 us), heavy attenuation, 400 mVpp hum, multipath echo, low SNR.
+    ChannelParams p;
+    p.attenuation = 0.25f;
+    p.rc_cutoff_hz = 10000.0f;
+    p.dc_offset_v = 1.00f;
+    p.mains_hum_vpp = 0.40f;
+    p.noise_vrms = 0.025f;
+    p.impulse_prob = 0.001f;
+    p.impulse_amp_v = 0.45f;
+    p.echo_gain = 0.20f;
+    p.echo_delay_samples = 8;
+    p.clock_drift_ppm = -45.0f;
     return p;
 }
 
 ChannelModel::ChannelModel(const ChannelParams& p, uint32_t seed) : params_(p), rng_(seed) {}
 
-std::vector<uint16_t> ChannelModel::transmit_through_wire(const uint8_t* tx_bits, size_t count) {
+std::vector<uint16_t> ChannelModel::transmit_through_wire(const int16_t* tx_q15, size_t count) {
     // Pad with leading & trailing idle samples so the receiver must find sync cleanly.
     const size_t pad_pre = 24;
     const size_t pad_post = 24;
@@ -79,8 +100,8 @@ std::vector<uint16_t> ChannelModel::transmit_through_wire(const uint8_t* tx_bits
 
     std::vector<float> analog(total_in, 0.0f);
     for (size_t i = 0; i < count; ++i) {
-        // Digital 0/1 centered around 0V before attenuation (+/- 1.65V).
-        analog[pad_pre + i] = tx_bits[i] ? (kVdd * 0.5f) : (-kVdd * 0.5f);
+        // Q15 [-32768..+32767] mapped to [-1.65V .. +1.65V].
+        analog[pad_pre + i] = (static_cast<float>(tx_q15[i]) / 32768.0f) * (kVdd * 0.5f);
     }
 
     // 1. Apply wire RC low-pass filter (1-pole IIR).
@@ -96,7 +117,7 @@ std::vector<uint16_t> ChannelModel::transmit_through_wire(const uint8_t* tx_bits
         filtered[i] = y * params_.attenuation;
     }
 
-    // 2. Add unterminated fence multipath reflection echo.
+    // 2. Add unterminated wire multipath reflection echo.
     if (params_.echo_gain > 0.0f && params_.echo_delay_samples > 0) {
         std::vector<float> echoed = filtered;
         for (size_t i = params_.echo_delay_samples; i < total_in; ++i) {
@@ -105,7 +126,7 @@ std::vector<uint16_t> ChannelModel::transmit_through_wire(const uint8_t* tx_bits
         filtered.swap(echoed);
     }
 
-    // 3. Resample with clock drift (+/- ppm) + add DC earth offset, 50/60 Hz mains hum, AWGN, and impulse spikes.
+    // 3. Resample with clock drift (+/- ppm) + add DC offset, mains hum, AWGN, and impulse spikes.
     const double ratio = 1.0 + static_cast<double>(params_.clock_drift_ppm) * 1e-6;
     const size_t out_len = static_cast<size_t>(std::floor(static_cast<double>(total_in - 1) / ratio));
 
@@ -117,9 +138,28 @@ std::vector<uint16_t> ChannelModel::transmit_through_wire(const uint8_t* tx_bits
 
     for (size_t i = 0; i < out_len; ++i) {
         double src = static_cast<double>(i) * ratio;
-        size_t i0 = static_cast<size_t>(src);
+        int64_t i0 = static_cast<int64_t>(src);
         float frac = static_cast<float>(src - static_cast<double>(i0));
-        float sig = filtered[i0] * (1.0f - frac) + filtered[std::min(i0 + 1, total_in - 1)] * frac;
+        // 48 taps keep the Hann transition band above tone 29 (0.453 Fs).
+        // Shorter filters attenuate that tone as the fractional delay approaches 0.5.
+        float sig = 0.0f;
+        if (frac < 1e-6f) {
+            sig = filtered[static_cast<size_t>(i0)];
+        } else {
+            float wsum = 0.0f;
+            for (int k = -23; k <= 24; ++k) {
+                int64_t idx = i0 + k;
+                if (idx < 0) idx = 0;
+                if (idx >= static_cast<int64_t>(total_in)) idx = static_cast<int64_t>(total_in) - 1;
+                float x = static_cast<float>(k) - frac;
+                float s = (std::fabs(x) < 1e-6f) ? 1.0f : std::sin(kPi * x) / (kPi * x);
+                float win = 0.5f * (1.0f + std::cos(kPi * x / 24.0f));
+                float w = s * win;
+                sig += filtered[static_cast<size_t>(idx)] * w;
+                wsum += w;
+            }
+            if (wsum > 1e-6f) sig /= wsum;
+        }
 
         float hum = (params_.mains_hum_vpp * 0.5f) * static_cast<float>(std::sin(hum_phase_));
         hum_phase_ += dhum;

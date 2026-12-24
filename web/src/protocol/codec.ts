@@ -1,28 +1,52 @@
-// Mirrors core/include/spldsl/ble_protocol.hpp 1:1 (manual PHY selection only).
+// Mirrors core/include/spldsl/ble_protocol.hpp 1:1 (Mini-ADSL DMT telemetry v2).
 
 export const BLE_SERVICE_UUID    = '7e570001-5b1d-4d51-a100-000000000001';
 export const BLE_CHAR_TX_UUID    = '7e570002-5b1d-4d51-a100-000000000001';
 export const BLE_CHAR_RX_UUID    = '7e570003-5b1d-4d51-a100-000000000001';
 export const BLE_CHAR_STATS_UUID = '7e570004-5b1d-4d51-a100-000000000001';
 
+export const STATS_MAGIC_V2 = 0xa6;
+export const DMT_NUM_TONES = 32;
+
 export enum BleMsgType {
   Text = 0x01,
   TextAck = 0x02,
   Voice = 0x03,
   Config = 0x04,
+  SpeedTest = 0x06,
 }
 
 export enum VoiceCodecMode {
   Opus = 0x01,
-  Lpc2400 = 0x02,
+}
+
+export enum SpeedTestState {
+  Idle = 0,
+  Running = 1,
+  Complete = 2,
+  Stopped = 3,
+  LinkLost = 4,
+  NoAcks = 5,
+}
+
+export interface SpeedTestReport {
+  state: SpeedTestState;
+  elapsedMs: number;
+  bytesAcked: number;
+  bps: number;
 }
 
 export interface StatsSnapshot {
-  linkState: number;      // 0=Idle, 1=Dialing, 2=Training, 3=Showtime
-  activeTier: number;     // 1=DSSS, 2=4-FSK, 3=Manchester
+  linkState: number;       // 0=Offline, 1=Dialing, 2=Training, 3=Showtime
+  activeTones: number;     // 0..26 active data tones
+  maxModBits: number;      // 0=off, 1=BPSK, 2=QPSK, 4=16-QAM, 6=64-QAM
   txBitrateBps: number;
   rxBitrateBps: number;
   snrDb: number;
+  attenuationDb: number | null;
+  preambleNoiseMv: number | null;
+  txDurationUs: number | null;
+  demodUs: number | null;
   signalVppMv: number;
   dcOffsetMv: number;
   noiseFloorDb: number;
@@ -33,18 +57,19 @@ export interface StatsSnapshot {
   txFramesTotal: number;
   rxFramesTotal: number;
   rttMs: number;
-  scope: Int8Array;       // 64 samples
-  eyeOrDiag: Int8Array;   // 64 samples
-  spectrum: Uint8Array;   // 32 bins (0..16 kHz)
+  scope: Int8Array;        // 64 samples
+  snrPerTone: Float32Array; // 32 tones in dB (0..63.75 dB)
+  bitsPerTone: Uint8Array; // 32 tones (0, 1, 2, 4, 6)
+  spectrum: Uint8Array;    // 32 bins (0..125.0 kHz)
 }
 
 export function decodeStats(buf: Uint8Array): StatsSnapshot | null {
-  if (buf.length < 54 + 64 + 64 + 32 || buf[0] !== 0xa5) return null;
+  if (buf.length < 54 + 64 + 32 + 32 + 32 || buf[0] !== STATS_MAGIC_V2) return null;
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let off = 1;
   const linkState = dv.getUint8(off++);
-  const activeTier = dv.getUint8(off++);
-  off++; // Reserved byte
+  const activeTones = dv.getUint8(off++);
+  const maxModBits = dv.getUint8(off++);
   const txBitrateBps = dv.getUint32(off, true); off += 4;
   const rxBitrateBps = dv.getUint32(off, true); off += 4;
   const snrDb = dv.getFloat32(off, true); off += 4;
@@ -61,17 +86,37 @@ export function decodeStats(buf: Uint8Array): StatsSnapshot | null {
 
   const scope = new Int8Array(64);
   for (let i = 0; i < 64; i++) scope[i] = dv.getInt8(off++);
-  const eyeOrDiag = new Int8Array(64);
-  for (let i = 0; i < 64; i++) eyeOrDiag[i] = dv.getInt8(off++);
-  const spectrum = new Uint8Array(32);
-  for (let i = 0; i < 32; i++) spectrum[i] = dv.getUint8(off++);
+  const snrPerTone = new Float32Array(DMT_NUM_TONES);
+  for (let i = 0; i < DMT_NUM_TONES; i++) snrPerTone[i] = dv.getUint8(off++) * 0.25;
+  const bitsPerTone = new Uint8Array(DMT_NUM_TONES);
+  for (let i = 0; i < DMT_NUM_TONES; i++) bitsPerTone[i] = dv.getUint8(off++);
+  const spectrum = new Uint8Array(DMT_NUM_TONES);
+  for (let i = 0; i < DMT_NUM_TONES; i++) spectrum[i] = dv.getUint8(off++);
 
+  // Older v2 boards end after the spectrum. Never report missing readings as zero.
+  const extended = buf.length >= off + 16;
+  const attenuationDb = extended ? dv.getFloat32(off, true) : null;
+  const preambleNoiseMv = extended ? dv.getFloat32(off + 4, true) : null;
+  const txDurationUs = extended ? dv.getUint32(off + 8, true) : null;
+  const demodUs = extended ? dv.getUint32(off + 12, true) : null;
   return {
-    linkState, activeTier, txBitrateBps, rxBitrateBps,
+    attenuationDb, preambleNoiseMv, txDurationUs, demodUs,
+    linkState, activeTones, maxModBits, txBitrateBps, rxBitrateBps,
     snrDb, signalVppMv, dcOffsetMv, noiseFloorDb, rcRiseTimeUs,
     clockDriftPpm, fecCorrectedTotal, crcErrorsTotal,
     txFramesTotal, rxFramesTotal, rttMs,
-    scope, eyeOrDiag, spectrum,
+    scope, snrPerTone, bitsPerTone, spectrum,
+  };
+}
+
+export function decodeSpeedTest(buf: Uint8Array): SpeedTestReport | null {
+  if (buf.length < 12 || buf[0] !== BleMsgType.SpeedTest) return null;
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return {
+    state: dv.getUint8(1) as SpeedTestState,
+    elapsedMs: dv.getUint16(2, true),
+    bytesAcked: dv.getUint32(4, true),
+    bps: dv.getUint32(8, true),
   };
 }
 
@@ -95,6 +140,10 @@ export function encodeVoicePacket(codecMode: VoiceCodecMode, seq: number, payloa
   return out;
 }
 
-export function encodeConfigPacket(activeTier: number, role = 0): Uint8Array {
-  return new Uint8Array([BleMsgType.Config, activeTier & 0x03, role & 0x03]);
+export function encodeRetrainPacket(): Uint8Array {
+  return new Uint8Array([BleMsgType.Config, 1, 0]);
+}
+
+export function encodeSpeedTestPacket(start: boolean): Uint8Array {
+  return new Uint8Array([BleMsgType.SpeedTest, start ? 1 : 0]);
 }

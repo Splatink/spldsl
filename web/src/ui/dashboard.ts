@@ -1,20 +1,20 @@
 import type { StatsSnapshot } from '../protocol/codec';
 
-// Recessed P31 Green Phosphor CRT Renderer (high-DPI Canvas 2D).
+// Recessed P31 Green Phosphor CRT Renderer for Mini-ADSL (TDD-DMT / OFDM).
+// Panes: Wire Voltage Oscilloscope, Per-Tone SNR (dB), and Per-Tone Bit-Loading (0/1/2/4/6 bits).
 export class SignalDashboard {
   private scopeCtx: CanvasRenderingContext2D;
-  private eyeCtx: CanvasRenderingContext2D;
-  private specCtx: CanvasRenderingContext2D;
-  private peakHold = new Float32Array(32);
+  private snrCtx: CanvasRenderingContext2D;
+  private bitsCtx: CanvasRenderingContext2D;
 
   constructor(
     private scopeCanvas: HTMLCanvasElement,
-    private eyeCanvas: HTMLCanvasElement,
-    private specCanvas: HTMLCanvasElement,
+    private snrCanvas: HTMLCanvasElement,
+    private bitsCanvas: HTMLCanvasElement,
   ) {
     this.scopeCtx = scopeCanvas.getContext('2d')!;
-    this.eyeCtx = eyeCanvas.getContext('2d')!;
-    this.specCtx = specCanvas.getContext('2d')!;
+    this.snrCtx = snrCanvas.getContext('2d')!;
+    this.bitsCtx = bitsCanvas.getContext('2d')!;
     this.clearAll();
     window.addEventListener('resize', () => this.clearAll());
   }
@@ -34,28 +34,26 @@ export class SignalDashboard {
   }
 
   clearAll(): void {
-    this.peakHold.fill(0);
     const s = this.resizeCanvas(this.scopeCanvas);
     this.drawGraticule(this.scopeCtx, s.w, s.h, ['3.3 V', '1.65 V', '0.0 V']);
 
-    const e = this.resizeCanvas(this.eyeCanvas);
-    this.drawGraticule(this.eyeCtx, e.w, e.h);
+    const sn = this.resizeCanvas(this.snrCanvas);
+    this.drawGraticule(this.snrCtx, sn.w, sn.h, ['40 dB', '20 dB', '0 dB']);
 
-    const sp = this.resizeCanvas(this.specCanvas);
-    this.drawGraticule(this.specCtx, sp.w, sp.h);
+    const b = this.resizeCanvas(this.bitsCanvas);
+    this.drawGraticule(this.bitsCtx, b.w, b.h, ['6b', '3b', '0b']);
   }
 
   render(stats: StatsSnapshot): void {
     this.renderScope(stats.scope, stats.dcOffsetMv);
-    this.renderEyeOrDiag(stats.eyeOrDiag, stats.activeTier);
-    this.renderSpectrum(stats.spectrum);
+    this.renderSnrPerTone(stats.snrPerTone);
+    this.renderBitsPerTone(stats.bitsPerTone);
   }
 
   private drawGraticule(ctx: CanvasRenderingContext2D, w: number, h: number, yLabels?: string[]): void {
     ctx.fillStyle = '#0b1611';
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle etched CRT graticule divisions
     ctx.strokeStyle = 'rgba(62, 227, 143, 0.12)';
     ctx.lineWidth = 1;
     for (let i = 1; i < 8; i++) {
@@ -67,7 +65,6 @@ export class SignalDashboard {
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
     }
 
-    // Center crosshair ticks
     ctx.strokeStyle = 'rgba(62, 227, 143, 0.22)';
     const midY = Math.round(h * 0.5) + 0.5;
     ctx.beginPath(); ctx.moveTo(0, midY); ctx.lineTo(w, midY); ctx.stroke();
@@ -86,7 +83,6 @@ export class SignalDashboard {
     const ctx = this.scopeCtx;
     this.drawGraticule(ctx, w, h, ['3.3 V', '1.65 V', '0.0 V']);
 
-    // Copper-amber earth DC cursor
     const dcY = h - Math.max(0, Math.min(1, dcOffsetMv / 3300)) * h;
     ctx.strokeStyle = 'rgba(244, 179, 80, 0.65)';
     ctx.setLineDash([4, 4]);
@@ -94,9 +90,8 @@ export class SignalDashboard {
     ctx.setLineDash([]);
     ctx.fillStyle = '#f4b350';
     ctx.font = '10px "IBM Plex Mono", monospace';
-    ctx.fillText(`Earth DC ${(dcOffsetMv / 1000).toFixed(2)} V`, w - 102, Math.max(12, dcY - 5));
+    ctx.fillText(`DC ${(dcOffsetMv / 1000).toFixed(2)} V`, w - 76, Math.max(12, dcY - 5));
 
-    // P31 Phosphor beam
     ctx.save();
     ctx.strokeStyle = '#3ee38f';
     ctx.lineWidth = 2;
@@ -114,92 +109,98 @@ export class SignalDashboard {
     ctx.restore();
   }
 
-  private renderEyeOrDiag(data: Int8Array, tier: number): void {
-    const { w, h } = this.resizeCanvas(this.eyeCanvas);
-    const ctx = this.eyeCtx;
-    this.drawGraticule(ctx, w, h);
+  private renderSnrPerTone(snrPerTone: Float32Array): void {
+    const { w, h } = this.resizeCanvas(this.snrCanvas);
+    const ctx = this.snrCtx;
+    this.drawGraticule(ctx, w, h, ['40 dB', '20 dB', '0 dB']);
 
-    if (tier === 3) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(62, 227, 143, 0.72)';
-      ctx.lineWidth = 1.5;
-      ctx.shadowColor = 'rgba(62, 227, 143, 0.45)';
-      ctx.shadowBlur = 5;
-      const win = 8;
-      for (let start = 0; start + win <= data.length; start += 4) {
-        ctx.beginPath();
-        for (let i = 0; i < win; i++) {
-          const x = (i / (win - 1)) * w;
-          const y = h * 0.5 - (data[start + i] / 127) * (h * 0.4);
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.stroke();
+    const plotH = h - 18;
+    const barW = w / snrPerTone.length;
+
+    // Nominal training thresholds include the 2 dB margin. Negotiated bits
+    // also depend on sounding history, verification backoff and hysteresis.
+    const trainingDb = { bpsk: 6, qpsk: 12, qam16: 19, qam64: 26 };
+    const drawThresh = (db: number, color: string) => {
+      const y = plotH - (db / 40) * plotH;
+      ctx.strokeStyle = color;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+      ctx.setLineDash([]);
+    };
+    drawThresh(trainingDb.qam64, 'rgba(56, 248, 200, 0.42)');
+    drawThresh(trainingDb.qam16, 'rgba(62, 227, 143, 0.35)');
+    drawThresh(trainingDb.qpsk, 'rgba(244, 179, 80, 0.30)');
+
+    for (let k = 0; k < snrPerTone.length; k++) {
+      const db = Math.min(40, Math.max(0, snrPerTone[k]));
+      const bh = (db / 40) * plotH;
+      const x = k * barW;
+      const isPilot = k === 8 || k === 24;
+      if (k < 2 || k > 29) {
+        ctx.fillStyle = 'rgba(135, 198, 163, 0.16)';
+      } else if (isPilot) {
+        ctx.fillStyle = 'rgba(96, 211, 255, 0.72)';
+      } else if (db >= trainingDb.qam64) {
+        ctx.fillStyle = 'rgba(56, 248, 200, 0.90)';
+      } else if (db >= trainingDb.qam16) {
+        ctx.fillStyle = 'rgba(62, 227, 143, 0.82)';
+      } else if (db >= trainingDb.qpsk) {
+        ctx.fillStyle = 'rgba(134, 239, 172, 0.72)';
+      } else if (db >= trainingDb.bpsk) {
+        ctx.fillStyle = 'rgba(244, 179, 80, 0.75)';
+      } else {
+        ctx.fillStyle = 'rgba(248, 113, 113, 0.45)';
       }
-      ctx.restore();
-    } else if (tier === 2) {
-      const labels = ['2 kHz', '3 kHz', '4 kHz', '5 kHz'];
-      const slotW = w / 4;
-      const barW = Math.max(16, slotW - 22);
-      for (let t = 0; t < 4; t++) {
-        const val = Math.max(0, data[t * 16]) / 127;
-        const bh = val * (h - 32);
-        const x = t * slotW + (slotW - barW) * 0.5;
-        ctx.fillStyle = '#f4b350';
-        ctx.fillRect(x, h - 20 - bh, barW, bh);
-        ctx.fillStyle = '#87c6a3';
-        ctx.font = '10px "IBM Plex Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(labels[t], t * slotW + slotW * 0.5, h - 5);
-      }
-      ctx.textAlign = 'left';
-    } else {
-      ctx.save();
-      ctx.strokeStyle = '#f4b350';
-      ctx.lineWidth = 2;
-      ctx.shadowColor = 'rgba(244, 179, 80, 0.5)';
-      ctx.shadowBlur = 6;
-      ctx.beginPath();
-      for (let i = 0; i < data.length; i++) {
-        const x = (i / (data.length - 1)) * w;
-        const y = h * 0.78 - (data[i] / 127) * (h * 0.68);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  private renderSpectrum(bins: Uint8Array): void {
-    const { w, h } = this.resizeCanvas(this.specCanvas);
-    const ctx = this.specCtx;
-    this.drawGraticule(ctx, w, h);
-
-    const barW = w / bins.length;
-    // Shaded 50/60 Hz mains hum band (0..1 kHz)
-    ctx.fillStyle = 'rgba(244, 179, 80, 0.10)';
-    ctx.fillRect(0, 0, barW * 2, h - 18);
-
-    for (let i = 0; i < bins.length; i++) {
-      const mag = bins[i] / 255;
-      this.peakHold[i] = Math.max(mag, this.peakHold[i] * 0.96);
-
-      const bh = mag * (h - 22);
-      const x = i * barW;
-      ctx.fillStyle = i <= 1 ? 'rgba(244, 179, 80, 0.72)' : 'rgba(62, 227, 143, 0.65)';
-      ctx.fillRect(x + 1.5, h - 18 - bh, Math.max(2, barW - 3), bh);
-
-      const peakY = h - 18 - this.peakHold[i] * (h - 22);
-      ctx.fillStyle = i <= 1 ? '#fde68a' : '#a7f3d0';
-      ctx.fillRect(x + 1.5, peakY - 1.5, Math.max(2, barW - 3), 2);
+      ctx.fillRect(x + 1, plotH - bh, Math.max(2, barW - 2), bh);
     }
 
     ctx.fillStyle = 'rgba(135, 198, 163, 0.75)';
     ctx.font = '10px "IBM Plex Mono", monospace';
-    for (let khz = 0; khz <= 16; khz += 4) {
-      const x = (khz / 16) * (w - 28) + 4;
-      ctx.fillText(`${khz} kHz`, x, h - 4);
+    for (const tone of [0, 8, 16, 24, 31]) {
+      const x = Math.min(w - 28, (tone / 31) * (w - 20) + 2);
+      ctx.fillText(`T${tone}`, x, h - 4);
+    }
+  }
+
+  private renderBitsPerTone(bitsPerTone: Uint8Array): void {
+    const { w, h } = this.resizeCanvas(this.bitsCanvas);
+    const ctx = this.bitsCtx;
+    this.drawGraticule(ctx, w, h, ['64QAM', '3b', 'OFF']);
+
+    const plotH = h - 18;
+    const barW = w / bitsPerTone.length;
+
+    for (let k = 0; k < bitsPerTone.length; k++) {
+      const bits = bitsPerTone[k];
+      const isPilot = k === 8 || k === 24;
+      const x = k * barW;
+
+      if (isPilot) {
+        const bh = (1 / 6) * plotH;
+        ctx.fillStyle = 'rgba(96, 211, 255, 0.65)';
+        ctx.fillRect(x + 1, plotH - bh, Math.max(2, barW - 2), bh);
+        continue;
+      }
+
+      if (bits === 0) continue;
+      const bh = (Math.min(6, bits) / 6) * plotH;
+      if (bits >= 6) {
+        ctx.fillStyle = '#38f8c8';
+      } else if (bits >= 4) {
+        ctx.fillStyle = '#3ee38f';
+      } else if (bits >= 2) {
+        ctx.fillStyle = '#86efac';
+      } else {
+        ctx.fillStyle = '#f4b350';
+      }
+      ctx.fillRect(x + 1, plotH - bh, Math.max(2, barW - 2), bh);
+    }
+
+    ctx.fillStyle = 'rgba(135, 198, 163, 0.75)';
+    ctx.font = '10px "IBM Plex Mono", monospace';
+    for (const khz of [0, 31, 62, 94, 125]) {
+      const x = Math.min(w - 34, (khz / 125) * (w - 26) + 2);
+      ctx.fillText(`${khz}k`, x, h - 4);
     }
   }
 }

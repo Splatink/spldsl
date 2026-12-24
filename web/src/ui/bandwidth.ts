@@ -1,87 +1,84 @@
-import { BandwidthTest, TEST_MS } from '../protocol/bandwidth';
+import { TEST_MS, formatDialSpeed, nextDialLimit, speedTestLabel } from '../protocol/bandwidth';
+import { SpeedTestState, encodeSpeedTestPacket, type SpeedTestReport } from '../protocol/codec';
 import type { ModemTransport } from '../transport/transport';
 
 const element = (id: string) => document.getElementById(id)!;
 const button = element('btn-test') as HTMLButtonElement;
 const status = element('test-status');
-const tierButtons = document.querySelectorAll<HTMLButtonElement>('#tier-control button');
+const retrainButton = element('btn-retrain') as HTMLButtonElement | null;
 const chatControls = document.querySelectorAll<HTMLInputElement | HTMLButtonElement>('#chat-form input, #chat-form button');
 
+// Drives the Pico-to-Pico wire speedtest: browser only sends Start/Stop over BLE
+// and renders live wire-only goodput reported by the Pico (zero Bluetooth in data path).
 export class BandwidthPanel {
-  private tier = 0;
-  private test?: BandwidthTest;
-  private limit = 1000;
-  private timer?: number;
+  private linked = false;
+  private report?: SpeedTestReport;
+  private limit = 25000;
 
   constructor(private transport: () => ModemTransport | null) {
     button.addEventListener('click', () => {
+      const link = this.transport();
+      if (!link?.isConnected) return;
       if (this.running) {
-        this.stop('Cancelled');
-      } else if (this.tier && this.transport()?.isConnected) {
-        this.test = new BandwidthTest(this.tier, performance.now());
-        this.timer = window.setInterval(() => this.update(), 100);
-        this.update();
+        void link.writeTx(encodeSpeedTestPacket(false));
+      } else if (this.linked) {
+        this.limit = 25000;
+        this.report = { state: SpeedTestState.Running, elapsedMs: 0, bytesAcked: 0, bps: 0 };
+        this.render();
+        void link.writeTx(encodeSpeedTestPacket(true)).then((ok) => {
+          if (!ok && this.running) {
+            this.report = { state: SpeedTestState.Stopped, elapsedMs: 0, bytesAcked: 0, bps: 0 };
+            this.render();
+          }
+        });
       }
     });
+    this.render();
   }
 
-  get running(): boolean { return !!this.test?.running; }
-
-  setLink(tier: number): void {
-    if (tier === this.tier) return;
-    this.tier = tier;
-    if (this.running) this.test?.stop(performance.now(), tier ? 'Tier changed' : 'Link lost');
-    else this.test = undefined;
-    this.update();
+  get running(): boolean {
+    return this.report?.state === SpeedTestState.Running;
   }
 
-  acknowledge(seq: number): number {
-    if (!this.test) return 0;
-    const bytes = this.test.acknowledge(seq, performance.now());
-    this.update();
-    return bytes;
+  setLink(linked: boolean): void {
+    if (linked === this.linked) return;
+    this.linked = linked;
+    if (!linked && this.running) {
+      this.report = { ...(this.report!), state: SpeedTestState.LinkLost };
+    } else if (!linked) {
+      this.report = undefined;
+    }
+    this.render();
   }
 
-  private stop(reason: string): void {
-    this.test?.stop(performance.now(), reason);
-    this.update();
+  onReport(report: SpeedTestReport): void {
+    if (report.state === SpeedTestState.Running && report.elapsedMs === 0) {
+      this.limit = 25000;
+    }
+    this.report = report;
+    this.render();
   }
 
-  private update(): void {
-    const test = this.test;
-    const now = performance.now();
-    const result = test?.snapshot(now);
-    const elapsed = result?.elapsed ?? 0;
-    const bps = result?.bps ?? 0;
-    if (!elapsed) this.limit = this.tier === 1 ? 25 : this.tier === 2 ? 300 : 1000;
-    while (bps > this.limit) this.limit *= 2;
-    const fraction = bps / this.limit;
-    element('test-speed').textContent = result ? bps.toFixed(bps < 100 ? 1 : 0) : '—';
+  private render(): void {
+    const r = this.report;
+    const elapsed = r?.elapsedMs ?? 0;
+    const bps = r?.bps ?? 0;
+    this.limit = nextDialLimit(bps, this.limit);
+    const fraction = Math.min(1, bps / this.limit);
+
+    element('test-speed').textContent = formatDialSpeed(r);
     element('test-max').textContent = String(this.limit);
     element('test-fill').style.strokeDashoffset = String(100 * (1 - fraction));
     element('test-needle').style.transform = `rotate(${180 * fraction}deg)`;
-    element('test-progress').style.width = `${100 * elapsed / TEST_MS}%`;
-    element('test-bytes').textContent = `${result?.bytes ?? '—'} B`;
+    element('test-progress').style.width = `${Math.min(100, (100 * elapsed) / TEST_MS)}%`;
+    element('test-bytes').textContent = r ? `${r.bytesAcked} B` : '— B';
     element('test-time').textContent = `${(elapsed / 1000).toFixed(1)} / ${TEST_MS / 1000} s`;
-    const settling = this.tier === test?.tier && test.settling(now);
-    const label = settling && result?.status === 'Complete' ? 'Finishing'
-      : result?.status ?? (this.tier ? 'Ready' : 'Waiting for link');
-    if (status.textContent !== label) status.textContent = label;
-    button.disabled = !this.tier || settling;
-    button.textContent = this.running ? 'Stop test' : test ? 'Retest' : 'Start test';
-    tierButtons.forEach(control => { control.disabled = this.running || settling; });
-    chatControls.forEach(control => { control.disabled = this.running; });
 
-    if (!test?.running) {
-      if (!settling) window.clearInterval(this.timer);
-      return;
-    }
-    const link = this.transport();
-    if (!link?.isConnected) return this.stop('Disconnected');
-    for (let packet = test.next(now); packet; packet = test.next(now)) {
-      link.writeTx(packet).catch(() => false).then(sent => {
-        if (!sent && this.test === test && test.running) this.stop('Write failed');
-      });
-    }
+    const label = speedTestLabel(r?.state ?? SpeedTestState.Idle, this.linked);
+    if (status.textContent !== label) status.textContent = label;
+    button.disabled = !this.linked && !this.running;
+    button.textContent = this.running ? 'Stop test' : r ? 'Retest' : 'Start test';
+    if (retrainButton) retrainButton.disabled = !this.transport()?.isConnected || this.running;
+    chatControls.forEach(control => { control.disabled = this.running; });
   }
 }

@@ -45,14 +45,14 @@ float read_f32(const uint8_t* p) {
 } // namespace
 
 std::vector<uint8_t> serialize_stats(const StatsSnapshot& s) {
-    // Fixed header (53 bytes) + 64 scope + 64 eye + 32 spectrum = 213 bytes (fits in single 244B BLE MTU notify).
+    // Fixed header (54 bytes) + 64 scope + 32 snr_per_tone + 32 bits_per_tone + 32 spectrum = 214 bytes.
     std::vector<uint8_t> out;
-    out.reserve(216);
+    out.reserve(230);
 
-    out.push_back(0xA5); // Magic/version byte
+    out.push_back(kStatsMagicV2);
     out.push_back(static_cast<uint8_t>(s.link_state));
-    out.push_back(static_cast<uint8_t>(s.active_tier));
-    out.push_back(0u); // Reserved (manual PHY mode)
+    out.push_back(s.active_tones);
+    out.push_back(s.max_mod_bits);
     push_u32(out, s.tx_bitrate_bps);
     push_u32(out, s.rx_bitrate_bps);
     push_f32(out, s.snr_db);
@@ -70,23 +70,31 @@ std::vector<uint8_t> serialize_stats(const StatsSnapshot& s) {
     for (size_t i = 0; i < kScopeSamples; ++i) {
         out.push_back(static_cast<uint8_t>(s.scope[i]));
     }
-    for (size_t i = 0; i < kEyeSamples; ++i) {
-        out.push_back(static_cast<uint8_t>(s.eye_or_diag[i]));
+    for (size_t i = 0; i < kDmtNumTones; ++i) {
+        out.push_back(s.snr_per_tone[i]);
+    }
+    for (size_t i = 0; i < kDmtNumTones; ++i) {
+        out.push_back(s.bits_per_tone[i]);
     }
     for (size_t i = 0; i < kSpectrumBins; ++i) {
         out.push_back(s.spectrum[i]);
     }
+    // Append only, preserving the original v2 offsets.
+    push_f32(out, s.attenuation_db);
+    push_f32(out, s.preamble_noise_mv);
+    push_u32(out, s.tx_duration_us);
+    push_u32(out, s.demod_us);
     return out;
 }
 
 bool deserialize_stats(const uint8_t* data, size_t len, StatsSnapshot& out) {
-    constexpr size_t kExpectedLen = 54 + kScopeSamples + kEyeSamples + kSpectrumBins;
-    if (len < kExpectedLen || data[0] != 0xA5) return false;
+    constexpr size_t kExpectedLen = 54 + kScopeSamples + kDmtNumTones + kDmtNumTones + kSpectrumBins;
+    if (!data || len < kExpectedLen || data[0] != kStatsMagicV2) return false;
 
     size_t off = 1;
     out.link_state = static_cast<LinkState>(data[off++]);
-    out.active_tier = static_cast<PhyTier>(data[off++]);
-    off++; // Reserved byte
+    out.active_tones = data[off++];
+    out.max_mod_bits = data[off++];
     out.tx_bitrate_bps = read_u32(data + off); off += 4;
     out.rx_bitrate_bps = read_u32(data + off); off += 4;
     out.snr_db = read_f32(data + off); off += 4;
@@ -104,21 +112,30 @@ bool deserialize_stats(const uint8_t* data, size_t len, StatsSnapshot& out) {
     for (size_t i = 0; i < kScopeSamples; ++i) {
         out.scope[i] = static_cast<int8_t>(data[off++]);
     }
-    for (size_t i = 0; i < kEyeSamples; ++i) {
-        out.eye_or_diag[i] = static_cast<int8_t>(data[off++]);
+    for (size_t i = 0; i < kDmtNumTones; ++i) {
+        out.snr_per_tone[i] = data[off++];
+    }
+    for (size_t i = 0; i < kDmtNumTones; ++i) {
+        out.bits_per_tone[i] = data[off++];
     }
     for (size_t i = 0; i < kSpectrumBins; ++i) {
         out.spectrum[i] = data[off++];
     }
+    const bool extended = len >= off + 16;
+    out.attenuation_db = extended ? read_f32(data + off) : 0;
+    out.preamble_noise_mv = extended ? read_f32(data + off + 4) : 0;
+    out.tx_duration_us = extended ? read_u32(data + off + 8) : 0;
+    out.demod_us = extended ? read_u32(data + off + 12) : 0;
     return true;
 }
 
 std::vector<uint8_t> make_ble_text_packet(uint16_t seq, const uint8_t* text, size_t len) {
+    if (len > kMaxTextPayload || (!text && len)) return {};
     std::vector<uint8_t> out;
     out.reserve(3 + len);
     out.push_back(static_cast<uint8_t>(BleMsgType::Text));
     push_u16(out, seq);
-    out.insert(out.end(), text, text + len);
+    if (len) out.insert(out.end(), text, text + len);
     return out;
 }
 
@@ -131,12 +148,25 @@ std::vector<uint8_t> make_ble_text_ack_packet(uint16_t seq) {
 }
 
 std::vector<uint8_t> make_ble_voice_packet(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len) {
+    if (len > kMaxVoicePayload || (!data && len)) return {};
     std::vector<uint8_t> out;
     out.reserve(3 + len);
     out.push_back(static_cast<uint8_t>(BleMsgType::Voice));
     out.push_back(codec_mode);
     out.push_back(seq);
-    out.insert(out.end(), data, data + len);
+    if (len) out.insert(out.end(), data, data + len);
+    return out;
+}
+
+std::vector<uint8_t> make_ble_speedtest_packet(SpeedTestState state, uint16_t elapsed_ms,
+                                               uint32_t bytes_acked, uint32_t bps) {
+    std::vector<uint8_t> out;
+    out.reserve(12);
+    out.push_back(static_cast<uint8_t>(BleMsgType::SpeedTest));
+    out.push_back(static_cast<uint8_t>(state));
+    push_u16(out, elapsed_ms);
+    push_u32(out, bytes_acked);
+    push_u32(out, bps);
     return out;
 }
 

@@ -5,32 +5,33 @@
 
 namespace spldsl {
 
-// Hardware Abstraction Layer for the single-pin copper wire / fence interface.
+// Hardware Abstraction Layer for the Copper Line (TX via PIO1 1-bit Sigma-Delta DAC on GPIO27
+// through 10k + 22pF RC filter, RX via ADC0 on GPIO26, TX switched to High-Z during RX).
 class ILineHal {
 public:
     virtual ~ILineHal() = default;
 
-    // Drive LINE_PIN as a pure 1-bit digital push-pull output (0 = 0V, 1 = 3.3V)
-    // clocked at kSampleRateHz (32 kHz). Must release LINE_PIN back to High-Z
-    // immediately after transmitting `count` samples.
-    virtual bool transmit_digital(const uint8_t* samples_01, size_t count) = 0;
+    // Transmit Q15 analog baseband samples ([-32768..+32767] mapped to 0..3.3V)
+    // at kSampleRateHz (62.5 kHz) via PIO1 1-bit Sigma-Delta DAC on TX pin.
+    // Must release TX pin back to High-Z immediately after transmitting.
+    virtual bool transmit_analog(const int16_t* samples_q15, size_t count) = 0;
 
-    // Put LINE_PIN into High-Z analog ADC input mode.
+    // Put TX pin into High-Z so the shared copper node is unloaded during RX.
     virtual void set_line_high_z() = 0;
 
     // Read available 12-bit ADC samples (0..4095 representing 0..3.3V)
     // captured at kSampleRateHz. Returns number of samples written to `out_adc`.
     virtual size_t receive_adc(uint16_t* out_adc, size_t max_count) = 0;
 
-    // Edge-triggered captures can bound the sync search by the preamble.
+    // Edge/energy-triggered captures can bound the sync search around the preamble.
     virtual size_t max_sync_offset() const { return SIZE_MAX; }
     virtual bool capture_in_progress() const { return false; }
 
-    // Optional hint to size the hardware DMA capture window for the active PHY tier.
+    // Optional hint to size the hardware DMA capture window.
     virtual void set_rx_window_samples(size_t /*samples*/) {}
 };
 
-// Hardware Abstraction Layer for BLE GATT (NimBLE / BTstack / Virtual WebSocket).
+// Hardware Abstraction Layer for BLE GATT (BTstack / Virtual WebSocket).
 class IBleHal {
 public:
     virtual ~IBleHal() = default;

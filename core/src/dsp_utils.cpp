@@ -29,22 +29,55 @@ void DcBlocker::process_block(const uint16_t* adc_in, float* out, size_t n, floa
         out_dc_mv = 1650.0f;
         return;
     }
-    double sum = 0.0;
+    uint32_t sum = 0;
     for (size_t i = 0; i < n; ++i) {
-        sum += static_cast<double>(adc_in[i]);
+        sum += adc_in[i];
     }
-    float mean = static_cast<float>(sum / static_cast<double>(n));
-    out_dc_mv = (mean / kAdcMaxCounts) * kAdcFullScaleMv;
+    int32_t mean_i = static_cast<int32_t>(sum / static_cast<uint32_t>(n));
+    out_dc_mv = static_cast<float>(mean_i) * (kAdcFullScaleMv / kAdcMaxCounts);
 
-    // Seed DC blocker on first block to avoid huge initial transient.
-    prev_x_ = mean;
-    prev_y_ = 0.0f;
-
-    const float scale = 2.0f / kAdcMaxCounts; // Normalize to approx [-1.0, +1.0]
+    // Fast integer 1st-order DC blocker (alpha = 31/32 = 0.96875, ~1.24 kHz HPF @ 250 kHz) — zero soft-float in loop!
+    int32_t px = mean_i;
+    int32_t py = 0;
+    constexpr float kScale = 2.0f / kAdcMaxCounts;
     for (size_t i = 0; i < n; ++i) {
-        float centered = process(static_cast<float>(adc_in[i]));
-        out[i] = centered * scale;
+        int32_t x = static_cast<int32_t>(adc_in[i]);
+        int32_t y = (x - px) + ((py * 31) >> 5);
+        px = x;
+        py = y;
+        out[i] = static_cast<float>(y) * kScale;
     }
+    prev_x_ = static_cast<float>(px);
+    prev_y_ = static_cast<float>(py);
+}
+
+void DcBlocker::process_block_q12(const uint16_t* adc_in, int16_t* out_q12, size_t n, float& out_dc_mv) {
+    if (n == 0) {
+        out_dc_mv = 1650.0f;
+        return;
+    }
+    uint32_t sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        sum += adc_in[i];
+    }
+    int32_t mean_i = static_cast<int32_t>(sum / static_cast<uint32_t>(n));
+    out_dc_mv = static_cast<float>(mean_i) * (kAdcFullScaleMv / kAdcMaxCounts);
+
+    // Pure integer 1st-order DC blocker (alpha = 31/32 = 0.96875, ~1.24 kHz HPF @ 250 kHz).
+    // Output is directly in Q12 [-4095..+4095] (2048 = 1.0 full-scale) with zero soft-float ops.
+    int32_t px = mean_i;
+    int32_t py = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int32_t x = static_cast<int32_t>(adc_in[i]);
+        int32_t y = (x - px) + ((py * 31) >> 5);
+        px = x;
+        py = y;
+        if (y > 4095) y = 4095;
+        else if (y < -4095) y = -4095;
+        out_q12[i] = static_cast<int16_t>(y);
+    }
+    prev_x_ = static_cast<float>(px);
+    prev_y_ = static_cast<float>(py);
 }
 
 void compute_spectrum_32(const float* samples, size_t count, uint8_t out_bins[kSpectrumBins]) {
@@ -115,13 +148,13 @@ LineMetrics analyze_line_waveform(const uint16_t* adc_samples, size_t count) {
 
     uint16_t min_v = 4095;
     uint16_t max_v = 0;
-    double sum = 0.0;
+    uint32_t sum = 0;
     for (size_t i = 0; i < count; ++i) {
         if (adc_samples[i] < min_v) min_v = adc_samples[i];
         if (adc_samples[i] > max_v) max_v = adc_samples[i];
-        sum += static_cast<double>(adc_samples[i]);
+        sum += adc_samples[i];
     }
-    float mean = static_cast<float>(sum / static_cast<double>(count));
+    float mean = static_cast<float>(sum) / count;
     m.dc_offset_mv = (mean / kAdcMaxCounts) * kAdcFullScaleMv;
     m.signal_vpp_mv = (static_cast<float>(max_v - min_v) / kAdcMaxCounts) * kAdcFullScaleMv;
 
@@ -148,20 +181,20 @@ LineMetrics analyze_line_waveform(const uint16_t* adc_samples, size_t count) {
     m.rc_rise_time_us = (best_rise_samples > 0) ? (static_cast<float>(best_rise_samples) * sample_us) : sample_us;
 
     // Rough noise floor estimate from quietest 16-sample segment.
-    float min_var = 1e9f;
+    // For 16 12-bit samples, both 16 * sum(x^2) and sum(x)^2 fit in
+    // uint32_t. Keep soft float out of the RP2040 capture loop.
+    uint32_t min_scaled_var = UINT32_MAX;
     for (size_t i = 0; i + 16 <= count; i += 16) {
-        float seg_mean = 0.0f;
-        for (size_t j = 0; j < 16; ++j) seg_mean += static_cast<float>(adc_samples[i + j]);
-        seg_mean /= 16.0f;
-        float var = 0.0f;
+        uint32_t total = 0, squares = 0;
         for (size_t j = 0; j < 16; ++j) {
-            float d = (static_cast<float>(adc_samples[i + j]) - seg_mean) / kAdcMaxCounts;
-            var += d * d;
+            uint32_t v = adc_samples[i + j];
+            total += v;
+            squares += v * v;
         }
-        var /= 16.0f;
-        if (var < min_var) min_var = var;
+        min_scaled_var = std::min(min_scaled_var, 16u * squares - total * total);
     }
-    m.noise_floor_db = 10.0f * std::log10(min_var + 1e-7f);
+    const float min_var = min_scaled_var / (256.0f * kAdcMaxCounts * kAdcMaxCounts);
+    m.noise_floor_db = 10.0f * std::log10(std::max(min_var, 1e-10f));
     return m;
 }
 

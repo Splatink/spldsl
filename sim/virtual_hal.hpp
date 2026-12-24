@@ -48,9 +48,9 @@ public:
 
     void connect_peer(VirtualLineHal* peer) { peer_ = peer; }
 
-    bool transmit_digital(const uint8_t* samples_01, size_t count) override {
+    bool transmit_analog(const int16_t* samples_q15, size_t count) override {
         if (!peer_) return false;
-        auto rx_adc = channel_.transmit_through_wire(samples_01, count);
+        auto rx_adc = channel_.transmit_through_wire(samples_q15, count);
         peer_->rx_queue_.push_back(std::move(rx_adc));
         return true;
     }

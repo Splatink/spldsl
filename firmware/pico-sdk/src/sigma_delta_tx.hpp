@@ -1,0 +1,115 @@
+#pragma once
+
+#include "spldsl/config.hpp"
+
+namespace spldsl::pico {
+
+namespace {
+
+// 32.000 MHz PIO1 2nd-order Sigma-Delta bit clock -> OSR = 128 (4 x 32-bit words per 250 kHz sample).
+// Exact fractional divider on both RP2040 (125 MHz / 32 MHz = 3.90625) and RP2350 (150 MHz / 32 MHz = 4.6875),
+// fed by ping-pong DMA from SRAM.
+constexpr uint32_t kSigmaDeltaClockHz = 32000000;
+constexpr size_t kWordsPerSample = 4;    // 4 * 32 = 128 bits/sample @ 250 kHz (1 MHz sub-sample rate)
+constexpr size_t kWakeChirpSamples = 48; // 192 us @ 250 kHz wake-up chirp (matches proven 192 us trigger cushion)
+constexpr size_t kLeadInSamples = 20;    // 80 us midscale bias settle
+constexpr size_t kTailSamples = 6;       // 24 us midscale tail
+
+// Maximally-distributed 32-bit 1st-order Sigma-Delta PDM patterns for k = 0..32 ones.
+constexpr uint32_t make_pdm32(uint32_t k) {
+    uint32_t word = 0;
+    uint32_t acc = 16; // Half-step phase center
+    for (uint32_t b = 0; b < 32; ++b) {
+        acc += k;
+        if (acc >= 32) {
+            acc -= 32;
+            word |= (1u << b);
+        }
+    }
+    return word;
+}
+
+// Keep PDM LUT in SRAM so Core 1 never stalls on Flash XIP while feeding 32 MHz PIO1 TX FIFO.
+constexpr uint32_t SPLDSL_RAM_DATA("pdm_lut") kPdm32[33] = {
+    make_pdm32(0),  make_pdm32(1),  make_pdm32(2),  make_pdm32(3),
+    make_pdm32(4),  make_pdm32(5),  make_pdm32(6),  make_pdm32(7),
+    make_pdm32(8),  make_pdm32(9),  make_pdm32(10), make_pdm32(11),
+    make_pdm32(12), make_pdm32(13), make_pdm32(14), make_pdm32(15),
+    make_pdm32(16), make_pdm32(17), make_pdm32(18), make_pdm32(19),
+    make_pdm32(20), make_pdm32(21), make_pdm32(22), make_pdm32(23),
+    make_pdm32(24), make_pdm32(25), make_pdm32(26), make_pdm32(27),
+    make_pdm32(28), make_pdm32(29), make_pdm32(30), make_pdm32(31),
+    make_pdm32(32)
+};
+
+// SRAM-resident ping-pong 2nd-order Error-Feedback Sigma-Delta PDM generator (32 MHz PIO1, OSR=128).
+// Linearly interpolates 250 kHz -> 1 MHz (4 sub-steps/sample) with (1 - z^-1)^2 noise shaping.
+struct SigmaDeltaTxState {
+    const int16_t* samples;
+    size_t count;
+    size_t pos;       // Virtual sample index across [chirp | lead-in | payload | tail]
+    size_t total;
+    int32_t prev_x;   // Previous sample scaled to [0..8192] (midscale = 4096)
+    int32_t e1;       // 1-step-delayed quantization error
+    int32_t e2;       // 2-step-delayed quantization error
+};
+
+static size_t SPLDSL_RAM_FUNC(fill_pdm_chunk)(SigmaDeltaTxState& st,
+                                                  uint32_t* dst, size_t max_words) {
+    size_t w = 0;
+    const size_t data_start = kWakeChirpSamples + kLeadInSamples;
+    const size_t data_end = data_start + st.count;
+
+    int32_t prev_x = st.prev_x;
+    int32_t e1 = st.e1;
+    int32_t e2 = st.e2;
+
+    while (st.pos < st.total && w + kWordsPerSample <= max_words) {
+        size_t i = st.pos++;
+        if (i < kWakeChirpSamples) {
+            uint32_t word = ((i >> 1) & 1u) ? kPdm32[32] : kPdm32[0];
+            dst[w++] = word;
+            dst[w++] = word;
+            dst[w++] = word;
+            dst[w++] = word;
+        } else if (i < data_start || i >= data_end) {
+            dst[w++] = kPdm32[16];
+            dst[w++] = kPdm32[16];
+            dst[w++] = kPdm32[16];
+            dst[w++] = kPdm32[16];
+            prev_x = 4096;
+            e1 = 0;
+            e2 = 0;
+        } else {
+            // Map Q15 [-32768..+32767] -> [0..8191] (8192 = 32 * 256, midscale = 4096).
+            int32_t cur_x = (static_cast<int32_t>(st.samples[i - data_start]) + 32768) >> 3;
+            int32_t dx = cur_x - prev_x;
+
+            // 4 linearly interpolated 1 MHz sub-steps with 2nd-order error-feedback noise shaping:
+            // u = x + 2*e1 - e2; k = round(u / 256); e = u - k*256 => Q(z) = X(z) - (1 - z^-1)^2 E(z).
+            for (int sub = 1; sub <= 4; ++sub) {
+                int32_t xs = prev_x + ((dx * sub) >> 2);
+                int32_t u = xs + 2 * e1 - e2;
+                int32_t k = (u + 128) >> 8;
+                if (k < 0) k = 0;
+                else if (k > 32) k = 32;
+                int32_t err = u - (k << 8);
+                if (err > 256) err = 256;
+                else if (err < -256) err = -256;
+                e2 = e1;
+                e1 = err;
+                dst[w++] = kPdm32[k];
+            }
+            prev_x = cur_x;
+        }
+    }
+    st.prev_x = prev_x;
+    st.e1 = e1;
+    st.e2 = e2;
+    return w;
+}
+
+static_assert(kSigmaDeltaClockHz == kSampleRateHz * kWordsPerSample * 32);
+
+} // namespace
+} // namespace spldsl::pico

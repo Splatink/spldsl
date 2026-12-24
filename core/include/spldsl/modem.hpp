@@ -11,7 +11,7 @@
 
 namespace spldsl {
 
-// Top-level SPLDSL Modem tying together HAL, 3-Tier PHY, TDD MAC, and BLE GATT.
+// Top-level Mini-ADSL (TDD-DMT / OFDM) Modem tying together HAL, DMT PHY, TDD MAC, and BLE GATT.
 class Modem {
 public:
     Modem(ILineHal& line_hal, IBleHal& ble_hal, IClockHal& clock_hal, const ModemConfig& cfg = {});
@@ -19,21 +19,26 @@ public:
     // Handle an incoming write to BLE CHAR_TX from the Web Frontend.
     void on_ble_tx_write(const uint8_t* data, size_t len);
 
-    // Periodic tick called from the MCU main loop / DSP task or desktop simulator.
+    // Periodic tick called from Core 1 real-time loop or desktop simulator.
     void tick();
 
-    // Perform one explicit TX burst (returns number of digital samples transmitted).
+    // Perform one explicit TX burst (returns number of Q15 baseband samples transmitted).
     size_t transmit_burst();
 
     // Process an ADC capture buffer from the wire (returns true if a valid frame was decoded).
     bool process_rx_adc(const uint16_t* adc_samples, size_t count);
 
     const StatsSnapshot& stats() const { return stats_; }
+    uint32_t fail_stage_count(size_t stage) const { return (stage < 7) ? fail_stages_[stage] : 0; }
+    uint32_t last_tx_dur_us() const { return last_tx_dur_us_; }
+    uint32_t last_demod_us() const { return last_demod_us_; }
     const ModemConfig& config() const { return mac_.config(); }
     void set_config(const ModemConfig& cfg);
+    void retrain();
 
 private:
     void publish_stats_if_due(uint64_t now_us);
+    void sync_stats_from_mac();
 
     ILineHal& line_hal_;
     IBleHal& ble_hal_;
@@ -43,11 +48,16 @@ private:
     StatsSnapshot stats_;
 
     std::vector<uint16_t> rx_adc_buf_;
-    std::vector<float> rx_float_buf_;
+    std::vector<int16_t> rx_q12_buf_;
     uint64_t last_tx_us_ = 0;
     uint64_t next_master_tx_us_ = 0;
     uint64_t last_stats_us_ = 0;
+    uint64_t last_waveform_us_ = 0;
     bool awaiting_reply_ = false;
+    uint32_t fail_stages_[7] = {};
+    uint32_t last_tx_dur_us_ = 0;
+    uint32_t last_demod_us_ = 0;
+    SpeedTestState last_reported_st_state_ = SpeedTestState::Idle;
 };
 
 } // namespace spldsl
