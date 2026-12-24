@@ -98,18 +98,23 @@ test('automatic Opus bitrate selection scales with negotiated DMT link speed', (
   const ultra = selectOpusProfile('opus48', 20_000);
   assert.equal(ultra.bitrate, 48000);
   assert.equal(ultra.frameDurationUs, 20000);
+  assert.equal(ultra.channels, 2);
   assert.equal(ultra.frameDurationUs * ultra.bitrate / 8e6, 120);
   const high = selectOpusProfile('opus24', 20_000);
   assert.equal(high.bitrate, 24000);
+  assert.equal(high.channels, 1);
   assert.equal(high.frameDurationUs * high.bitrate / 8e6, 180);
   assert.equal(selectOpusProfile('auto', 300_000).bitrate, 48000);
+  assert.equal(selectOpusProfile('auto', 300_000).channels, 2);
   assert.equal(selectOpusProfile('auto', 299_999).bitrate, 24000);
   assert.equal(selectOpusProfile('auto', 150_000).bitrate, 24000);
   assert.equal(selectOpusProfile('auto', 149_999).bitrate, 12000);
   assert.equal(selectOpusProfile('auto', 81_250).bitrate, 12000);
   assert.equal(selectOpusProfile('auto', 35_000).bitrate, 6000);
   assert.equal(selectOpusProfile('opus6', 162_500).bitrate, 6000);
+  assert.equal(selectOpusProfile('opus6', 162_500).channels, 1);
   assert.equal(selectOpusProfile('opus12', 20_000).bitrate, 12000);
+  assert.equal(selectOpusProfile('opus12', 20_000).channels, 1);
   // Opus TOC duration parsing: CELT 20 ms single-frame (cfg=31, code=0 -> 0xf8), SILK 60 ms (cfg=3, code=0 -> 0x18).
   assert.equal(opusPacketDurationUs(new Uint8Array([0xf8])), 20000);
   assert.equal(opusPacketDurationUs(new Uint8Array([0x18])), 60000);

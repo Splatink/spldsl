@@ -5,14 +5,15 @@ export type CodecPreference = 'auto' | 'opus6' | 'opus12' | 'opus24' | 'opus48';
 export interface OpusProfile {
   bitrate: number;
   frameDurationUs: number;
+  channels: 1 | 2;
   label: string;
 }
 
 const OPUS_PROFILES: Record<Exclude<CodecPreference, 'auto'>, OpusProfile> = {
-  opus6:  { bitrate: 6000,  frameDurationUs: 60000, label: 'Opus 6k' },
-  opus12: { bitrate: 12000, frameDurationUs: 60000, label: 'Opus 12k' },
-  opus24: { bitrate: 24000, frameDurationUs: 60000, label: 'Opus 24k' },
-  opus48: { bitrate: 48000, frameDurationUs: 20000, label: 'Opus 48k' },
+  opus6:  { bitrate: 6000,  frameDurationUs: 60000, channels: 1, label: 'Opus 6k' },
+  opus12: { bitrate: 12000, frameDurationUs: 60000, channels: 1, label: 'Opus 12k' },
+  opus24: { bitrate: 24000, frameDurationUs: 60000, channels: 1, label: 'Opus 24k' },
+  opus48: { bitrate: 48000, frameDurationUs: 20000, channels: 2, label: 'Opus 48k' },
 };
 
 export function selectOpusProfile(pref: CodecPreference, linkBitrateBps: number): OpusProfile {
@@ -51,6 +52,7 @@ export class VoiceEngine {
   private opusSupported = false;
   private configuredBitrate = 0;
   private configuredFrameUs = 0;
+  private configuredChannels = 0;
 
   private active = false;
   private starting: Promise<void> | null = null;
@@ -67,8 +69,8 @@ export class VoiceEngine {
   private rxOpusTimestampUs = 0;
   private txOpusTimestampUs = 0;
 
-  // Audio file streaming state (decoded mono 48 kHz PCM).
-  private filePcm: Float32Array | null = null;
+  // Audio file streaming state (decoded 48 kHz PCM, 1 or 2 channels).
+  private filePcm: Float32Array[] | null = null;
   private fileName = '';
   private fileOffset = 0;
   private fileTimer: number | null = null;
@@ -122,18 +124,21 @@ export class VoiceEngine {
   private applyEncoderProfileIfNeeded(): void {
     if (!this.opusEncoder || this.opusEncoder.state !== 'configured') return;
     const p = this.activeProfile();
-    if (p.bitrate === this.configuredBitrate && p.frameDurationUs === this.configuredFrameUs) return;
+    if (p.bitrate === this.configuredBitrate &&
+        p.frameDurationUs === this.configuredFrameUs &&
+        p.channels === this.configuredChannels) return;
     try {
       this.opusEncoder.configure({
         codec: 'opus',
         sampleRate: 48000,
-        numberOfChannels: 1,
+        numberOfChannels: p.channels,
         bitrate: p.bitrate,
         bitrateMode: 'constant',
         opus: { frameDuration: p.frameDurationUs },
       } as AudioEncoderConfig);
       this.configuredBitrate = p.bitrate;
       this.configuredFrameUs = p.frameDurationUs;
+      this.configuredChannels = p.channels;
     } catch {
       // Keep previous configuration if reconfigure fails
     }
@@ -150,7 +155,7 @@ export class VoiceEngine {
       const config = {
         codec: 'opus',
         sampleRate: 48000,
-        numberOfChannels: 1,
+        numberOfChannels: p.channels,
         bitrate: p.bitrate,
         bitrateMode: 'constant',
         opus: { frameDuration: p.frameDurationUs },
@@ -179,20 +184,23 @@ export class VoiceEngine {
       this.opusEncoder.configure(config);
       this.configuredBitrate = p.bitrate;
       this.configuredFrameUs = p.frameDurationUs;
+      this.configuredChannels = p.channels;
 
       this.opusDecoder = new AudioDecoder({
         output: (audioData) => {
-          const buf = new Float32Array(audioData.numberOfFrames);
-          audioData.copyTo(buf, { planeIndex: 0, format: 'f32' });
-          this.playPcm(buf, audioData.sampleRate);
+          const chs = audioData.numberOfChannels;
+          const interleaved = new Float32Array(audioData.numberOfFrames * chs);
+          audioData.copyTo(interleaved, { planeIndex: 0, format: 'f32' });
+          this.playPcm(interleaved, chs, audioData.sampleRate);
           audioData.close();
         },
         error: () => {},
       });
+      // Decode as 2 channels so both stereo (48k) and mono (6k/12k/24k) packets play without reconfiguring.
       this.opusDecoder.configure({
         codec: 'opus',
         sampleRate: 48000,
-        numberOfChannels: 1,
+        numberOfChannels: 2,
       });
       this.opusSupported = true;
     } catch {
@@ -200,19 +208,37 @@ export class VoiceEngine {
     }
   }
 
-  private encodePcm48k(samples: Float32Array): void {
+  private encodePcm48k(left: Float32Array, right?: Float32Array): void {
     if (!this.opusEncoder || this.opusEncoder.state !== 'configured') return;
     if (this.opusEncoder.encodeQueueSize >= 8) return;
     this.applyEncoderProfileIfNeeded();
+    const n = left.length;
+    const chs = this.configuredChannels || 1;
+    let data: Float32Array<ArrayBuffer>;
+    if (chs === 2) {
+      data = new Float32Array(n * 2);
+      const r = right ?? left;
+      for (let i = 0; i < n; i++) {
+        data[i * 2] = left[i];
+        data[i * 2 + 1] = r[i];
+      }
+    } else {
+      data = new Float32Array(n);
+      if (right) {
+        for (let i = 0; i < n; i++) data[i] = 0.5 * (left[i] + right[i]);
+      } else {
+        data.set(left);
+      }
+    }
     const frame = new AudioData({
       format: 'f32',
       sampleRate: 48000,
-      numberOfFrames: samples.length,
-      numberOfChannels: 1,
+      numberOfFrames: n,
+      numberOfChannels: chs,
       timestamp: this.txOpusTimestampUs,
-      data: new Float32Array(samples),
+      data,
     });
-    this.txOpusTimestampUs += Math.round((samples.length / 48000) * 1e6);
+    this.txOpusTimestampUs += Math.round((n / 48000) * 1e6);
     this.opusEncoder.encode(frame);
     frame.close();
   }
@@ -224,13 +250,12 @@ export class VoiceEngine {
     if (!this.audioCtx) throw new Error('AudioContext unavailable');
     const decoded = await this.audioCtx.decodeAudioData(await file.arrayBuffer());
     const len = decoded.length;
-    const mono = new Float32Array(len);
-    const chs = decoded.numberOfChannels;
+    const chs = Math.min(2, Math.max(1, decoded.numberOfChannels));
+    const channels: Float32Array[] = [];
     for (let c = 0; c < chs; c++) {
-      const data = decoded.getChannelData(c);
-      for (let i = 0; i < len; i++) mono[i] += data[i] / chs;
+      channels.push(new Float32Array(decoded.getChannelData(c)));
     }
-    this.filePcm = mono;
+    this.filePcm = channels;
     this.fileName = file.name;
     this.fileOffset = 0;
     const dur = len / 48000;
@@ -242,14 +267,16 @@ export class VoiceEngine {
     if (!this.filePcm || this.fileTimer !== null) return;
     await this.preparePlayback();
     if (!this.opusSupported) throw new Error('WebCodecs Opus is not supported in this browser');
-    if (this.fileOffset >= this.filePcm.length) this.fileOffset = 0;
+    const fileLen = this.filePcm[0].length;
+    if (this.fileOffset >= fileLen) this.fileOffset = 0;
 
     this.fileStartWallMs = performance.now();
     this.fileStartSample = this.fileOffset;
-    const dur = this.filePcm.length / 48000;
+    const dur = fileLen / 48000;
 
     this.fileTimer = window.setInterval(() => {
       if (!this.filePcm) return this.stopFileStream();
+      const totalSamples = this.filePcm[0].length;
       const nowMs = performance.now();
       let targetSample = this.fileStartSample + Math.floor(((nowMs - this.fileStartWallMs) / 1000) * 48000);
       // If the browser tab was backgrounded/throttled, resync rather than flooding BLE with a burst.
@@ -261,20 +288,26 @@ export class VoiceEngine {
       const chunkLen = 960; // 20 ms @ 48 kHz
       let lastRms = 0;
       let sentThisTick = 0;
-      while (sentThisTick < 2 && this.fileOffset + chunkLen <= targetSample && this.fileOffset < this.filePcm.length) {
-        const end = Math.min(this.fileOffset + chunkLen, this.filePcm.length);
-        const slice = this.filePcm.subarray(this.fileOffset, end);
+      while (sentThisTick < 2 && this.fileOffset + chunkLen <= targetSample && this.fileOffset < totalSamples) {
+        const end = Math.min(this.fileOffset + chunkLen, totalSamples);
+        const left = this.filePcm[0].subarray(this.fileOffset, end);
+        const right = this.filePcm.length > 1 ? this.filePcm[1].subarray(this.fileOffset, end) : undefined;
         let sumSq = 0;
-        for (let i = 0; i < slice.length; i++) sumSq += slice[i] * slice[i];
-        lastRms = Math.sqrt(sumSq / slice.length);
-        this.encodePcm48k(slice);
+        for (let i = 0; i < left.length; i++) sumSq += left[i] * left[i];
+        if (right) {
+          for (let i = 0; i < right.length; i++) sumSq += right[i] * right[i];
+          lastRms = Math.sqrt(sumSq / (left.length + right.length));
+        } else {
+          lastRms = Math.sqrt(sumSq / left.length);
+        }
+        this.encodePcm48k(left, right);
         this.fileOffset = end;
         sentThisTick++;
       }
       const label = `${this.activeProfile().label} (file)`;
       this.onMeterUpdate?.(Math.min(1, lastRms * 5), -1, label);
       this.onFileProgress?.(true, this.fileOffset / 48000, dur, this.fileName);
-      if (this.fileOffset >= this.filePcm.length) {
+      if (this.fileOffset >= totalSamples) {
         // Keep the output callback enabled while the last encoded packet drains.
         const timer = this.fileTimer;
         if (timer !== null) window.clearInterval(timer);
@@ -301,7 +334,7 @@ export class VoiceEngine {
       window.clearInterval(this.fileTimer);
       this.fileTimer = null;
     }
-    const dur = this.filePcm ? this.filePcm.length / 48000 : 0;
+    const dur = this.filePcm ? this.filePcm[0].length / 48000 : 0;
     this.onFileProgress?.(false, this.fileOffset / 48000, dur, this.fileName);
     if (!this.callOpen && !this.pttHeld) {
       this.onMeterUpdate?.(0, -1, 'Standby');
@@ -338,14 +371,15 @@ export class VoiceEngine {
     const src = this.audioCtx.createMediaStreamSource(this.micStream);
 
     // 1024 samples @ 48 kHz = 21.3 ms callback.
-    this.processor = this.audioCtx.createScriptProcessor(1024, 1, 1);
+    this.processor = this.audioCtx.createScriptProcessor(1024, 2, 1);
 
     this.processor.onaudioprocess = (ev) => {
       if (this.fileTimer !== null) return; // File stream has priority while active
-      const input = ev.inputBuffer.getChannelData(0);
+      const left = ev.inputBuffer.getChannelData(0);
+      const right = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : undefined;
       let sumSq = 0;
-      for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
-      const rms = Math.sqrt(sumSq / input.length);
+      for (let i = 0; i < left.length; i++) sumSq += left[i] * left[i];
+      const rms = Math.sqrt(sumSq / left.length);
 
       const transmitting = this.callOpen || this.pttHeld;
       const label = !transmitting ? 'Standby' : this.activeProfile().label;
@@ -365,7 +399,7 @@ export class VoiceEngine {
         }
       }
 
-      this.encodePcm48k(input);
+      this.encodePcm48k(left, right);
     };
 
     src.connect(this.processor);
@@ -422,6 +456,7 @@ export class VoiceEngine {
     this.opusSupported = false;
     this.configuredBitrate = 0;
     this.configuredFrameUs = 0;
+    this.configuredChannels = 0;
     this.nextPlayTime = 0;
     if (this.opusEncoder?.state !== 'closed') this.opusEncoder?.close();
     if (this.opusDecoder?.state !== 'closed') this.opusDecoder?.close();
@@ -477,15 +512,23 @@ export class VoiceEngine {
     }
   }
 
-  private playPcm(samples: Float32Array, sampleRate: number): void {
-    if (!this.audioCtx) return;
+  private playPcm(interleaved: Float32Array, channels: number, sampleRate: number): void {
+    if (!this.audioCtx || channels < 1) return;
     let sumSq = 0;
-    for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i];
-    const rms = Math.sqrt(sumSq / samples.length);
+    for (let i = 0; i < interleaved.length; i++) sumSq += interleaved[i] * interleaved[i];
+    const rms = Math.sqrt(sumSq / interleaved.length);
     this.onMeterUpdate?.(-1, Math.min(1, rms * 6), '');
 
-    const buf = this.audioCtx.createBuffer(1, samples.length, sampleRate);
-    buf.getChannelData(0).set(samples);
+    const frames = Math.floor(interleaved.length / channels);
+    const buf = this.audioCtx.createBuffer(channels, frames, sampleRate);
+    if (channels === 1) {
+      buf.getChannelData(0).set(interleaved);
+    } else {
+      for (let c = 0; c < channels; c++) {
+        const ch = buf.getChannelData(c);
+        for (let i = 0; i < frames; i++) ch[i] = interleaved[i * channels + c];
+      }
+    }
     const src = this.audioCtx.createBufferSource();
     src.buffer = buf;
     src.connect(this.audioCtx.destination);
