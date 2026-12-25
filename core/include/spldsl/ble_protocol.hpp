@@ -14,6 +14,8 @@ constexpr const char* kBleCharRxUuid      = "7e570003-5b1d-4d51-a100-00000000000
 constexpr const char* kBleCharStatsUuid   = "7e570004-5b1d-4d51-a100-000000000001";
 
 constexpr uint8_t kStatsMagicV2 = 0xA6; // Mini-ADSL DMT telemetry format (214-byte base + 16-byte extension)
+constexpr size_t kStatsPacketBytes = 230;
+constexpr size_t kSpeedTestPacketBytes = 21;
 
 enum class BleMsgType : uint8_t {
     Text = 0x01,       // [type][seq_lo][seq_hi][utf8 bytes...]
@@ -61,10 +63,20 @@ struct StatsSnapshot {
 };
 
 // Serialize/deserialize StatsSnapshot into little-endian serial telemetry.
+size_t serialize_stats(const StatsSnapshot& s, uint8_t* out, size_t max_len);
 std::vector<uint8_t> serialize_stats(const StatsSnapshot& s);
 bool deserialize_stats(const uint8_t* data, size_t len, StatsSnapshot& out);
 
-// Build BLE TX/RX packets.
+// Build BLE TX/RX packets (zero-allocation buffer overloads + convenience std::vector wrappers).
+size_t make_ble_text_packet(uint16_t seq, const uint8_t* text, size_t len, uint8_t* out, size_t max_len);
+size_t make_ble_text_ack_packet(uint16_t seq, uint8_t* out, size_t max_len);
+size_t make_ble_voice_packet(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len,
+                             uint8_t* out, size_t max_len);
+size_t make_ble_speedtest_packet(SpeedTestState state, uint16_t elapsed_ms,
+                                 uint32_t bytes_acked, uint32_t bps,
+                                 uint32_t rx_bytes, uint32_t rx_bps,
+                                 uint8_t phase, uint8_t* out, size_t max_len);
+
 std::vector<uint8_t> make_ble_text_packet(uint16_t seq, const uint8_t* text, size_t len);
 std::vector<uint8_t> make_ble_text_ack_packet(uint16_t seq);
 std::vector<uint8_t> make_ble_voice_packet(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len);

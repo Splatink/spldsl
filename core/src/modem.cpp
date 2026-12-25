@@ -9,8 +9,6 @@ namespace spldsl {
 
 Modem::Modem(ILineHal& line_hal, IBleHal& ble_hal, IClockHal& clock_hal, const ModemConfig& cfg)
     : line_hal_(line_hal), ble_hal_(ble_hal), clock_hal_(clock_hal), mac_(cfg) {
-    rx_adc_buf_.resize(kMaxBurstSamples);
-    rx_q12_buf_.resize(kMaxBurstSamples);
     line_hal_.set_rx_window_samples(kMaxBurstSamples);
     line_hal_.set_line_high_z();
 }
@@ -117,9 +115,10 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
                 }
                 auto st = mac_.speedtest_status(now_us);
                 last_reported_st_state_ = st.state;
-                auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
-                                                     st.rx_bytes, st.rx_bps, st.phase);
-                ble_hal_.send_rx_notification(pkt.data(), pkt.size());
+                size_t n = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
+                                                     st.rx_bytes, st.rx_bps, st.phase,
+                                                     host_pkt_buf_, sizeof(host_pkt_buf_));
+                if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
             }
             break;
         }
@@ -174,10 +173,11 @@ void Modem::sync_stats_from_mac() {
 size_t Modem::transmit_burst() {
     uint64_t now_us = clock_hal_.now_us();
     bool use_bitload = false;
-    std::vector<uint8_t> mac_frame = mac_.build_tx_frame(now_us, use_bitload);
+    size_t frame_len = mac_.build_tx_frame(now_us, use_bitload,
+                                           phy_ws_.tx.mac_frame, sizeof(phy_ws_.tx.mac_frame));
 
     size_t sent_samples = PhyDmt::modulate_and_transmit(
-        mac_frame.data(), mac_frame.size(), mac_.tx_bits_per_tone(), use_bitload, line_hal_);
+        phy_ws_.tx.mac_frame, frame_len, mac_.tx_bits_per_tone(), use_bitload, line_hal_, phy_ws_);
     line_hal_.set_line_high_z();
 
     last_tx_us_ = clock_hal_.now_us();
@@ -188,7 +188,7 @@ size_t Modem::transmit_burst() {
 
 bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     if (!adc_samples || count < PhyDmt::kPreambleSamples + 2 * kDmtSymLen) return false;
-    if (count > rx_q12_buf_.size()) rx_q12_buf_.resize(count);
+    if (count > rx_q12_buf_.size()) count = rx_q12_buf_.size();
 
     uint64_t now_us = clock_hal_.now_us();
     const bool stats_due = (now_us - last_waveform_us_) >= mac_.config().stats_interval_us || stats_.signal_vpp_mv == 0.0f;
@@ -240,8 +240,9 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
 
     // 5. Demodulate DMT / OFDM burst in fixed-point Q12 using our negotiated RX bit-loading table.
     uint64_t demod_t0 = clock_hal_.now_us();
-    DmtRxResult res = PhyDmt::demodulate_q12(rx_q12_buf_.data(), count,
-                                             mac_.rx_bits_per_tone(), line_hal_.max_sync_offset());
+    DmtRxView res = PhyDmt::demodulate_q12(rx_q12_buf_.data(), count,
+                                           mac_.rx_bits_per_tone(), phy_ws_,
+                                           line_hal_.max_sync_offset());
     last_demod_us_ = static_cast<uint32_t>(clock_hal_.now_us() - demod_t0);
 
     if (!res.valid) {
@@ -252,20 +253,20 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
         return false;
     }
 
-    // 6. Deliver valid MAC frame & forward decoded Text / ACK / Voice to BLE.
+    // 6. Deliver valid MAC frame & forward decoded Text / ACK / Voice to BLE (zero heap alloc).
     bool accepted = mac_.on_rx_frame(
-        res.payload.data(), res.payload.size(), res.snr_per_tone_db, now_us,
+        res.payload, res.payload_len, res.snr_per_tone_db, now_us,
         [this](uint16_t seq, const uint8_t* txt, size_t tlen) {
-            auto pkt = make_ble_text_packet(seq, txt, tlen);
-            ble_hal_.send_rx_notification(pkt.data(), pkt.size());
+            size_t n = make_ble_text_packet(seq, txt, tlen, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         },
         [this](uint16_t seq) {
-            auto pkt = make_ble_text_ack_packet(seq);
-            ble_hal_.send_rx_notification(pkt.data(), pkt.size());
+            size_t n = make_ble_text_ack_packet(seq, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         },
         [this](uint8_t mode, uint8_t seq, const uint8_t* vdata, size_t vlen) {
-            auto pkt = make_ble_voice_packet(mode, seq, vdata, vlen);
-            ble_hal_.send_rx_notification(pkt.data(), pkt.size());
+            size_t n = make_ble_voice_packet(mode, seq, vdata, vlen, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         });
 
     stats_.snr_db = res.snr_db;
@@ -349,19 +350,21 @@ void Modem::publish_stats_if_due(uint64_t now_us) {
         sync_stats_from_mac();
         stats_.tx_duration_us = last_tx_dur_us_;
         stats_.demod_us = last_demod_us_;
-        auto bytes = serialize_stats(stats_);
-        ble_hal_.send_stats_notification(bytes.data(), bytes.size());
+        size_t sn = serialize_stats(stats_, host_pkt_buf_, sizeof(host_pkt_buf_));
+        if (sn > 0) ble_hal_.send_stats_notification(host_pkt_buf_, sn);
         if (st.state == SpeedTestState::Running || st_transition) {
             last_reported_st_state_ = st.state;
-            auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
-                                                 st.rx_bytes, st.rx_bps, st.phase);
-            ble_hal_.send_rx_notification(pkt.data(), pkt.size());
+            size_t pn = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
+                                                  st.rx_bytes, st.rx_bps, st.phase,
+                                                  host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (pn > 0) ble_hal_.send_rx_notification(host_pkt_buf_, pn);
         }
     } else if (st_transition) {
         last_reported_st_state_ = st.state;
-        auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
-                                             st.rx_bytes, st.rx_bps, st.phase);
-        ble_hal_.send_rx_notification(pkt.data(), pkt.size());
+        size_t pn = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
+                                              st.rx_bytes, st.rx_bps, st.phase,
+                                              host_pkt_buf_, sizeof(host_pkt_buf_));
+        if (pn > 0) ble_hal_.send_rx_notification(host_pkt_buf_, pn);
     }
 }
 

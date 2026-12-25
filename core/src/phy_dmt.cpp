@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 namespace spldsl {
 
@@ -932,7 +933,8 @@ static size_t SPLDSL_RAM_FUNC(produce_dmt_samples_ram)(void* raw_ctx, int16_t* d
 
 size_t PhyDmt::modulate_and_transmit(const uint8_t* payload, size_t len,
                                      const uint8_t bits_per_tone[kDmtNumTones],
-                                     bool use_bitload, ILineHal& hal) {
+                                     bool use_bitload, ILineHal& hal,
+                                     PhyWorkspace& ws) {
     if (!payload || len == 0 || len > kMaxFrameBytes) return 0;
 
     uint8_t active_bits[kDmtNumTones];
@@ -953,19 +955,21 @@ size_t PhyDmt::modulate_and_transmit(const uint8_t* payload, size_t len,
     }
 
     const FecRate fec_rate = select_fec_rate(use_bitload, bits_per_sym, len);
-    std::vector<uint8_t> frame(len + 2);
-    std::memcpy(frame.data(), payload, len);
+    uint8_t* frame = ws.tx.frame_with_crc;
+    std::memcpy(frame, payload, len);
     uint16_t crc = crc16_ccitt(payload, len);
     frame[len] = static_cast<uint8_t>(crc & 0xFFu);
     frame[len + 1] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
-    std::vector<uint8_t> coded = fec_encode_bits(frame.data(), frame.size(), fec_rate);
+    const size_t coded_len = fec_encode_bits_into(frame, len + 2, ws.tx.coded_bits,
+                                                  sizeof(ws.tx.coded_bits), fec_rate);
+    if (coded_len == 0) return 0;
 
     uint32_t scram = 0x7ACEu;
-    for (uint8_t& b : coded) {
-        b ^= prbs_bit(scram);
+    for (size_t i = 0; i < coded_len; ++i) {
+        ws.tx.coded_bits[i] ^= prbs_bit(scram);
     }
 
-    const size_t data_syms = (coded.size() + bits_per_sym - 1) / bits_per_sym;
+    const size_t data_syms = (coded_len + bits_per_sym - 1) / bits_per_sym;
     const size_t total_samples = kPreambleSamples + (2 + data_syms) * kDmtSymLen;
     const auto& tbl = tables();
 
@@ -974,8 +978,8 @@ size_t PhyDmt::modulate_and_transmit(const uint8_t* payload, size_t len,
     uint16_t hdr14 = hdr11 | static_cast<uint16_t>(hdr_crc << 11);
 
     DmtTxStreamCtx ctx{};
-    ctx.coded_ptr = coded.data();
-    ctx.coded_len = coded.size();
+    ctx.coded_ptr = ws.tx.coded_bits;
+    ctx.coded_len = coded_len;
     ctx.data_syms = data_syms;
     ctx.bit_pos = 0;
     ctx.stage = 0;
@@ -987,6 +991,13 @@ size_t PhyDmt::modulate_and_transmit(const uint8_t* payload, size_t len,
     ctx.sync_time = tbl.sync_time;
 
     return hal.transmit_analog_stream(total_samples, produce_dmt_samples_ram, &ctx) ? total_samples : 0;
+}
+
+size_t PhyDmt::modulate_and_transmit(const uint8_t* payload, size_t len,
+                                     const uint8_t bits_per_tone[kDmtNumTones],
+                                     bool use_bitload, ILineHal& hal) {
+    auto ws = std::make_unique<PhyWorkspace>();
+    return modulate_and_transmit(payload, len, bits_per_tone, use_bitload, hal, *ws);
 }
 
 DmtRxResult PhyDmt::demodulate(const float* samples, size_t count,
@@ -1007,10 +1018,11 @@ DmtRxResult PhyDmt::demodulate(const float* samples, size_t count,
     return demodulate_q12(s_q12.data(), count, rx_bits_per_tone, max_sync_offset);
 }
 
-DmtRxResult PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
-                                   const uint8_t rx_bits_per_tone[kDmtNumTones],
-                                   size_t max_sync_offset) {
-    DmtRxResult res;
+DmtRxView PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
+                                 const uint8_t rx_bits_per_tone[kDmtNumTones],
+                                 PhyWorkspace& ws,
+                                 size_t max_sync_offset) {
+    DmtRxView res;
     if (!samples_q12 || count < kPreambleSamples + kDmtSymLen) { res.fail_stage = 1; return res; }
 
     const auto& tbl = tables();
@@ -1182,7 +1194,9 @@ DmtRxResult PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
     const size_t data_syms = (total_coded_bits + bits_per_sym - 1) / bits_per_sym;
 
     // 5. Demodulate Data Symbols into soft LLRs [-127..+127] using pure integer Q12 math in SRAM.
-    std::vector<int8_t> soft_llrs(data_syms * bits_per_sym);
+    const size_t soft_llr_need = data_syms * bits_per_sym;
+    if (soft_llr_need > PhyWorkspace::kMaxSoftLlrs) { res.fail_stage = 4; return res; }
+    int8_t* soft_llrs = ws.rx.soft_llrs;
 
     // Precompute integer LLR scale per tone once before the symbol loop.
     int32_t tone_llr_scale[kDmtNumTones] = {};
@@ -1198,20 +1212,25 @@ DmtRxResult PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
     if (!demod_data_symbols_ram(samples_q12, count, d_sync, data_syms, rx_gain_q8, tbl.twiddle,
                                 eq_re_q19, eq_im_q19, use_pilot_b, filt_slope_q15,
                                 active_bits, tbl.data_tones, tone_llr_scale,
-                                total_coded_bits, soft_llrs.data(), last_slope)) {
+                                total_coded_bits, soft_llrs, last_slope)) {
         res.fail_stage = 5;
         return res;
     }
 
-    // 6. Soft-Decision Viterbi FEC Decode + CRC-16 Check.
+    // 6. Soft-Decision Viterbi FEC Decode + CRC-16 Check (100% SRAM, zero heap allocations).
     uint32_t fec_corr = 0;
-    std::vector<uint8_t> decoded = fec_decode_soft(soft_llrs.data(), total_coded_bits,
-                                                   total_frame_bytes, &fec_corr, fec_rate);
-    if (decoded.size() != total_frame_bytes) return res;
+    uint8_t* decoded = ws.rx.decoded;
+    const size_t dec_len = fec_decode_soft_into(
+        soft_llrs, total_coded_bits, total_frame_bytes,
+        decoded, PhyWorkspace::kMaxFrameWithCrc,
+        ws.rx.fec_deint, PhyWorkspace::kMaxCodedBits,
+        ws.rx.fec_traceback, PhyWorkspace::kMaxFecSteps,
+        &fec_corr, fec_rate);
+    if (dec_len != total_frame_bytes) return res;
 
     uint16_t rx_crc = static_cast<uint16_t>(decoded[payload_len]) |
                       (static_cast<uint16_t>(decoded[payload_len + 1]) << 8);
-    if (rx_crc != crc16_ccitt(decoded.data(), payload_len)) { res.fail_stage = 6; return res; }
+    if (rx_crc != crc16_ccitt(decoded, payload_len)) { res.fail_stage = 6; return res; }
 
     // Estimate clock drift (ppm) from pilot phase slope growth over the burst.
     if (data_syms >= 2) {
@@ -1223,8 +1242,31 @@ DmtRxResult PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
 
     res.valid = true;
     res.used_bitload = use_bitload;
-    res.payload.assign(decoded.begin(), decoded.begin() + payload_len);
+    res.payload = decoded;
+    res.payload_len = payload_len;
     res.fec_corrected = fec_corr;
+    return res;
+}
+
+DmtRxResult PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
+                                   const uint8_t rx_bits_per_tone[kDmtNumTones],
+                                   size_t max_sync_offset) {
+    auto ws = std::make_unique<PhyWorkspace>();
+    DmtRxView view = demodulate_q12(samples_q12, count, rx_bits_per_tone, *ws, max_sync_offset);
+    DmtRxResult res;
+    res.valid = view.valid;
+    res.used_bitload = view.used_bitload;
+    res.fail_stage = view.fail_stage;
+    if (view.payload && view.payload_len > 0) {
+        res.payload.assign(view.payload, view.payload + view.payload_len);
+    }
+    res.snr_db = view.snr_db;
+    res.attenuation_db = view.attenuation_db;
+    res.preamble_noise_mv = view.preamble_noise_mv;
+    res.clock_drift_ppm = view.clock_drift_ppm;
+    res.fec_corrected = view.fec_corrected;
+    std::memcpy(res.snr_per_tone_db, view.snr_per_tone_db, sizeof(res.snr_per_tone_db));
+    std::memcpy(res.snr_per_tone_q2, view.snr_per_tone_q2, sizeof(res.snr_per_tone_q2));
     return res;
 }
 

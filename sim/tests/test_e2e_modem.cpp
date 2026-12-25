@@ -1,6 +1,9 @@
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -9,8 +12,79 @@
 #include "spldsl/modem.hpp"
 #include "virtual_hal.hpp"
 
+static std::atomic<size_t> g_alloc_count{0};
+
+void* operator new(std::size_t sz) {
+    g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(sz ? sz : 1)) return p;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
+
 using namespace spldsl;
 using namespace spldsl::sim;
+
+namespace {
+
+class ZeroAllocLineHal : public ILineHal {
+public:
+    bool transmit_analog(const int16_t* samples_q15, size_t count) override {
+        size_t n = std::min(count, sizeof(tx_buf) / sizeof(tx_buf[0]));
+        std::memcpy(tx_buf, samples_q15, n * sizeof(int16_t));
+        tx_len = n;
+        return n > 0;
+    }
+
+    bool transmit_analog_stream(size_t total_samples, TxSampleProducer producer, void* ctx) override {
+        if (!producer || total_samples == 0 || total_samples > kMaxBurstSamples) return false;
+        size_t pos = 0;
+        while (pos < total_samples) {
+            size_t n = producer(ctx, tx_buf + pos, total_samples - pos);
+            if (n == 0) break;
+            pos += n;
+        }
+        tx_len = pos;
+        return pos > 0;
+    }
+
+    void set_line_high_z() override {}
+
+    size_t receive_adc(uint16_t* out_adc, size_t max_count) override {
+        if (rx_len == 0) return 0;
+        size_t n = std::min(rx_len, max_count);
+        std::memcpy(out_adc, rx_buf, n * sizeof(uint16_t));
+        rx_len = 0;
+        return n;
+    }
+
+    int16_t tx_buf[kMaxBurstSamples] = {};
+    size_t tx_len = 0;
+    uint16_t rx_buf[kMaxBurstSamples] = {};
+    size_t rx_len = 0;
+};
+
+class ZeroAllocBleHal : public IBleHal {
+public:
+    bool send_rx_notification(const uint8_t*, size_t) override {
+        ++rx_notifies;
+        return true;
+    }
+    bool send_stats_notification(const uint8_t*, size_t) override {
+        ++stats_notifies;
+        return true;
+    }
+    size_t rx_notifies = 0;
+    size_t stats_notifies = 0;
+};
+
+} // namespace
 
 #define CHECK(cond)                                                                             \
     do {                                                                                        \
@@ -264,5 +338,63 @@ int main() {
     clock.advance_us(1);
     nodeA.tick();
     CHECK(nodeA.stats().tx_frames_total == sent + 1);
+
+    // 5. Verify zero heap allocations across steady-state Modem TX, RX, BLE RX/stats, and tick().
+    {
+        ZeroAllocLineHal zlineA, zlineB;
+        ZeroAllocBleHal zbleA, zbleB;
+        VirtualClockHal zclk;
+        ModemConfig zcfgA, zcfgB;
+        zcfgA.role = NodeRole::Master;
+        zcfgB.role = NodeRole::Slave;
+        auto zmodA = std::make_unique<Modem>(zlineA, zbleA, zclk, zcfgA);
+        auto zmodB = std::make_unique<Modem>(zlineB, zbleB, zclk, zcfgB);
+
+        auto transfer_q15_to_adc = [](ZeroAllocLineHal& src, ZeroAllocLineHal& dst) {
+            if (src.tx_len == 0) return;
+            for (size_t i = 0; i < src.tx_len; ++i) {
+                int32_t adc = 2048 + (static_cast<int32_t>(src.tx_buf[i]) >> 4);
+                if (adc < 0) adc = 0;
+                else if (adc > 4095) adc = 4095;
+                dst.rx_buf[i] = static_cast<uint16_t>(adc);
+            }
+            dst.rx_len = src.tx_len;
+            src.tx_len = 0;
+        };
+
+        // Measure allocations across full Dial -> Training -> Showtime -> Text + Voice + Stats.
+        uint8_t txt_pkt[64];
+        size_t txt_len = make_ble_text_packet(42, reinterpret_cast<const uint8_t*>("zero-alloc-check"), 16,
+                                              txt_pkt, sizeof(txt_pkt));
+        uint8_t v_payload[90];
+        std::memset(v_payload, 0x5A, sizeof(v_payload));
+        uint8_t voice_pkt[128];
+        size_t voice_len = make_ble_voice_packet(1, 7, v_payload, sizeof(v_payload),
+                                                 voice_pkt, sizeof(voice_pkt));
+
+        // Warm up one-time static PhyDmt tables before counting.
+        (void)PhyDmt::estimate_burst_samples(64, nullptr, false);
+
+        const size_t allocs_before = g_alloc_count.load(std::memory_order_relaxed);
+        zmodA->on_ble_tx_write(txt_pkt, txt_len);
+        zmodA->on_ble_tx_write(voice_pkt, voice_len);
+        for (int step = 0; step < 90; ++step) {
+            zclk.advance_us(30000);
+            zmodA->tick();
+            transfer_q15_to_adc(zlineA, zlineB);
+            zmodB->tick();
+            transfer_q15_to_adc(zlineB, zlineA);
+            zmodA->tick();
+            if (zmodA->stats().link_state == LinkState::Showtime && zbleB.rx_notifies >= 2) {
+                break;
+            }
+        }
+        const size_t allocs_after = g_alloc_count.load(std::memory_order_relaxed);
+        CHECK(zmodA->stats().link_state == LinkState::Showtime);
+        CHECK(zbleB.rx_notifies >= 2);
+        CHECK(zbleA.stats_notifies >= 1);
+        CHECK(allocs_after == allocs_before);
+        std::cout << "[PASS] Zero-allocation Core 1 hot path verified (0 heap allocs across full handshake + Showtime TX/RX)\n";
+    }
     return 0;
 }

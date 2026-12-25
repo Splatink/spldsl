@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <vector>
 #include "spldsl/ble_protocol.hpp"
@@ -23,7 +22,8 @@ enum class MacFrameType : uint8_t {
 
 struct PendingText {
     uint16_t seq = 0;
-    std::vector<uint8_t> data;
+    uint8_t data[kMaxTextPayload] = {};
+    uint8_t len = 0;
     size_t offset = 0;
     size_t last_chunk_len = 0;
     uint8_t frag_idx = 0;
@@ -35,7 +35,36 @@ struct PendingText {
 struct VoicePacket {
     uint8_t codec_mode = 0;
     uint8_t seq = 0;
-    std::vector<uint8_t> data;
+    uint16_t len = 0;
+    uint8_t data[kMaxVoicePayload] = {};
+};
+
+template <typename T, size_t Capacity>
+class FixedQueue {
+public:
+    bool empty() const { return count_ == 0; }
+    size_t size() const { return count_; }
+    void clear() { head_ = tail_ = count_ = 0; }
+    T& front() { return buf_[head_]; }
+    const T& front() const { return buf_[head_]; }
+    void pop_front() {
+        if (count_ == 0) return;
+        head_ = (head_ + 1) % Capacity;
+        --count_;
+    }
+    T& push_back_slot() {
+        if (count_ == Capacity) pop_front();
+        T& slot = buf_[tail_];
+        tail_ = (tail_ + 1) % Capacity;
+        ++count_;
+        return slot;
+    }
+
+private:
+    T buf_[Capacity] = {};
+    size_t head_ = 0;
+    size_t tail_ = 0;
+    size_t count_ = 0;
 };
 
 struct SpeedTestStatus {
@@ -74,6 +103,7 @@ public:
     bool speedtest_running() const { return st_state_ == SpeedTestState::Running; }
 
     // Build next over-the-wire MAC frame. Sets `out_use_bitload` = true during Showtime.
+    size_t build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* out_buf, size_t max_len);
     std::vector<uint8_t> build_tx_frame(uint64_t now_us, bool& out_use_bitload);
 
     // Process a successfully demodulated MAC frame from the wire.
@@ -138,12 +168,13 @@ private:
     bool pending_bitswap_ack_ = false;
     uint8_t bit_swap_seq_ = 0;
 
-    std::deque<PendingText> text_queue_;
-    std::deque<VoicePacket> voice_queue_;
+    FixedQueue<PendingText, 16> text_queue_;
+    FixedQueue<VoicePacket, 16> voice_queue_;
     uint16_t last_rx_text_seq_ = 0xFFFF;
     uint16_t rx_text_seq_ = 0xFFFF;
     uint8_t rx_text_next_frag_ = 0;
-    std::vector<uint8_t> rx_text_buf_;
+    uint8_t rx_text_buf_[kMaxTextPayload] = {};
+    size_t rx_text_len_ = 0;
     bool has_pending_text_ack_ = false;
     uint16_t pending_text_ack_seq_ = 0;
 

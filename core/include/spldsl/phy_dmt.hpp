@@ -29,6 +29,45 @@ struct DmtRxResult {
     uint8_t snr_per_tone_q2[kDmtNumTones] = {}; // 0.25 dB steps [0..255]
 };
 
+// Zero-allocation RX result view whose `payload` points into PhyWorkspace::rx.decoded.
+struct DmtRxView {
+    bool valid = false;
+    bool used_bitload = false;
+    uint8_t fail_stage = 0; // 0=ok, 1=short, 2=no_sync, 3=hdr_crc, 4=hdr_len, 5=trunc, 6=payload_crc
+    const uint8_t* payload = nullptr;
+    size_t payload_len = 0;
+    float snr_db = 0.0f;
+    float attenuation_db = 0.0f;
+    float preamble_noise_mv = 0.0f;
+    float clock_drift_ppm = 0.0f;
+    uint32_t fec_corrected = 0;
+    float snr_per_tone_db[kDmtNumTones] = {};
+    uint8_t snr_per_tone_q2[kDmtNumTones] = {};
+};
+
+// Pre-allocated scratch workspace for zero-allocation TDD TX/RX on Core 1.
+// TX and RX are half-duplex so their scratch buffers overlap safely in a union.
+struct PhyWorkspace {
+    static constexpr size_t kMaxFrameWithCrc = kMaxFrameBytes + 2;
+    static constexpr size_t kMaxFecSteps = fec_trellis_steps(kMaxFrameWithCrc);
+    static constexpr size_t kMaxCodedBits = kMaxFecSteps * 2;
+    static constexpr size_t kMaxSoftLlrs = kMaxCodedBits + kDmtDataTones * 6;
+
+    union {
+        struct {
+            uint8_t mac_frame[kMaxFrameBytes];
+            uint8_t frame_with_crc[kMaxFrameWithCrc];
+            uint8_t coded_bits[kMaxCodedBits];
+        } tx;
+        struct {
+            int8_t soft_llrs[kMaxSoftLlrs];
+            int8_t fec_deint[kMaxCodedBits];
+            uint16_t fec_traceback[kMaxFecSteps];
+            uint8_t decoded[kMaxFrameWithCrc];
+        } rx;
+    };
+};
+
 // Q15 Fixed-Point TDD-DMT / OFDM PHY tuned for the 10 kOhm + 22 pF RC filter.
 // Features:
 // - 64-point Q15 radix-2 FFT/IFFT with 12-sample cyclic prefix (76 samples/sym @ 250 kHz)
@@ -74,6 +113,10 @@ public:
     // OFDM IFFT synthesis with PIO DMA transmission. Returns number of baseband samples sent (0 on error).
     static size_t modulate_and_transmit(const uint8_t* payload, size_t len,
                                         const uint8_t bits_per_tone[kDmtNumTones],
+                                        bool use_bitload, ILineHal& hal,
+                                        PhyWorkspace& ws);
+    static size_t modulate_and_transmit(const uint8_t* payload, size_t len,
+                                        const uint8_t bits_per_tone[kDmtNumTones],
                                         bool use_bitload, ILineHal& hal);
 
     // Demodulate DC-blocked float samples (normalized ~[-1..+1]) captured at 250 kHz.
@@ -83,6 +126,11 @@ public:
                                   size_t max_sync_offset = SIZE_MAX);
 
     // Fixed-point Q12 entry point (2048 = 1.0 full-scale, [-4095..+4095]) — zero float per sample/symbol.
+    // Zero-allocation overload using caller-owned PhyWorkspace (payload points into ws.rx.decoded).
+    static DmtRxView demodulate_q12(const int16_t* samples_q12, size_t count,
+                                    const uint8_t rx_bits_per_tone[kDmtNumTones],
+                                    PhyWorkspace& ws,
+                                    size_t max_sync_offset = SIZE_MAX);
     static DmtRxResult demodulate_q12(const int16_t* samples_q12, size_t count,
                                       const uint8_t rx_bits_per_tone[kDmtNumTones],
                                       size_t max_sync_offset = SIZE_MAX);

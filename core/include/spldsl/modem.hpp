@@ -1,13 +1,14 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
 #include "spldsl/dsp_utils.hpp"
 #include "spldsl/hal.hpp"
 #include "spldsl/mac_tdd.hpp"
+#include "spldsl/phy_dmt.hpp"
 
 namespace spldsl {
 
@@ -47,8 +48,10 @@ private:
     DcBlocker dc_blocker_;
     StatsSnapshot stats_;
 
-    std::vector<uint16_t> rx_adc_buf_;
-    std::vector<int16_t> rx_q12_buf_;
+    std::array<uint16_t, kMaxBurstSamples> rx_adc_buf_ = {};
+    std::array<int16_t, kMaxBurstSamples> rx_q12_buf_ = {};
+    PhyWorkspace phy_ws_{};
+    uint8_t host_pkt_buf_[256] = {};
     uint64_t last_tx_us_ = 0;
     uint64_t next_master_tx_us_ = 0;
     uint64_t last_stats_us_ = 0;
