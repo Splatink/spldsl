@@ -6,6 +6,7 @@
  * Based on pico-sdk stdio_usb_descriptors.c (MIT License).
  */
 
+#include "pico/bootrom.h"
 #include "pico/stdio_usb.h"
 #include "pico/usb_reset.h"
 #include "pico/unique_id.h"
@@ -156,4 +157,10 @@ const uint16_t *tud_descriptor_string_cb(uint8_t index, __unused uint16_t langid
 
     desc_str[0] = (uint16_t)((TUSB_DESC_STRING << 8) | (2 * len + 2));
     return desc_str;
+}
+
+void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *p_line_coding) {
+    if (itf == 0 && p_line_coding && p_line_coding->bit_rate == 1200) {
+        reset_usb_boot(0, 0);
+    }
 }

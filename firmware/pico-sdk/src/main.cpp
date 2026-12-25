@@ -295,6 +295,7 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 // Core 0: USB CDC Cisco IOS-like CLI and GPIO15 status LED.
 int main() {
+    tusb_init();
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
 
@@ -348,6 +349,7 @@ int main() {
     uint32_t last_stats_seq = 0;
 
     while (true) {
+        tud_task();
         bool did_work = false;
         uint64_t now = g_clock_hal.now_us();
 
