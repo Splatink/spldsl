@@ -31,7 +31,7 @@
 #define CFG_TUD_CDC_RX_BUFSIZE  (512)
 #endif
 #ifndef CFG_TUD_CDC_TX_BUFSIZE
-#define CFG_TUD_CDC_TX_BUFSIZE  (512)
+#define CFG_TUD_CDC_TX_BUFSIZE  (2048)
 #endif
 #ifndef CFG_TUD_CDC_EP_BUFSIZE
 #define CFG_TUD_CDC_EP_BUFSIZE  (64)

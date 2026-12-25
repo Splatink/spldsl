@@ -274,17 +274,16 @@ void update_status_led(spldsl::LinkState state, uint64_t now_us) {
 void usb_output_cb(const uint8_t* data, size_t len, void* /*user*/) {
     if (!tud_cdc_n_connected(0) || !data || len == 0) return;
     size_t sent = 0;
-    uint32_t spins = 0;
-    while (sent < len && spins < 200) {
+    uint64_t deadline = g_clock_hal.now_us() + 25000ULL; // 25 ms per write chunk
+    while (sent < len && g_clock_hal.now_us() < deadline) {
         uint32_t avail = tud_cdc_n_write_available(0);
         if (avail > 0) {
             size_t chunk = (len - sent < avail) ? (len - sent) : avail;
             sent += tud_cdc_n_write(0, data + sent, static_cast<uint32_t>(chunk));
             tud_cdc_n_write_flush(0);
-            spins = 0;
+            deadline = g_clock_hal.now_us() + 25000ULL;
         } else {
             tud_task();
-            ++spins;
         }
     }
     tud_cdc_n_write_flush(0);
@@ -319,7 +318,7 @@ spldsl::PhyCounters snapshot_phy_counters() {
     phy.eth_rx_bytes = g_eth_rx_bytes;
     phy.eth_drops = g_eth_drops_dsl + g_eth_drops_usb;
     std::memcpy(phy.usb_mac, tud_network_mac_address, 6);
-    phy.usb_net_connected = g_usb_net_ready && tud_mounted();
+    phy.usb_net_connected = tud_ready();
     phy.dhcp_lease_active = g_usb_net.lease_active();
     std::memcpy(phy.dhcp_leased_mac, g_usb_net.leased_mac(), 6);
     phy.live_cfg.snr_margin_db = g_active_snr_margin;
