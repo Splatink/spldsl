@@ -20,6 +20,7 @@ struct CmdHelp {
 constexpr CmdHelp kExecCmds[] = {
     {"clear",     "Reset counters, logs, messages, or retrain dsl 0"},
     {"configure", "Enter global configuration mode (configure terminal)"},
+    {"copy",      "Copy running-config to startup-config"},
     {"dial",      "Phone the Master over dsl 0 with OTE ring (Slave only)"},
     {"erase",     "Erase saved startup-config from flash"},
     {"exit",      "Close the current console session"},
@@ -28,11 +29,20 @@ constexpr CmdHelp kExecCmds[] = {
     {"no",        "Negate a command (no terminal monitor)"},
     {"ping",      "Send ARQ echo probes over dsl 0 (ping [1-20])"},
     {"reboot",    "Reboot the Pico hardware"},
+    {"reload",    "Halt and perform a cold restart"},
     {"send",      "Send an ARQ text message over dsl 0"},
     {"show",      "Show running system and DSL interface information"},
     {"terminal",  "Set terminal line parameters (terminal [no] monitor)"},
     {"test",      "Run wire diagnostic tests (bandwidth|line|retrain|tones)"},
     {"write",     "Save running-config to flash (write memory)"},
+};
+
+constexpr CmdHelp kCopySubCmds[] = {
+    {"running-config", "Copy from current system configuration"},
+};
+
+constexpr CmdHelp kCopyDstCmds[] = {
+    {"startup-config", "Copy to startup configuration in flash"},
 };
 
 constexpr CmdHelp kWriteSubCmds[] = {
@@ -48,31 +58,58 @@ constexpr CmdHelp kConfigCmds[] = {
     {"end",       "Exit configuration mode to EXEC"},
     {"exit",      "Exit configuration mode"},
     {"hostname",  "Set system network name"},
-    {"interface", "Select DSL interface to configure (interface dsl 0)"},
-    {"no",        "Negate a configuration setting (no hostname)"},
+    {"interface", "Select interface to configure (DSL0 | Ethernet0)"},
+    {"ip",        "Global IP configuration (ip default-gateway <ip>)"},
+    {"no",        "Negate a configuration setting (hostname|ip|service)"},
+    {"service",   "Modify use of network based services (service dhcp)"},
+};
+
+constexpr CmdHelp kGlobalIpSubCmds[] = {
+    {"default-gateway", "Specify default gateway advertised via DHCP Option 3"},
+};
+
+constexpr CmdHelp kGlobalServiceSubCmds[] = {
+    {"dhcp", "Enable built-in DHCPv4 server on Ethernet0"},
+};
+
+constexpr CmdHelp kConfigNoCmds[] = {
+    {"hostname", "Reset system network name to default"},
+    {"ip",       "Negate a global IP setting (no ip default-gateway)"},
+    {"service",  "Disable a network service (no service dhcp)"},
 };
 
 constexpr CmdHelp kConfigIfCmds[] = {
-    {"default",  "Restore all dsl 0 line and IP settings to defaults"},
+    {"default",  "Restore all dsl 0 line settings to defaults"},
     {"do",       "Run an EXEC command from interface configuration mode"},
     {"dsl",      "Configure ADSL/DMT line parameters (role, margin, mod, sra, tones...)"},
     {"end",      "Exit configuration mode to EXEC"},
     {"exit",     "Exit interface configuration mode"},
-    {"ip",       "Configure USB Ethernet IPv4 address, gateway, and DHCP"},
-    {"no",       "Negate a setting (no shutdown, no dsl sra, no dsl tone <k>, no ip ...)"},
+    {"no",       "Negate a setting (no shutdown, no dsl sra, no dsl tone <k>)"},
     {"shutdown", "Administratively shut down interface dsl 0 (High-Z)"},
 };
 
 constexpr CmdHelp kConfigIfNoCmds[] = {
     {"dsl",      "Negate a DSL parameter (no dsl sra | no dsl tone <2-29>)"},
-    {"ip",       "Negate an IP setting (no ip address | no ip gateway | no ip dhcp)"},
     {"shutdown", "Administratively bring up interface dsl 0"},
 };
 
+constexpr CmdHelp kConfigIfEthCmds[] = {
+    {"default",  "Restore Ethernet0 settings to defaults"},
+    {"do",       "Run an EXEC command from interface configuration mode"},
+    {"end",      "Exit configuration mode to EXEC"},
+    {"exit",     "Exit interface configuration mode"},
+    {"ip",       "Interface Internet Protocol config commands (ip address)"},
+    {"no",       "Negate a command or set its defaults (no ip address, no shutdown)"},
+    {"shutdown", "Shutdown the selected interface"},
+};
+
+constexpr CmdHelp kConfigIfEthNoCmds[] = {
+    {"ip",       "Negate an IP setting (no ip address)"},
+    {"shutdown", "Administratively bring up interface Ethernet0"},
+};
+
 constexpr CmdHelp kIpSubCmds[] = {
-    {"address", "Set USB Ethernet IPv4 address (<ip> <mask> or <ip>/<prefix>)"},
-    {"dhcp",    "Enable built-in DHCPv4 server on USB Ethernet"},
-    {"gateway", "Set default gateway advertised via DHCP Option 3 (<ip>)"},
+    {"address", "Set the IP address of Ethernet0 (<ip> <mask> or <ip>/<prefix>)"},
 };
 
 constexpr CmdHelp kConfigIfNoDslCmds[] = {
@@ -101,7 +138,8 @@ constexpr CmdHelp kPhyOptCmds[] = {
 constexpr CmdHelp kShowSubCmds[] = {
     {"bandwidth",      "Show Pico-to-Pico wire bandwidth test status"},
     {"dsl",            "Show DMT physical layer (tones|scope|spectrum)"},
-    {"interfaces",     "Show DSL interface status, brief summary, or counters"},
+    {"interfaces",     "Show interface status, brief summary, or counters"},
+    {"ip",             "Show IP information (interface brief | dhcp binding)"},
     {"logging",        "Show session syslog buffer (brief|csv)"},
     {"messages",       "Show ARQ text message history (brief)"},
     {"running-config", "Show current operating configuration (brief)"},
@@ -109,10 +147,24 @@ constexpr CmdHelp kShowSubCmds[] = {
     {"version",        "Show firmware and Mini-ADSL PHY information (brief)"},
 };
 
+constexpr CmdHelp kShowIpSubCmds[] = {
+    {"dhcp",      "Show DHCP server bindings"},
+    {"interface", "Show IP interface status and configuration"},
+};
+
+constexpr CmdHelp kShowIpIfSubCmds[] = {
+    {"brief", "Brief summary of IP status and configuration"},
+};
+
+constexpr CmdHelp kShowIpDhcpSubCmds[] = {
+    {"binding", "Show DHCP address leases"},
+};
+
 constexpr CmdHelp kShowIfSubCmds[] = {
     {"brief",    "Display compact one-line interface status summary"},
-    {"counters", "Display MAC/PHY frame, CRC, FEC, stall and timing counters"},
+    {"counters", "Display MAC/PHY frame, CRC, FEC, stall and Ethernet counters"},
     {"dsl",      "Display interface dsl 0 details (dsl 0 [brief|counters])"},
+    {"ethernet", "Display interface ethernet 0 details (ethernet 0 [brief|counters])"},
 };
 
 constexpr CmdHelp kShowIfDslOptCmds[] = {
@@ -172,7 +224,8 @@ constexpr CmdHelp kConfigureSubCmds[] = {
 };
 
 constexpr CmdHelp kInterfaceSubCmds[] = {
-    {"dsl", "Select interface dsl 0"},
+    {"DSL0",      "Select interface DSL0 (copper wireline modem)"},
+    {"Ethernet0", "Select interface Ethernet0 (USB CDC-NCM adapter)"},
 };
 
 bool iequals(const char* a, const char* b) {
@@ -237,6 +290,47 @@ size_t count_enabled_data_tones(uint32_t mask) {
         if ((mask >> k) & 1u) ++c;
     }
     return c;
+}
+
+// Parse Cisco IOS interface name.
+// Returns 1 for DSL0 ("DSL0", "dsl 0", "d0", "d 0"),
+//         2 for Ethernet0 ("Ethernet0", "ethernet 0", "eth0", "eth 0", "e0", "e 0"),
+//         0 otherwise.
+int parse_iface_name(const char* const* toks, size_t ntoks, size_t& consumed) {
+    consumed = 0;
+    if (ntoks == 0 || !toks[0] || !toks[0][0]) return 0;
+    const char* t = toks[0];
+    size_t len = std::strlen(t);
+    bool has_zero_suffix = (len >= 2 && t[len - 1] == '0');
+    char base[16] = {};
+    size_t blen = has_zero_suffix ? (len - 1) : len;
+    if (blen == 0 || blen >= sizeof(base)) return 0;
+    std::memcpy(base, t, blen);
+    base[blen] = '\0';
+
+    int kind = 0;
+    if (iprefix(base, "dsl")) kind = 1;
+    else if (iprefix(base, "ethernet")) kind = 2;
+    if (kind == 0) return 0;
+
+    if (has_zero_suffix) {
+        consumed = 1;
+        return kind;
+    }
+    if (ntoks >= 2 && std::strcmp(toks[1], "0") == 0) {
+        consumed = 2;
+        return kind;
+    }
+    if (ntoks == 1) {
+        consumed = 1;
+        return kind;
+    }
+    return kind;
+}
+
+void format_cisco_mac(const uint8_t mac[6], char* out, size_t out_len) {
+    std::snprintf(out, out_len, "%02x%02x.%02x%02x.%02x%02x",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 const char* mod_cli_name(uint8_t max_bits) {
@@ -312,9 +406,10 @@ void format_est_line_length(char* out, size_t n, float atten_db, bool valid) {
 
 void SerialConsole::cli_print_prompt() {
     switch (cli_mode_) {
-        case CliMode::Exec:     write_fmt("%s#", hostname_); break;
-        case CliMode::Config:   write_fmt("%s(config)#", hostname_); break;
-        case CliMode::ConfigIf: write_fmt("%s(config-if)#", hostname_); break;
+        case CliMode::Exec:        write_fmt("%s#", hostname_); break;
+        case CliMode::Config:      write_fmt("%s(config)#", hostname_); break;
+        case CliMode::ConfigIf:    write_fmt("%s(config-if)#", hostname_); break;
+        case CliMode::ConfigIfEth: write_fmt("%s(config-if)#", hostname_); break;
     }
 }
 
@@ -594,8 +689,10 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
     const size_t pos = trailing_space ? n : (n > 0 ? n - 1 : 0);
     if (!trailing_space && n > 0) prefix = toks[n - 1];
 
-    // Support `do <exec-cmd>` completion in Config / ConfigIf modes
-    if ((mode == SerialConsole::CliMode::Config || mode == SerialConsole::CliMode::ConfigIf) &&
+    // Support `do <exec-cmd>` completion in Config / ConfigIf / ConfigIfEth modes
+    if ((mode == SerialConsole::CliMode::Config ||
+         mode == SerialConsole::CliMode::ConfigIf ||
+         mode == SerialConsole::CliMode::ConfigIfEth) &&
         pos >= 1 && iprefix(toks[0], "do")) {
         resolve_cli_completions(SerialConsole::CliMode::Exec, toks + 1, n - 1, trailing_space, list, count, prefix);
         return;
@@ -603,9 +700,10 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
 
     if (pos == 0) {
         switch (mode) {
-            case SerialConsole::CliMode::Exec:     set_list(kExecCmds, list, count); break;
-            case SerialConsole::CliMode::Config:   set_list(kConfigCmds, list, count); break;
-            case SerialConsole::CliMode::ConfigIf: set_list(kConfigIfCmds, list, count); break;
+            case SerialConsole::CliMode::Exec:        set_list(kExecCmds, list, count); break;
+            case SerialConsole::CliMode::Config:      set_list(kConfigCmds, list, count); break;
+            case SerialConsole::CliMode::ConfigIf:    set_list(kConfigIfCmds, list, count); break;
+            case SerialConsole::CliMode::ConfigIfEth: set_list(kConfigIfEthCmds, list, count); break;
         }
         return;
     }
@@ -628,6 +726,10 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
                     } else if (pos == 4 && iprefix(toks[2], "dsl") && std::strcmp(toks[3], "0") == 0) {
                         set_list(kShowIfDslOptCmds, list, count);
                     }
+                } else if (std::strcmp(sub, "ip") == 0) {
+                    if (pos == 2) set_list(kShowIpSubCmds, list, count);
+                    else if (pos == 3 && iprefix(toks[2], "interface")) set_list(kShowIpIfSubCmds, list, count);
+                    else if (pos == 3 && iprefix(toks[2], "dhcp")) set_list(kShowIpDhcpSubCmds, list, count);
                 } else if (std::strcmp(sub, "dsl") == 0) {
                     if (pos == 2) {
                         set_list(kShowDslSubCmds, list, count);
@@ -656,6 +758,9 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
             set_list(kTerminalSubCmds, list, count);
         } else if (std::strcmp(cmd, "write") == 0 && pos == 1) {
             set_list(kWriteSubCmds, list, count);
+        } else if (std::strcmp(cmd, "copy") == 0) {
+            if (pos == 1) set_list(kCopySubCmds, list, count);
+            else if (pos == 2 && iprefix(toks[1], "running-config")) set_list(kCopyDstCmds, list, count);
         } else if (std::strcmp(cmd, "erase") == 0 && pos == 1) {
             set_list(kEraseSubCmds, list, count);
         }
@@ -665,23 +770,40 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
     if (mode == SerialConsole::CliMode::Config) {
         if (pos == 1 && iprefix(toks[0], "interface")) {
             set_list(kInterfaceSubCmds, list, count);
+        } else if (pos == 1 && iprefix(toks[0], "ip")) {
+            set_list(kGlobalIpSubCmds, list, count);
+        } else if (pos == 1 && iprefix(toks[0], "service")) {
+            set_list(kGlobalServiceSubCmds, list, count);
+        } else if (pos == 1 && iprefix(toks[0], "no")) {
+            set_list(kConfigNoCmds, list, count);
+        } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "ip")) {
+            set_list(kGlobalIpSubCmds, list, count);
+        } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "service")) {
+            set_list(kGlobalServiceSubCmds, list, count);
         }
         return;
     }
 
-    // ConfigIf
+    if (mode == SerialConsole::CliMode::ConfigIfEth) {
+        if (pos == 1 && iprefix(toks[0], "ip")) {
+            set_list(kIpSubCmds, list, count);
+        } else if (pos == 1 && iprefix(toks[0], "no")) {
+            set_list(kConfigIfEthNoCmds, list, count);
+        } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "ip")) {
+            set_list(kIpSubCmds, list, count);
+        }
+        return;
+    }
+
+    // ConfigIf (dsl 0)
     if (pos == 1 && iprefix(toks[0], "dsl")) {
         set_list(kDslSubCmds, list, count);
     } else if (pos == 2 && iprefix(toks[0], "dsl") && iprefix(toks[1], "phy")) {
         set_list(kPhyOptCmds, list, count);
-    } else if (pos == 1 && iprefix(toks[0], "ip")) {
-        set_list(kIpSubCmds, list, count);
     } else if (pos == 1 && iprefix(toks[0], "no")) {
         set_list(kConfigIfNoCmds, list, count);
     } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "dsl")) {
         set_list(kConfigIfNoDslCmds, list, count);
-    } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "ip")) {
-        set_list(kIpSubCmds, list, count);
     }
 }
 
@@ -803,10 +925,8 @@ void SerialConsole::cli_execute_line(const char* line, uint64_t now_us) {
 
     if (cli_mode_ == CliMode::Exec) {
         cli_execute_exec(toks, n, now_us);
-    } else if (cli_mode_ == CliMode::Config) {
-        cli_execute_config(toks, n, now_us, false);
     } else {
-        cli_execute_config(toks, n, now_us, true);
+        cli_execute_config(toks, n, now_us, cli_mode_);
     }
 }
 
@@ -827,11 +947,11 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         return;
     }
     if (std::strcmp(cmd, "help") == 0) {
-        write_str("SPLDSL IOS-like Console help:\r\n"
+        write_str("SPLDSL Cisco IOS-like Console help:\r\n"
                   "  Type '?' at any prompt for context-sensitive command help.\r\n"
                   "  Use Tab for command completion and Up/Down for command history.\r\n"
-                  "  Use 'configure terminal' -> 'interface dsl 0' to configure DSL line settings.\r\n"
-                  "  Use 'show interfaces brief' for a one-line status summary, 'exit' to close session.\r\n");
+                  "  Global config: hostname, interface DSL0|Ethernet0, ip default-gateway, [no] service dhcp.\r\n"
+                  "  Use 'show ip interface brief' or 'show interfaces', 'exit' to close session.\r\n");
         return;
     }
     if (std::strcmp(cmd, "dial") == 0) {
@@ -879,12 +999,31 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         }
         return;
     }
-    if (std::strcmp(cmd, "reboot") == 0) {
+    if (std::strcmp(cmd, "copy") == 0) {
+        if (ntoks < 3 || !iprefix(toks[1], "running-config") || !iprefix(toks[2], "startup-config")) {
+            write_str("% Usage: copy running-config startup-config\r\n");
+            return;
+        }
+        if (!store_ops_.save) {
+            write_str("% Non-volatile flash storage is not available on this target.\r\n");
+            return;
+        }
+        write_str("Building configuration...\r\n");
+        PersistedConfig snap = PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_);
+        if (store_ops_.save(snap, store_ops_.user)) {
+            add_log(now_us, "Configuration saved to flash");
+            write_str("[OK]\r\n");
+        } else {
+            write_str("% Error writing startup-config to flash.\r\n");
+        }
+        return;
+    }
+    if (std::strcmp(cmd, "reboot") == 0 || std::strcmp(cmd, "reload") == 0) {
         if (!reboot_fn_) {
             write_str("% Hardware reboot is not available on this target.\r\n");
             return;
         }
-        write_str("Rebooting system...\r\n");
+        write_str(std::strcmp(cmd, "reload") == 0 ? "Proceeding with reload...\r\n" : "Rebooting system...\r\n");
         reboot_fn_(reboot_user_);
         return;
     }
@@ -986,10 +1125,16 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
     }
 }
 
-void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, bool iface_mode) {
-    const CmdHelp* list = iface_mode ? kConfigIfCmds : kConfigCmds;
-    size_t count = iface_mode ? (sizeof(kConfigIfCmds) / sizeof(kConfigIfCmds[0]))
-                              : (sizeof(kConfigCmds) / sizeof(kConfigCmds[0]));
+void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, CliMode mode) {
+    const CmdHelp* list = kConfigCmds;
+    size_t count = sizeof(kConfigCmds) / sizeof(kConfigCmds[0]);
+    if (mode == CliMode::ConfigIf) {
+        list = kConfigIfCmds;
+        count = sizeof(kConfigIfCmds) / sizeof(kConfigIfCmds[0]);
+    } else if (mode == CliMode::ConfigIfEth) {
+        list = kConfigIfEthCmds;
+        count = sizeof(kConfigIfEthCmds) / sizeof(kConfigIfEthCmds[0]);
+    }
 
     int m = match_cmd(toks[0], list, count);
     if (m == -2) {
@@ -1008,7 +1153,7 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
         return;
     }
     if (std::strcmp(cmd, "exit") == 0) {
-        cli_mode_ = iface_mode ? CliMode::Config : CliMode::Exec;
+        cli_mode_ = (mode == CliMode::Config) ? CliMode::Exec : CliMode::Config;
         return;
     }
     if (std::strcmp(cmd, "do") == 0) {
@@ -1021,7 +1166,7 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
     }
 
     // Global config commands
-    if (!iface_mode) {
+    if (mode == CliMode::Config) {
         if (std::strcmp(cmd, "hostname") == 0) {
             if (ntoks < 2) {
                 write_str("% Incomplete command. Usage: hostname <name>\r\n");
@@ -1032,10 +1177,41 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             return;
         }
         if (std::strcmp(cmd, "interface") == 0) {
-            if (ntoks >= 2 && iprefix(toks[1], "dsl") && (ntoks == 2 || std::strcmp(toks[2], "0") == 0)) {
+            size_t consumed = 0;
+            int ik = parse_iface_name(toks + 1, ntoks - 1, consumed);
+            if (ik == 1) {
                 cli_mode_ = CliMode::ConfigIf;
+            } else if (ik == 2) {
+                cli_mode_ = CliMode::ConfigIfEth;
             } else {
-                write_str("% Available interface: interface dsl 0\r\n");
+                write_str("% Available interfaces: interface DSL0 | interface Ethernet0\r\n");
+            }
+            return;
+        }
+        if (std::strcmp(cmd, "service") == 0) {
+            if (ntoks >= 2 && iprefix(toks[1], "dhcp")) {
+                net_cfg_.dhcp_enabled = true;
+                apply_net_config(now_us, "DHCPv4 server service enabled");
+                write_str("DHCPv4 server enabled on Ethernet0.\r\n");
+            } else {
+                write_str("% Usage: service dhcp\r\n");
+            }
+            return;
+        }
+        if (std::strcmp(cmd, "ip") == 0) {
+            if (ntoks >= 3 && iprefix(toks[1], "default-gateway")) {
+                uint32_t gw = 0;
+                if (!parse_ipv4(toks[2], gw)) {
+                    write_str("% Invalid IPv4 address. Usage: ip default-gateway <a.b.c.d>\r\n");
+                    return;
+                }
+                net_cfg_.gateway = gw;
+                char gw_s[16];
+                format_ipv4(gw, gw_s, sizeof(gw_s));
+                apply_net_config(now_us, "Default gateway updated");
+                write_fmt("Default gateway set to %s.\r\n", gw_s);
+            } else {
+                write_str("% Usage: ip default-gateway <a.b.c.d>\r\n");
             }
             return;
         }
@@ -1043,9 +1219,96 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             if (ntoks >= 2 && iprefix(toks[1], "hostname")) {
                 std::snprintf(hostname_, sizeof(hostname_), "%s", default_node_name_);
                 add_log(now_us, "Hostname reset to %s", hostname_);
+            } else if (ntoks >= 3 && iprefix(toks[1], "service") && iprefix(toks[2], "dhcp")) {
+                net_cfg_.dhcp_enabled = false;
+                apply_net_config(now_us, "DHCPv4 server service disabled");
+                write_str("DHCPv4 server disabled.\r\n");
+            } else if (ntoks >= 3 && iprefix(toks[1], "ip") && iprefix(toks[2], "default-gateway")) {
+                net_cfg_.gateway = 0;
+                apply_net_config(now_us, "Default gateway cleared");
+                write_str("Default gateway cleared.\r\n");
             } else {
-                write_str("% Usage: no hostname\r\n");
+                write_str("% Usage: no hostname | no service dhcp | no ip default-gateway\r\n");
             }
+            return;
+        }
+        return;
+    }
+
+    // Interface Ethernet0 configuration commands (USB CDC-NCM)
+    if (mode == CliMode::ConfigIfEth) {
+        if (std::strcmp(cmd, "default") == 0) {
+            net_cfg_ = NetConfig::default_for_role(dsl_cfg_.role);
+            apply_net_config(now_us, "Ethernet0 reset to defaults");
+            write_str("Interface Ethernet0 settings restored to defaults.\r\n");
+            return;
+        }
+        if (std::strcmp(cmd, "shutdown") == 0) {
+            net_cfg_.admin_up = false;
+            apply_net_config(now_us, "Ethernet0 administratively shut down");
+            write_str("Interface Ethernet0 shut down.\r\n");
+            return;
+        }
+        if (std::strcmp(cmd, "no") == 0) {
+            if (ntoks >= 2 && iprefix(toks[1], "shutdown")) {
+                net_cfg_.admin_up = true;
+                apply_net_config(now_us, "Ethernet0 brought up");
+                write_str("Interface Ethernet0 enabled.\r\n");
+                return;
+            }
+            if (ntoks >= 3 && iprefix(toks[1], "ip") && iprefix(toks[2], "address")) {
+                net_cfg_.ip_addr = 0;
+                apply_net_config(now_us, "Ethernet0 IPv4 address cleared");
+                write_str("Interface Ethernet0 IPv4 address cleared.\r\n");
+                return;
+            }
+            write_str("% Usage: no shutdown | no ip address\r\n");
+            return;
+        }
+        if (std::strcmp(cmd, "ip") == 0) {
+            if (ntoks < 2 || !iprefix(toks[1], "address")) {
+                write_str("% Usage: ip address <a.b.c.d> <mask> | ip address <a.b.c.d>/<1-30>\r\n");
+                return;
+            }
+            if (ntoks < 3) {
+                write_str("% Usage: ip address <a.b.c.d> <mask> | ip address <a.b.c.d>/<1-30>\r\n");
+                return;
+            }
+            uint32_t ip = 0, mask = 0;
+            const char* slash = std::strchr(toks[2], '/');
+            if (slash) {
+                char ip_part[24];
+                size_t ip_len = static_cast<size_t>(slash - toks[2]);
+                if (ip_len == 0 || ip_len >= sizeof(ip_part)) {
+                    write_str("% Invalid IPv4/CIDR address.\r\n");
+                    return;
+                }
+                std::memcpy(ip_part, toks[2], ip_len);
+                ip_part[ip_len] = '\0';
+                if (!parse_ipv4(ip_part, ip) || !parse_cidr_prefix(slash + 1, mask)) {
+                    write_str("% Invalid IPv4/CIDR address. Example: ip address 10.77.0.1 255.255.255.0\r\n");
+                    return;
+                }
+            } else {
+                if (ntoks < 4 || !parse_ipv4(toks[2], ip) || !parse_ipv4(toks[3], mask) ||
+                    !is_valid_netmask(mask)) {
+                    write_str("% Invalid IPv4 address or subnet mask. Example: ip address 10.77.0.1 255.255.255.0\r\n");
+                    return;
+                }
+            }
+            if (ip == 0 || ip == 0xFFFFFFFFu || (ip & ~mask) == 0 || (ip & ~mask) == ~mask) {
+                write_str("% Address must be a valid unicast host IP within the subnet.\r\n");
+                return;
+            }
+            net_cfg_.ip_addr = ip;
+            net_cfg_.netmask = mask;
+            char ip_s[16], mask_s[16];
+            format_ipv4(ip, ip_s, sizeof(ip_s));
+            format_ipv4(mask, mask_s, sizeof(mask_s));
+            apply_net_config(now_us, "Ethernet0 IPv4 address updated");
+            write_fmt("Interface Ethernet0 IPv4 address set to %s %s%s\r\n",
+                      ip_s, mask_s,
+                      net_cfg_.dhcp_enabled ? " (DHCP lease reset; host will renew)." : ".");
             return;
         }
         return;
@@ -1062,8 +1325,6 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
         NodeRole keep_role = dsl_cfg_.role;
         dsl_cfg_ = ModemConfig{};
         dsl_cfg_.role = keep_role;
-        net_cfg_ = NetConfig::default_for_role(keep_role);
-        apply_net_config(now_us, "USB IP settings reset to defaults");
         action_apply_config(now_us, "dsl 0 reset to defaults");
         write_str("Interface dsl 0 settings restored to defaults (retraining).\r\n");
         return;
@@ -1109,102 +1370,7 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
                 return;
             }
         }
-        if (iprefix(toks[1], "ip") && ntoks >= 3) {
-            if (iprefix(toks[2], "address")) {
-                net_cfg_.ip_addr = 0;
-                apply_net_config(now_us, "USB IPv4 address cleared");
-                write_str("USB Ethernet IPv4 address cleared.\r\n");
-                return;
-            }
-            if (iprefix(toks[2], "gateway")) {
-                net_cfg_.gateway = 0;
-                apply_net_config(now_us, "USB IPv4 gateway cleared");
-                write_str("USB Ethernet default gateway cleared.\r\n");
-                return;
-            }
-            if (iprefix(toks[2], "dhcp")) {
-                net_cfg_.dhcp_enabled = false;
-                apply_net_config(now_us, "USB DHCP server disabled");
-                write_str("Built-in DHCPv4 server disabled.\r\n");
-                return;
-            }
-        }
-        write_str("% Usage: no shutdown | no dsl sra | no dsl tone <2-29> | no ip <address|gateway|dhcp>\r\n");
-        return;
-    }
-
-    if (std::strcmp(cmd, "ip") == 0) {
-        if (ntoks < 2) {
-            write_str("% Incomplete command. Use 'ip ?'.\r\n");
-            return;
-        }
-        int im = match_cmd(toks[1], kIpSubCmds, sizeof(kIpSubCmds) / sizeof(kIpSubCmds[0]));
-        if (im < 0) {
-            write_fmt("%% %s: \"%s\"\r\n", im == -2 ? "Ambiguous command" : "Invalid input", toks[1]);
-            return;
-        }
-        const char* isub = kIpSubCmds[im].name;
-        if (std::strcmp(isub, "dhcp") == 0) {
-            net_cfg_.dhcp_enabled = true;
-            apply_net_config(now_us, "USB DHCP server enabled");
-            write_str("Built-in DHCPv4 server enabled on USB Ethernet.\r\n");
-            return;
-        }
-        if (std::strcmp(isub, "address") == 0) {
-            if (ntoks < 3) {
-                write_str("% Usage: ip address <a.b.c.d> <mask> | ip address <a.b.c.d>/<1-30>\r\n");
-                return;
-            }
-            uint32_t ip = 0, mask = 0;
-            const char* slash = std::strchr(toks[2], '/');
-            if (slash) {
-                char ip_part[24];
-                size_t ip_len = static_cast<size_t>(slash - toks[2]);
-                if (ip_len == 0 || ip_len >= sizeof(ip_part)) {
-                    write_str("% Invalid IPv4/CIDR address.\r\n");
-                    return;
-                }
-                std::memcpy(ip_part, toks[2], ip_len);
-                ip_part[ip_len] = '\0';
-                if (!parse_ipv4(ip_part, ip) || !parse_cidr_prefix(slash + 1, mask)) {
-                    write_str("% Invalid IPv4/CIDR address. Example: ip address 10.77.0.1/24\r\n");
-                    return;
-                }
-            } else {
-                if (ntoks < 4 || !parse_ipv4(toks[2], ip) || !parse_ipv4(toks[3], mask) ||
-                    !is_valid_netmask(mask)) {
-                    write_str("% Invalid IPv4 address or subnet mask. Example: ip address 10.77.0.1 255.255.255.0\r\n");
-                    return;
-                }
-            }
-            if (ip == 0 || ip == 0xFFFFFFFFu || (ip & ~mask) == 0 || (ip & ~mask) == ~mask) {
-                write_str("% Address must be a valid unicast host IP within the subnet.\r\n");
-                return;
-            }
-            net_cfg_.ip_addr = ip;
-            net_cfg_.netmask = mask;
-            char ip_s[16], mask_s[16];
-            format_ipv4(ip, ip_s, sizeof(ip_s));
-            format_ipv4(mask, mask_s, sizeof(mask_s));
-            apply_net_config(now_us, "USB IPv4 address updated");
-            write_fmt("USB Ethernet IPv4 address set to %s mask %s%s\r\n",
-                      ip_s, mask_s,
-                      net_cfg_.dhcp_enabled ? " (DHCP lease reset; host will renew)." : ".");
-            return;
-        }
-        if (std::strcmp(isub, "gateway") == 0) {
-            uint32_t gw = 0;
-            if (ntoks < 3 || !parse_ipv4(toks[2], gw)) {
-                write_str("% Usage: ip gateway <a.b.c.d>\r\n");
-                return;
-            }
-            net_cfg_.gateway = gw;
-            char gw_s[16];
-            format_ipv4(gw, gw_s, sizeof(gw_s));
-            apply_net_config(now_us, "USB IPv4 gateway updated");
-            write_fmt("USB Ethernet default gateway set to %s.\r\n", gw_s);
-            return;
-        }
+        write_str("% Usage: no shutdown | no dsl sra | no dsl tone <2-29>\r\n");
         return;
     }
 
@@ -1442,12 +1608,51 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         return;
     }
 
+    if (std::strcmp(sub, "ip") == 0) {
+        if (ntoks >= 3 && iprefix(toks[1], "interface") && iprefix(toks[2], "brief")) {
+            char ip_s[16];
+            if (net_cfg_.ip_addr != 0) format_ipv4(net_cfg_.ip_addr, ip_s, sizeof(ip_s));
+            else std::snprintf(ip_s, sizeof(ip_s), "unassigned");
+            const char* dsl_status = !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down");
+            const char* dsl_proto = (!dsl_cfg_.admin_up || !linked) ? "down" : "up";
+            const char* eth_status = !net_cfg_.admin_up ? "administratively down"
+                                                        : (phy_.usb_net_connected ? "up" : "down");
+            const char* eth_proto = (!net_cfg_.admin_up || !phy_.usb_net_connected) ? "down" : "up";
+            write_str("Interface              IP-Address      OK? Method Status                Protocol\r\n");
+            write_fmt("%-22s %-15s YES %-6s %-21s %s\r\n",
+                      "DSL0", "unassigned", "unset", dsl_status, dsl_proto);
+            write_fmt("%-22s %-15s YES %-6s %-21s %s\r\n",
+                      "Ethernet0", ip_s, "manual", eth_status, eth_proto);
+            return;
+        }
+        if (ntoks >= 3 && iprefix(toks[1], "dhcp") && iprefix(toks[2], "binding")) {
+            write_str("IP address          Client-ID/              Lease expiration        Type\r\n"
+                      "                    Hardware address\r\n");
+            if (phy_.dhcp_lease_active && net_cfg_.ip_addr != 0) {
+                char ip_s[16], mac_s[20];
+                format_ipv4(net_cfg_.ip_addr, ip_s, sizeof(ip_s));
+                format_cisco_mac(phy_.dhcp_leased_mac, mac_s, sizeof(mac_s));
+                write_fmt("%-19s %-23s %-23s Automatic\r\n", ip_s, mac_s, "120s");
+            }
+            return;
+        }
+        write_str("% Usage: show ip interface brief | show ip dhcp binding\r\n");
+        return;
+    }
+
     if (std::strcmp(sub, "interfaces") == 0) {
-        // Parse optional `dsl [0]` followed by optional `brief` or `counters`
+        // Parse optional `DSL0` or `Ethernet0`, followed by optional `brief` or `counters`
+        bool show_dsl = true;
+        bool show_eth = true;
         size_t idx = 1;
-        if (idx < ntoks && iprefix(toks[idx], "dsl")) {
-            ++idx;
-            if (idx < ntoks && std::strcmp(toks[idx], "0") == 0) ++idx;
+        size_t consumed = 0;
+        int ik = parse_iface_name(toks + idx, ntoks - idx, consumed);
+        if (ik == 1) {
+            show_eth = false;
+            idx += consumed;
+        } else if (ik == 2) {
+            show_dsl = false;
+            idx += consumed;
         }
         bool brief = false;
         bool counters = false;
@@ -1462,147 +1667,175 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         }
 
         if (brief) {
-            char tx_k[16], rx_k[16], snr[16], atten[16];
-            fmt1(tx_k, sizeof(tx_k), static_cast<float>(raw_stats_.tx_bitrate_bps) / 1000.0f);
-            fmt1(rx_k, sizeof(rx_k), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
-            fmt1(snr, sizeof(snr), s.snr_db);
-            fmt1(atten, sizeof(atten), s.attenuation_db);
-            const char* admin_s = !dsl_cfg_.admin_up ? "admin-down" : (linked ? "up" : "down");
-            const char* proto_s = !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle);
-            const bool is_css = has_stats_ && raw_stats_.phy_mode == PhyMode::Css;
-            const bool is_digital = has_stats_ && raw_stats_.phy_mode == PhyMode::Digital;
-            char tones_col[12];
-            if (is_digital) std::snprintf(tones_col, sizeof(tones_col), "DIG");
-            else if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
-            else std::snprintf(tones_col, sizeof(tones_col), "%2u/26", static_cast<unsigned>(raw_stats_.active_tones));
             write_str("Interface  Role    Status      Protocol  TX-Rate   RX-Rate   SNR     Atten   Mode\r\n");
-            write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
-                      "dsl 0", role_name(dsl_cfg_.role), admin_s, proto_s,
-                      tx_k, rx_k, snr, atten, tones_col);
+            if (show_dsl) {
+                char tx_k[16], rx_k[16], snr[16], atten[16];
+                fmt1(tx_k, sizeof(tx_k), static_cast<float>(raw_stats_.tx_bitrate_bps) / 1000.0f);
+                fmt1(rx_k, sizeof(rx_k), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
+                fmt1(snr, sizeof(snr), s.snr_db);
+                fmt1(atten, sizeof(atten), s.attenuation_db);
+                const char* admin_s = !dsl_cfg_.admin_up ? "admin-down" : (linked ? "up" : "down");
+                const char* proto_s = !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle);
+                const bool is_css = has_stats_ && raw_stats_.phy_mode == PhyMode::Css;
+                const bool is_digital = has_stats_ && raw_stats_.phy_mode == PhyMode::Digital;
+                char tones_col[12];
+                if (is_digital) std::snprintf(tones_col, sizeof(tones_col), "DIG");
+                else if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
+                else std::snprintf(tones_col, sizeof(tones_col), "%2u/26", static_cast<unsigned>(raw_stats_.active_tones));
+                write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
+                          "dsl 0", role_name(dsl_cfg_.role), admin_s, proto_s,
+                          tx_k, rx_k, snr, atten, tones_col);
+            }
+            if (show_eth) {
+                char ip_s[16];
+                if (net_cfg_.ip_addr != 0) format_ipv4(net_cfg_.ip_addr, ip_s, sizeof(ip_s));
+                else std::snprintf(ip_s, sizeof(ip_s), "unassigned");
+                const char* eth_admin = !net_cfg_.admin_up ? "admin-down" : (phy_.usb_net_connected ? "up" : "down");
+                const char* eth_proto = (!net_cfg_.admin_up || !phy_.usb_net_connected) ? "down" : "up";
+                write_fmt("%-10s %-7s %-11s %-9s IP=%-15s DHCP=%s%s\r\n",
+                          "Ethernet0", "USB-NCM", eth_admin, eth_proto,
+                          ip_s,
+                          net_cfg_.dhcp_enabled ? "on" : "off",
+                          phy_.dhcp_lease_active ? "(leased)" : "");
+            }
             return;
         }
 
         if (counters) {
+            if (show_dsl) {
+                uint32_t rx_f = raw_stats_.rx_frames_total - counter_base_rx_;
+                uint32_t tx_f = raw_stats_.tx_frames_total - counter_base_tx_;
+                uint32_t crc_e = raw_stats_.crc_errors_total - counter_base_crc_;
+                uint32_t fec_c = raw_stats_.fec_corrected_total - counter_base_fec_;
+                write_fmt("dsl 0 MAC / PHY Counters:\r\n"
+                          "  TX frames      : %lu\r\n"
+                          "  RX frames      : %lu\r\n"
+                          "  CRC errors     : %lu\r\n"
+                          "  FEC corrected  : %lu bits\r\n"
+                          "  TX DMA stalls  : %lu\r\n"
+                          "  PHY fail stages: no_sync=%lu hdr_crc=%lu truncated=%lu payload_crc=%lu\r\n"
+                          "  Timing         : last_tx=%lu us, last_demod=%lu us\r\n",
+                          static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
+                          static_cast<unsigned long>(crc_e), static_cast<unsigned long>(fec_c),
+                          static_cast<unsigned long>(phy_.tx_stalls),
+                          static_cast<unsigned long>(phy_.fail_stages[2]),
+                          static_cast<unsigned long>(phy_.fail_stages[3]),
+                          static_cast<unsigned long>(phy_.fail_stages[5]),
+                          static_cast<unsigned long>(phy_.fail_stages[6]),
+                          static_cast<unsigned long>(phy_.tx_dur_us),
+                          static_cast<unsigned long>(phy_.demod_us));
+            }
+            if (show_eth) {
+                write_fmt("Ethernet0 (USB CDC-NCM) Counters:\r\n"
+                          "     %lu packets input, %lu bytes\r\n"
+                          "     %lu packets output, %lu bytes, %lu drops\r\n",
+                          static_cast<unsigned long>(phy_.eth_rx_frames),
+                          static_cast<unsigned long>(phy_.eth_rx_bytes),
+                          static_cast<unsigned long>(phy_.eth_tx_frames),
+                          static_cast<unsigned long>(phy_.eth_tx_bytes),
+                          static_cast<unsigned long>(phy_.eth_drops));
+            }
+            return;
+        }
+
+        if (show_dsl) {
+            char snr[16], vpp[16], bias[16], rise[16], drift[16], atten[16], pnoise[16], floor_s[16], len_s[16];
+            char tx_k[16], rx_k[16], tx_d[16], dmu[16], err_p[16], pay_s[16];
+            fmt1(snr, sizeof(snr), s.snr_db);
+            fmt1(vpp, sizeof(vpp), s.signal_vpp_mv);
+            fmt1(bias, sizeof(bias), s.dc_offset_mv);
+            fmt1(rise, sizeof(rise), s.rc_rise_time_us);
+            fmt1(drift, sizeof(drift), s.clock_drift_ppm);
+            fmt1(atten, sizeof(atten), s.attenuation_db);
+            fmt1(pnoise, sizeof(pnoise), s.preamble_noise_mv);
+            fmt1(floor_s, sizeof(floor_s), s.noise_floor_db);
+            format_est_line_length(len_s, sizeof(len_s), s.attenuation_db, has_stats_ && linked);
+            fmt1(tx_k, sizeof(tx_k), static_cast<float>(raw_stats_.tx_bitrate_bps) / 1000.0f);
+            fmt1(rx_k, sizeof(rx_k), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
+            fmt2(tx_d, sizeof(tx_d), static_cast<float>(phy_.tx_dur_us) / 1000.0f);
+            fmt2(dmu, sizeof(dmu), static_cast<float>(phy_.demod_us) / 1000.0f);
             uint32_t rx_f = raw_stats_.rx_frames_total - counter_base_rx_;
             uint32_t tx_f = raw_stats_.tx_frames_total - counter_base_tx_;
             uint32_t crc_e = raw_stats_.crc_errors_total - counter_base_crc_;
             uint32_t fec_c = raw_stats_.fec_corrected_total - counter_base_fec_;
-            write_fmt("dsl 0 MAC / PHY / Ethernet Counters:\r\n"
-                      "  TX frames      : %lu\r\n"
-                      "  RX frames      : %lu\r\n"
-                      "  CRC errors     : %lu\r\n"
-                      "  FEC corrected  : %lu bits\r\n"
-                      "  TX DMA stalls  : %lu\r\n"
-                      "  PHY fail stages: no_sync=%lu hdr_crc=%lu truncated=%lu payload_crc=%lu\r\n"
-                      "  Timing         : last_tx=%lu us, last_demod=%lu us\r\n"
-                      "  Ethernet TX/RX : %lu frames (%lu B) / %lu frames (%lu B), drops=%lu\r\n",
+            uint32_t att = rx_f + crc_e;
+            if (att > 0) fmt2(err_p, sizeof(err_p), 100.0f * static_cast<float>(crc_e) / static_cast<float>(att));
+            else std::snprintf(err_p, sizeof(err_p), "0.00");
+
+            float ptx = 0.0f, prx = 0.0f;
+            compute_throughput_kbps(now_us, ptx, prx);
+            fmt2(pay_s, sizeof(pay_s), ptx + prx);
+
+            const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
+            const PhyMode active_phy = has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt;
+            const char* max_mod_s = (active_phy == PhyMode::Digital) ? "PIO-3.1M"
+                                    : (active_phy == PhyMode::Css)   ? "CSS-SF4"
+                                                                     : modulation_name(raw_stats_.max_mod_bits);
+            write_fmt("dsl 0 is %s, line protocol is %s (%s, PHY: %s)\r\n",
+                      !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
+                      !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
+                      role_name(dsl_cfg_.role),
+                      phy_mode_display_name(active_phy));
+            write_fmt("  Line profile%s: phy=%s margin=%udB max-mod=%s SRA=%s tones=%u/26 tdd=%lums\r\n",
+                      dsl_cfg_.role == NodeRole::Slave ? " (from Master)" : "",
+                      phy_mode_cli_name(dsl_cfg_.role == NodeRole::Slave ? active_phy : dsl_cfg_.phy_mode),
+                      static_cast<unsigned>(eff.snr_margin_db),
+                      modulation_name(eff.max_mod_bits),
+                      dsl_cfg_.sra_enabled ? "on" : "off",
+                      static_cast<unsigned>(count_enabled_data_tones(eff.tone_mask)),
+                      static_cast<unsigned long>(dsl_cfg_.tdd_slot_us / 1000u));
+            write_fmt("  Physical layer:\r\n"
+                      "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
+                      "    Edge rise time   : %s us        Clock drift    : %s ppm\r\n"
+                      "    Est. attenuation : %s dB        Preamble noise : %s mV RMS\r\n"
+                      "    Est. line length : %-12s Quiet floor    : %s dBFS\r\n"
+                      "    Signal-to-noise  : %s dB\r\n",
+                      vpp, bias, rise, drift, atten, pnoise, len_s, floor_s, snr);
+            write_fmt("  Modulation & timing:\r\n"
+                      "    Active PHY       : %-12s  Max modulation : %s\r\n"
+                      "    Data tones       : %-12u  Raw TX / RX    : %s / %s kbps\r\n"
+                      "    TX duration      : %s ms        RX demod       : %s ms\r\n",
+                      phy_mode_display_name(active_phy),
+                      max_mod_s,
+                      static_cast<unsigned>(raw_stats_.active_tones),
+                      tx_k, rx_k, tx_d, dmu);
+            write_fmt("  Transport:\r\n"
+                      "    Payload rate     : %s kbps      Round trip     : %u ms\r\n"
+                      "    TX/RX frames     : %lu / %lu    FEC bits       : %lu\r\n"
+                      "    RX errors        : %lu (%s%%)\r\n",
+                      pay_s, static_cast<unsigned>(s.rtt_ms),
                       static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
-                      static_cast<unsigned long>(crc_e), static_cast<unsigned long>(fec_c),
-                      static_cast<unsigned long>(phy_.tx_stalls),
-                      static_cast<unsigned long>(phy_.fail_stages[2]),
-                      static_cast<unsigned long>(phy_.fail_stages[3]),
-                      static_cast<unsigned long>(phy_.fail_stages[5]),
-                      static_cast<unsigned long>(phy_.fail_stages[6]),
-                      static_cast<unsigned long>(phy_.tx_dur_us),
-                      static_cast<unsigned long>(phy_.demod_us),
-                      static_cast<unsigned long>(phy_.eth_tx_frames),
-                      static_cast<unsigned long>(phy_.eth_tx_bytes),
-                      static_cast<unsigned long>(phy_.eth_rx_frames),
-                      static_cast<unsigned long>(phy_.eth_rx_bytes),
-                      static_cast<unsigned long>(phy_.eth_drops));
-            return;
+                      static_cast<unsigned long>(fec_c),
+                      static_cast<unsigned long>(crc_e), err_p);
         }
-
-        char snr[16], vpp[16], bias[16], rise[16], drift[16], atten[16], pnoise[16], floor_s[16], len_s[16];
-        char tx_k[16], rx_k[16], tx_d[16], dmu[16], err_p[16], pay_s[16];
-        fmt1(snr, sizeof(snr), s.snr_db);
-        fmt1(vpp, sizeof(vpp), s.signal_vpp_mv);
-        fmt1(bias, sizeof(bias), s.dc_offset_mv);
-        fmt1(rise, sizeof(rise), s.rc_rise_time_us);
-        fmt1(drift, sizeof(drift), s.clock_drift_ppm);
-        fmt1(atten, sizeof(atten), s.attenuation_db);
-        fmt1(pnoise, sizeof(pnoise), s.preamble_noise_mv);
-        fmt1(floor_s, sizeof(floor_s), s.noise_floor_db);
-        format_est_line_length(len_s, sizeof(len_s), s.attenuation_db, has_stats_ && linked);
-        fmt1(tx_k, sizeof(tx_k), static_cast<float>(raw_stats_.tx_bitrate_bps) / 1000.0f);
-        fmt1(rx_k, sizeof(rx_k), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
-        fmt2(tx_d, sizeof(tx_d), static_cast<float>(phy_.tx_dur_us) / 1000.0f);
-        fmt2(dmu, sizeof(dmu), static_cast<float>(phy_.demod_us) / 1000.0f);
-        uint32_t rx_f = raw_stats_.rx_frames_total - counter_base_rx_;
-        uint32_t tx_f = raw_stats_.tx_frames_total - counter_base_tx_;
-        uint32_t crc_e = raw_stats_.crc_errors_total - counter_base_crc_;
-        uint32_t fec_c = raw_stats_.fec_corrected_total - counter_base_fec_;
-        uint32_t att = rx_f + crc_e;
-        if (att > 0) fmt2(err_p, sizeof(err_p), 100.0f * static_cast<float>(crc_e) / static_cast<float>(att));
-        else std::snprintf(err_p, sizeof(err_p), "0.00");
-
-        float ptx = 0.0f, prx = 0.0f;
-        compute_throughput_kbps(now_us, ptx, prx);
-        fmt2(pay_s, sizeof(pay_s), ptx + prx);
-
-        const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
-        const PhyMode active_phy = has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt;
-        const char* max_mod_s = (active_phy == PhyMode::Digital) ? "PIO-3.1M"
-                                : (active_phy == PhyMode::Css)   ? "CSS-SF4"
-                                                                 : modulation_name(raw_stats_.max_mod_bits);
-        write_fmt("dsl 0 is %s, line protocol is %s (%s, PHY: %s)\r\n",
-                  !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
-                  !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
-                  role_name(dsl_cfg_.role),
-                  phy_mode_display_name(active_phy));
-        write_fmt("  Line profile%s: phy=%s margin=%udB max-mod=%s SRA=%s tones=%u/26 tdd=%lums\r\n",
-                  dsl_cfg_.role == NodeRole::Slave ? " (from Master)" : "",
-                  phy_mode_cli_name(dsl_cfg_.role == NodeRole::Slave ? active_phy : dsl_cfg_.phy_mode),
-                  static_cast<unsigned>(eff.snr_margin_db),
-                  modulation_name(eff.max_mod_bits),
-                  dsl_cfg_.sra_enabled ? "on" : "off",
-                  static_cast<unsigned>(count_enabled_data_tones(eff.tone_mask)),
-                  static_cast<unsigned long>(dsl_cfg_.tdd_slot_us / 1000u));
-        write_fmt("  Physical layer:\r\n"
-                  "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
-                  "    Edge rise time   : %s us        Clock drift    : %s ppm\r\n"
-                  "    Est. attenuation : %s dB        Preamble noise : %s mV RMS\r\n"
-                  "    Est. line length : %-12s Quiet floor    : %s dBFS\r\n"
-                  "    Signal-to-noise  : %s dB\r\n",
-                  vpp, bias, rise, drift, atten, pnoise, len_s, floor_s, snr);
-        write_fmt("  Modulation & timing:\r\n"
-                  "    Active PHY       : %-12s  Max modulation : %s\r\n"
-                  "    Data tones       : %-12u  Raw TX / RX    : %s / %s kbps\r\n"
-                  "    TX duration      : %s ms        RX demod       : %s ms\r\n",
-                  phy_mode_display_name(active_phy),
-                  max_mod_s,
-                  static_cast<unsigned>(raw_stats_.active_tones),
-                  tx_k, rx_k, tx_d, dmu);
-        write_fmt("  Transport:\r\n"
-                  "    Payload rate     : %s kbps      Round trip     : %u ms\r\n"
-                  "    TX/RX frames     : %lu / %lu    FEC bits       : %lu\r\n"
-                  "    RX errors        : %lu (%s%%)\r\n",
-                  pay_s, static_cast<unsigned>(s.rtt_ms),
-                  static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
-                  static_cast<unsigned long>(fec_c),
-                  static_cast<unsigned long>(crc_e), err_p);
-        {
-            char ip_s[16], mask_s[16], gw_s[16];
-            if (net_cfg_.ip_addr != 0) format_ipv4(net_cfg_.ip_addr, ip_s, sizeof(ip_s));
-            else std::snprintf(ip_s, sizeof(ip_s), "unassigned");
-            format_ipv4(net_cfg_.netmask, mask_s, sizeof(mask_s));
-            if (net_cfg_.gateway != 0) format_ipv4(net_cfg_.gateway, gw_s, sizeof(gw_s));
-            else std::snprintf(gw_s, sizeof(gw_s), "none");
-            write_fmt("  USB Ethernet (CDC-NCM):\r\n"
-                      "    MAC address      : %02X:%02X:%02X:%02X:%02X:%02X  Link: %s\r\n"
-                      "    IPv4 / Mask      : %s / %s\r\n"
-                      "    Gateway          : %-15s  DHCP server: %s%s\r\n"
-                      "    Ethernet TX/RX   : %lu (%lu B) / %lu (%lu B), drops %lu\r\n",
-                      phy_.usb_mac[0], phy_.usb_mac[1], phy_.usb_mac[2],
-                      phy_.usb_mac[3], phy_.usb_mac[4], phy_.usb_mac[5],
-                      phy_.usb_net_connected ? "up" : "down",
-                      ip_s, mask_s, gw_s,
+        if (show_eth) {
+            char mac_s[20];
+            format_cisco_mac(phy_.usb_mac, mac_s, sizeof(mac_s));
+            const char* eth_status = !net_cfg_.admin_up ? "administratively down"
+                                                        : (phy_.usb_net_connected ? "up" : "down");
+            const char* eth_proto = (!net_cfg_.admin_up || !phy_.usb_net_connected) ? "down" : "up";
+            write_fmt("Ethernet0 is %s, line protocol is %s\r\n"
+                      "  Hardware is USB CDC-NCM, address is %s\r\n",
+                      eth_status, eth_proto, mac_s);
+            if (net_cfg_.ip_addr != 0) {
+                char ip_s[16];
+                format_ipv4(net_cfg_.ip_addr, ip_s, sizeof(ip_s));
+                write_fmt("  Internet address is %s/%u\r\n",
+                          ip_s, static_cast<unsigned>(netmask_to_prefix_len(net_cfg_.netmask)));
+            } else {
+                write_str("  Internet protocol processing disabled\r\n");
+            }
+            write_fmt("  MTU 1500 bytes, BW 12000 Kbit/sec, DLY 1000 usec\r\n"
+                      "  Encapsulation ARPA, DHCP server %s (%u active %s)\r\n"
+                      "     %lu packets input, %lu bytes\r\n"
+                      "     %lu packets output, %lu bytes, %lu drops\r\n",
                       net_cfg_.dhcp_enabled ? "enabled" : "disabled",
-                      phy_.dhcp_lease_active ? " (leased)" : "",
-                      static_cast<unsigned long>(phy_.eth_tx_frames),
-                      static_cast<unsigned long>(phy_.eth_tx_bytes),
+                      phy_.dhcp_lease_active ? 1u : 0u,
+                      phy_.dhcp_lease_active ? "lease" : "leases",
                       static_cast<unsigned long>(phy_.eth_rx_frames),
                       static_cast<unsigned long>(phy_.eth_rx_bytes),
+                      static_cast<unsigned long>(phy_.eth_tx_frames),
+                      static_cast<unsigned long>(phy_.eth_tx_bytes),
                       static_cast<unsigned long>(phy_.eth_drops));
         }
         return;
@@ -1849,10 +2082,13 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
     const ModemConfig def{};
     const NetConfig ndef = NetConfig::default_for_role(cfg.role);
     write_str("!\r\n");
+    if (!brief || net_cfg.dhcp_enabled != ndef.dhcp_enabled) {
+        write_fmt("%sservice dhcp\r\n!\r\n", net_cfg.dhcp_enabled ? "" : "no ");
+    }
     if (!brief || std::strcmp(host, default_node_name_) != 0) {
         write_fmt("hostname %s\r\n!\r\n", host);
     }
-    write_str("interface dsl 0\r\n");
+    write_str("interface DSL0\r\n");
     write_fmt(" dsl role %s\r\n", cfg.role == NodeRole::Slave ? "slave" : "master");
     if (cfg.role != NodeRole::Slave) {
         if (!brief || cfg.snr_margin_db != def.snr_margin_db) {
@@ -1880,30 +2116,32 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
     if (!brief || cfg.stats_interval_us != def.stats_interval_us) {
         write_fmt(" dsl stats-interval %lu\r\n", static_cast<unsigned long>(cfg.stats_interval_us / 1000u));
     }
-    if (!brief || net_cfg.ip_addr != ndef.ip_addr || net_cfg.netmask != ndef.netmask) {
-        if (net_cfg.ip_addr != 0) {
-            char ip_s[16], mask_s[16];
-            format_ipv4(net_cfg.ip_addr, ip_s, sizeof(ip_s));
-            format_ipv4(net_cfg.netmask, mask_s, sizeof(mask_s));
-            write_fmt(" ip address %s %s\r\n", ip_s, mask_s);
-        } else {
-            write_str(" no ip address\r\n");
-        }
-    }
-    if (!brief || net_cfg.gateway != ndef.gateway) {
-        if (net_cfg.gateway != 0) {
-            char gw_s[16];
-            format_ipv4(net_cfg.gateway, gw_s, sizeof(gw_s));
-            write_fmt(" ip gateway %s\r\n", gw_s);
-        } else if (!brief) {
-            write_str(" no ip gateway\r\n");
-        }
-    }
-    if (!brief || net_cfg.dhcp_enabled != ndef.dhcp_enabled) {
-        write_fmt(" %sip dhcp\r\n", net_cfg.dhcp_enabled ? "" : "no ");
-    }
     if (!brief || !cfg.admin_up) {
         write_fmt(" %sshutdown\r\n", cfg.admin_up ? "no " : "");
+    }
+    const bool eth_non_default = (net_cfg.ip_addr != ndef.ip_addr) ||
+                                 (net_cfg.netmask != ndef.netmask) ||
+                                 (net_cfg.admin_up != ndef.admin_up);
+    if (!brief || eth_non_default) {
+        write_str("!\r\ninterface Ethernet0\r\n");
+        if (!brief || net_cfg.ip_addr != ndef.ip_addr || net_cfg.netmask != ndef.netmask) {
+            if (net_cfg.ip_addr != 0) {
+                char ip_s[16], mask_s[16];
+                format_ipv4(net_cfg.ip_addr, ip_s, sizeof(ip_s));
+                format_ipv4(net_cfg.netmask, mask_s, sizeof(mask_s));
+                write_fmt(" ip address %s %s\r\n", ip_s, mask_s);
+            } else {
+                write_str(" no ip address\r\n");
+            }
+        }
+        if (!brief || !net_cfg.admin_up) {
+            write_fmt(" %sshutdown\r\n", net_cfg.admin_up ? "no " : "");
+        }
+    }
+    if (net_cfg.gateway != 0) {
+        char gw_s[16];
+        format_ipv4(net_cfg.gateway, gw_s, sizeof(gw_s));
+        write_fmt("!\r\nip default-gateway %s\r\n", gw_s);
     }
     write_str("!\r\nend\r\n");
 }

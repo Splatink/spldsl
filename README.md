@@ -54,7 +54,11 @@ Press **Enter** (or any printable key) to open the **Cisco IOS-like CLI** (`SPLD
   - **Flash persistence**: `write memory` saves `running-config` (hostname and `dsl 0` profile) to the last 4 KB flash sector (CRC-32 verified and loaded automatically at boot); `show startup-config` inspects it and `erase startup-config` clears it.
   - **Diagnostic `test` suite**: `test bandwidth [start|stop]` (12 s bidirectional wire bandwidth test), `test line` (differential copper-line electrical/SNR qualification check), `test retrain` (timed DMT channel-sounding retrain verification), and `test tones` (per-tone SNR margin & active-carrier check).
   - **Dialing (OTE Ring)**: On the Slave in Showtime, `dial` sends an ARQ ring over the copper line to ring the Master's `GPIO14` piezo with the Greek OTE ring cadence.
-  - **USB Ethernet IP & DHCP configuration**: Under `interface dsl 0`, configure `ip address <a.b.c.d> <mask>` (or `<a.b.c.d>/<1-30>`), `ip gateway <a.b.c.d>`, `ip dhcp`, `no ip address`, `no ip gateway`, and `no ip dhcp`. Defaults are `10.77.0.1/24` (Master) and `10.77.0.2/24` (Slave) with the built-in DHCPv4 server enabled so each connected computer automatically receives its configured IP. Save changes to flash with `write memory`.
+  - **USB Ethernet IP & DHCP configuration (Cisco IOS)**:
+    - Under `interface Ethernet0` (`int e0` / `int eth0`): `ip address <a.b.c.d> <mask>` (or `<a.b.c.d>/<1-30>`), `no ip address`, `shutdown` / `no shutdown`, and `default`.
+    - In global config `(config)#`: `ip default-gateway <a.b.c.d>` / `no ip default-gateway` (DHCP Option 3) and `service dhcp` / `no service dhcp`.
+    - Inspection & persistence: `show ip interface brief` (`sh ip int br`), `show ip dhcp binding`, `show interfaces Ethernet0`, `copy running-config startup-config` (or `write memory`), and `reload`.
+    - Defaults are `10.77.0.1 255.255.255.0` (Master) and `10.77.0.2 255.255.255.0` (Slave) with `service dhcp` enabled.
   - **Cisco-style live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
   - **Live `interface dsl 0` line configuration**: `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl sra` / `no dsl sra`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, `default`, and Master-authoritative line profile settings (`dsl phy <dmt|css|digital>` — default `dmt`, no auto-picking; `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>` — rejected on Slave so only real effective settings are accepted).
 
@@ -69,7 +73,7 @@ The original 214-byte telemetry packet is still readable. New firmware appends 1
 Each Pico enumerates as a composite **CDC-ACM + CDC-NCM** USB device (no host companion app required):
 - **CDC 0 (`"SPLDSL CLI"`)**: Cisco IOS-like serial console (`screen`/`picocom` stays usable while Ethernet traffic flows).
 - **CDC-NCM (`"SPLDSL Ethernet"`)**: Standard L2 Ethernet interface (1500-byte MTU / 1514-byte Ethernet II frames) bridged over the copper DSL link (`MacFrameType::EthData` with fragmentation and stop-and-wait ARQ). Any IP traffic (ping, SSH, HTTP, TCP/UDP, custom apps) works directly over the OS network interface.
-- **Built-in DHCPv4 Server**: Each Pico assigns its configured IPv4 address (default `10.77.0.1/24` on Master, `10.77.0.2/24` on Slave) and netmask/gateway to the attached computer, while filtering remote DHCP server replies (`UDP 67 → 68`) so both ends remain independently configured. Disable with `no ip dhcp` under `interface dsl 0` to use static host IPs or bridge DHCP across the wire.
+- **Built-in DHCPv4 Server**: Each Pico assigns its configured IPv4 address (default `10.77.0.1/24` on Master, `10.77.0.2/24` on Slave) and netmask/gateway to the attached computer, while filtering remote DHCP server replies (`UDP 67 → 68`) so both ends remain independently configured. Disable with `no service dhcp` in global configuration mode to use static host IPs or bridge DHCP across the wire.
 
 ## Tests
 

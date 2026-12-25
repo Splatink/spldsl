@@ -804,40 +804,102 @@ void test_ip_config_and_usb_net_cli() {
 
     hm.clear_out();
     feed_str(master, "conf t\r", t);
-    feed_str(master, "int dsl 0\r", t);
+    // `ip` commands are rejected under `interface DSL0`
+    feed_str(master, "int DSL0\r", t);
     feed_str(master, "ip address 192.168.50.10/24\r", t);
+    assert(hm.out.find("Invalid input") != std::string::npos);
+    assert(master.net_config().ip_addr == 0x0A4D0001u);
+
+    // `dsl` commands are rejected under `interface Ethernet0`
+    hm.clear_out();
+    feed_str(master, "exit\r", t);
+    feed_str(master, "int e0\r", t);
+    feed_str(master, "dsl role slave\r", t);
+    assert(hm.out.find("Invalid input") != std::string::npos);
+    assert(master.dsl_config().role == NodeRole::Master);
+
+    // Valid IP configuration and shutdown/no shutdown under `interface Ethernet0`
+    hm.clear_out();
+    feed_str(master, "ip address 192.168.50.10 255.255.255.0\r", t);
     assert(master.net_config().ip_addr == 0xC0A8320Au);
     assert(master.net_config().netmask == 0xFFFFFF00u);
     assert(net_cb_count == 1 && last_net_cfg.ip_addr == 0xC0A8320Au);
 
+    feed_str(master, "shutdown\r", t);
+    assert(!master.net_config().admin_up);
+    feed_str(master, "no shutdown\r", t);
+    assert(master.net_config().admin_up);
+
+    // Non-IOS `ip gateway` / `ip dhcp` rejected in interface mode
+    hm.clear_out();
     feed_str(master, "ip gateway 192.168.50.1\r", t);
+    assert(hm.out.find("Usage: ip address") != std::string::npos);
+
+    // Authentic global config: `ip default-gateway` and `[no] service dhcp`
+    feed_str(master, "exit\r", t);
+    feed_str(master, "ip default-gateway 192.168.50.1\r", t);
     assert(master.net_config().gateway == 0xC0A83201u);
 
-    feed_str(master, "no ip dhcp\r", t);
+    feed_str(master, "no service dhcp\r", t);
     assert(!master.net_config().dhcp_enabled);
-    feed_str(master, "ip dhcp\r", t);
+    feed_str(master, "service dhcp\r", t);
     assert(master.net_config().dhcp_enabled);
 
     // Invalid netmask rejected without mutating state
+    feed_str(master, "int Ethernet0\r", t);
     hm.clear_out();
     feed_str(master, "ip address 192.168.50.99 255.0.255.0\r", t);
     assert(hm.out.find("Invalid") != std::string::npos);
     assert(master.net_config().ip_addr == 0xC0A8320Au);
 
-    // running-config shows IP settings
+    // running-config emits authentic pasteable Cisco IOS blocks
     hm.clear_out();
     feed_str(master, "do show running-config brief\r", t);
+    assert(hm.out.find("interface DSL0") != std::string::npos);
+    assert(hm.out.find("interface Ethernet0") != std::string::npos);
     assert(hm.out.find("ip address 192.168.50.10 255.255.255.0") != std::string::npos);
-    assert(hm.out.find("ip gateway 192.168.50.1") != std::string::npos);
+    assert(hm.out.find("ip default-gateway 192.168.50.1") != std::string::npos);
 
-    // show interfaces displays USB Ethernet MAC, IP, DHCP lease & counters
+    // `show ip interface brief`, `show ip dhcp binding`, `show interfaces Ethernet0`, `show interfaces DSL0`
     feed_str(master, "end\r", t);
     hm.clear_out();
-    feed_str(master, "show interfaces\r", t);
-    assert(hm.out.find("02:53:50:AA:BB:CC") != std::string::npos);
+    feed_str(master, "sh ip int br\r", t);
+    assert(hm.out.find("DSL0") != std::string::npos);
+    assert(hm.out.find("Ethernet0") != std::string::npos);
     assert(hm.out.find("192.168.50.10") != std::string::npos);
-    assert(hm.out.find("leased") != std::string::npos);
-    assert(hm.out.find("12 (1200 B) / 34 (5600 B)") != std::string::npos);
+
+    hm.clear_out();
+    feed_str(master, "sh ip dhcp bind\r", t);
+    assert(hm.out.find("192.168.50.10") != std::string::npos);
+    assert(hm.out.find("Automatic") != std::string::npos);
+
+    hm.clear_out();
+    feed_str(master, "show interfaces Ethernet0\r", t);
+    assert(hm.out.find("Ethernet0 is up, line protocol is up") != std::string::npos);
+    assert(hm.out.find("dsl 0 is") == std::string::npos);
+    assert(hm.out.find("0253.50aa.bbcc") != std::string::npos);
+    assert(hm.out.find("192.168.50.10/24") != std::string::npos);
+    assert(hm.out.find("34 packets input, 5600 bytes") != std::string::npos);
+    assert(hm.out.find("12 packets output, 1200 bytes, 1 drops") != std::string::npos);
+
+    hm.clear_out();
+    feed_str(master, "show interfaces DSL0\r", t);
+    assert(hm.out.find("dsl 0 is") != std::string::npos);
+    assert(hm.out.find("Ethernet0 is") == std::string::npos);
+
+    // `copy running-config startup-config` persists cleanly
+    bool copied = false;
+    ConfigStoreOps ops{};
+    ops.user = &copied;
+    ops.save = [](const PersistedConfig& cfg, void* u) {
+        if (!cfg.is_valid() || cfg.ip_addr != 0xC0A8320Au) return false;
+        *static_cast<bool*>(u) = true;
+        return true;
+    };
+    master.set_config_store(ops);
+    hm.clear_out();
+    feed_str(master, "copy running-config startup-config\r", t);
+    assert(copied && hm.out.find("[OK]") != std::string::npos);
 
     // PersistedConfig round-trip includes IPv4, mask, gateway & DHCP flag
     PersistedConfig saved = PersistedConfig::from_state("TEST-NODE", master.dsl_config(), master.net_config());

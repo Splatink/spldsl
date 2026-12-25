@@ -13,12 +13,14 @@ struct NetConfig {
     uint32_t netmask = 0xFFFFFF00u;
     uint32_t gateway = 0; // 0 = omitted from DHCP Option 3
     bool dhcp_enabled = true;
+    bool admin_up = true;
 
     static NetConfig default_for_role(NodeRole role) {
         NetConfig cfg;
         cfg.netmask = 0xFFFFFF00u; // /24
         cfg.gateway = 0;
         cfg.dhcp_enabled = true;
+        cfg.admin_up = true;
         cfg.ip_addr = (role == NodeRole::Slave) ? 0x0A4D0002u : 0x0A4D0001u; // 10.77.0.2 / 10.77.0.1
         return cfg;
     }
@@ -27,7 +29,8 @@ struct NetConfig {
         return ip_addr == other.ip_addr &&
                netmask == other.netmask &&
                gateway == other.gateway &&
-               dhcp_enabled == other.dhcp_enabled;
+               dhcp_enabled == other.dhcp_enabled &&
+               admin_up == other.admin_up;
     }
 
     bool operator!=(const NetConfig& other) const {
@@ -43,6 +46,9 @@ bool parse_cidr_prefix(const char* str, uint32_t& out_mask);
 
 // Return true if mask is a valid contiguous subnet mask with at least 2 host bits (/1../30).
 bool is_valid_netmask(uint32_t mask);
+
+// Count leading 1-bits in a contiguous subnet mask (e.g. 0xFFFFFF00 -> 24).
+uint8_t netmask_to_prefix_len(uint32_t mask);
 
 // Format host-byte-order IPv4 address as dotted-quad string.
 void format_ipv4(uint32_t ip, char* out, size_t out_len);

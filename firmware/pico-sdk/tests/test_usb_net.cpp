@@ -185,6 +185,17 @@ void test_dhcp_handshake_and_filtering() {
            UsbNetEngine::RxAction::ForwardToDsl);
     assert(eng.should_forward_dsl_rx(reply, rlen));
 
+    // When Ethernet0 is administratively shut down, drop both directions and clear lease.
+    cfg.dhcp_enabled = true;
+    cfg.admin_up = false;
+    eng.set_config(cfg);
+    assert(!eng.lease_active());
+    assert(eng.handle_usb_rx(arp, sizeof(arp), reply, sizeof(reply), rlen) ==
+           UsbNetEngine::RxAction::Drop);
+    assert(!eng.should_forward_dsl_rx(arp, sizeof(arp)));
+    assert(netmask_to_prefix_len(0xFFFFFF00u) == 24);
+    assert(netmask_to_prefix_len(0xFFFFFFFCu) == 30);
+
     std::printf("  [PASS] DHCPv4 server handshake, NAK, gateway, RELEASE & bridge filter\n");
 }
 

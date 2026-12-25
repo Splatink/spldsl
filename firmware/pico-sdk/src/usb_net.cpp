@@ -161,6 +161,15 @@ bool is_valid_netmask(uint32_t mask) {
     return (inv & (inv + 1u)) == 0u;
 }
 
+uint8_t netmask_to_prefix_len(uint32_t mask) {
+    uint8_t bits = 0;
+    while (mask & 0x80000000u) {
+        ++bits;
+        mask <<= 1;
+    }
+    return bits;
+}
+
 void format_ipv4(uint32_t ip, char* out, size_t out_len) {
     if (!out || out_len == 0) return;
     std::snprintf(out, out_len, "%u.%u.%u.%u",
@@ -184,7 +193,8 @@ uint32_t dhcp_server_ip(uint32_t client_ip, uint32_t netmask) {
 }
 
 void UsbNetEngine::set_config(const NetConfig& cfg) {
-    if (cfg.ip_addr != cfg_.ip_addr || cfg.netmask != cfg_.netmask || !cfg.dhcp_enabled) {
+    if (cfg.ip_addr != cfg_.ip_addr || cfg.netmask != cfg_.netmask ||
+        !cfg.dhcp_enabled || !cfg.admin_up) {
         lease_active_ = false;
         leased_ip_ = 0;
         std::memset(leased_mac_, 0, sizeof(leased_mac_));
@@ -201,7 +211,7 @@ UsbNetEngine::RxAction UsbNetEngine::handle_usb_rx(const uint8_t* frame, size_t 
                                                    uint8_t* reply_buf, size_t reply_cap,
                                                    size_t& reply_len) {
     reply_len = 0;
-    if (!frame || len < kEthHdrLen) return RxAction::Drop;
+    if (!frame || len < kEthHdrLen || !cfg_.admin_up) return RxAction::Drop;
 
     if (!cfg_.dhcp_enabled || cfg_.ip_addr == 0 || !is_valid_netmask(cfg_.netmask)) {
         return RxAction::ForwardToDsl;
@@ -406,6 +416,7 @@ UsbNetEngine::RxAction UsbNetEngine::handle_usb_rx(const uint8_t* frame, size_t 
 }
 
 bool UsbNetEngine::should_forward_dsl_rx(const uint8_t* frame, size_t len) const {
+    if (!cfg_.admin_up) return false;
     if (!cfg_.dhcp_enabled) return true;
     size_t ip_off = 0, ihl = 0, udp_off = 0, payload_off = 0, payload_len = 0;
     uint16_t src_port = 0, dst_port = 0;

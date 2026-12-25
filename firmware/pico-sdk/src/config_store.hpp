@@ -10,7 +10,7 @@ namespace spldsl {
 
 struct PersistedConfig {
     static constexpr uint32_t kMagic = 0x53504C43u; // "SPLC"
-    static constexpr uint16_t kVersion = 3;
+    static constexpr uint16_t kVersion = 4;
     static constexpr size_t kHostnameBytes = 25;
 
     uint32_t magic = kMagic;
@@ -24,7 +24,7 @@ struct PersistedConfig {
     uint8_t sra_enabled = 1;
     uint8_t phy_mode = static_cast<uint8_t>(PhyMode::Dmt);
     uint8_t dhcp_enabled = 1;
-    uint8_t pad = 0;
+    uint8_t eth_admin_up = 1;
     uint32_t tone_mask = kDefaultToneMask;
     uint32_t tdd_slot_us = 120000;
     uint32_t stats_interval_us = 250000;
@@ -48,7 +48,6 @@ struct PersistedConfig {
         magic = kMagic;
         version = kVersion;
         reserved = 0;
-        pad = 0;
         hostname[kHostnameBytes - 1] = '\0';
         crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
     }
@@ -88,6 +87,7 @@ struct PersistedConfig {
         nc.netmask = (netmask != 0) ? netmask : 0xFFFFFF00u;
         nc.gateway = gateway;
         nc.dhcp_enabled = (dhcp_enabled != 0);
+        nc.admin_up = (eth_admin_up != 0);
         return nc;
     }
 
@@ -105,7 +105,7 @@ struct PersistedConfig {
         out.sra_enabled = cfg.sra_enabled ? 1 : 0;
         out.phy_mode = static_cast<uint8_t>(cfg.phy_mode);
         out.dhcp_enabled = net_cfg.dhcp_enabled ? 1 : 0;
-        out.pad = 0;
+        out.eth_admin_up = net_cfg.admin_up ? 1 : 0;
         out.tone_mask = cfg.tone_mask & kDefaultToneMask;
         out.tdd_slot_us = cfg.tdd_slot_us;
         out.stats_interval_us = cfg.stats_interval_us;

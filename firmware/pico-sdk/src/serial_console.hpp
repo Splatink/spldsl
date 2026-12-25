@@ -40,9 +40,10 @@ struct SpeedTestSample {
 class SerialConsole {
 public:
     enum class CliMode : uint8_t {
-        Exec = 0,       // hostname#
-        Config = 1,     // hostname(config)#
-        ConfigIf = 2,   // hostname(config-if)#
+        Exec = 0,        // hostname#
+        Config = 1,      // hostname(config)#
+        ConfigIf = 2,    // hostname(config-if)#  (dsl 0)
+        ConfigIfEth = 3, // hostname(config-if)#  (ethernet 0)
     };
 
     enum class MonitorView : uint8_t {
@@ -188,7 +189,7 @@ private:
     void cli_redraw_line();
     void cli_execute_line(const char* line, uint64_t now_us);
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
-    void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, bool iface_mode);
+    void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, CliMode mode);
     void cli_print_config_block(const char* host, const ModemConfig& cfg,
                                 const NetConfig& net_cfg, bool brief);
     void cli_execute_dial(const char* const* toks, size_t ntoks, uint64_t now_us);
