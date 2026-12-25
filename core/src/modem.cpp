@@ -1,4 +1,5 @@
 #include "spldsl/modem.hpp"
+#include "spldsl/phy_css.hpp"
 #include "spldsl/phy_dmt.hpp"
 
 #include <algorithm>
@@ -18,7 +19,8 @@ void Modem::set_config(const ModemConfig& cfg) {
                        (cfg.admin_up != mac_.config().admin_up) ||
                        (cfg.snr_margin_db != mac_.config().snr_margin_db) ||
                        (cfg.max_mod_bits != mac_.config().max_mod_bits) ||
-                       (cfg.tone_mask != mac_.config().tone_mask);
+                       (cfg.tone_mask != mac_.config().tone_mask) ||
+                       (cfg.phy_policy != mac_.config().phy_policy);
     mac_.set_config(cfg);
     if (needs_reset) {
         stats_.rx_bitrate_bps = 0;
@@ -91,6 +93,9 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
                     uint16_t st_ms = static_cast<uint16_t>(data[13]) | (static_cast<uint16_t>(data[14]) << 8);
                     cfg.tdd_slot_us = static_cast<uint32_t>(std::clamp<uint16_t>(tdd_ms, 50, 500)) * 1000u;
                     cfg.stats_interval_us = static_cast<uint32_t>(std::clamp<uint16_t>(st_ms, 100, 2000)) * 1000u;
+                    if (len >= 16 && data[15] <= static_cast<uint8_t>(PhyPolicy::CssOnly)) {
+                        cfg.phy_policy = static_cast<PhyPolicy>(data[15]);
+                    }
                     set_config(cfg);
                 } else {
                     if (data[2] == 1 || data[2] == 2) {
@@ -129,6 +134,7 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
 
 void Modem::sync_stats_from_mac() {
     stats_.link_state = mac_.link_state();
+    stats_.phy_mode = mac_.phy_mode();
     stats_.tx_frames_total = mac_.tx_frames_total();
     stats_.rx_frames_total = mac_.rx_frames_total();
     stats_.crc_errors_total = mac_.crc_errors_total();
@@ -140,6 +146,16 @@ void Modem::sync_stats_from_mac() {
         stats_.active_tones = 0;
         stats_.max_mod_bits = 0;
         stats_.rtt_ms = 0;
+        std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
+        std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
+        return;
+    }
+
+    if (stats_.phy_mode == PhyMode::Css) {
+        stats_.active_tones = 0;
+        stats_.max_mod_bits = 0;
+        stats_.tx_bitrate_bps = PhyCss::kRawBitrateBps;
+        stats_.rx_bitrate_bps = PhyCss::kRawBitrateBps;
         std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
         std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
         return;
@@ -176,8 +192,14 @@ size_t Modem::transmit_burst() {
     size_t frame_len = mac_.build_tx_frame(now_us, use_bitload,
                                            phy_ws_.tx.mac_frame, sizeof(phy_ws_.tx.mac_frame));
 
-    size_t sent_samples = PhyDmt::modulate_and_transmit(
-        phy_ws_.tx.mac_frame, frame_len, mac_.tx_bits_per_tone(), use_bitload, line_hal_, phy_ws_);
+    size_t sent_samples = 0;
+    if (mac_.phy_mode() == PhyMode::Css) {
+        sent_samples = PhyCss::modulate_and_transmit(
+            phy_ws_.tx.mac_frame, frame_len, line_hal_, phy_ws_);
+    } else {
+        sent_samples = PhyDmt::modulate_and_transmit(
+            phy_ws_.tx.mac_frame, frame_len, mac_.tx_bits_per_tone(), use_bitload, line_hal_, phy_ws_);
+    }
     line_hal_.set_line_high_z();
 
     last_tx_us_ = clock_hal_.now_us();
@@ -205,7 +227,12 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
             sum_abs_diff += static_cast<uint32_t>(d < 0 ? -d : d);
         }
     }
-    if (static_cast<uint32_t>(max_v - min_v) < 100u || sum_abs_diff < (count - 1) * 4u) {
+    const bool css_possible = (mac_.phy_mode() == PhyMode::Css) ||
+                              (mac_.link_state() != LinkState::Showtime &&
+                               mac_.config().phy_policy != PhyPolicy::DmtOnly);
+    const uint32_t min_vpp = css_possible ? 32u : 100u;
+    const uint32_t min_slope = css_possible ? 2u : 4u;
+    if (static_cast<uint32_t>(max_v - min_v) < min_vpp || sum_abs_diff < (count - 1) * min_slope) {
         publish_stats_if_due(now_us);
         return false;
     }
@@ -238,24 +265,108 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
         compute_spectrum_32(spec_win, 64, stats_.spectrum);
     }
 
-    // 5. Demodulate DMT / OFDM burst in fixed-point Q12 using our negotiated RX bit-loading table.
+    // 5. Demodulate burst in fixed-point Q12 using active PHY (with Slave Auto DMT/CSS detection).
     uint64_t demod_t0 = clock_hal_.now_us();
-    DmtRxView res = PhyDmt::demodulate_q12(rx_q12_buf_.data(), count,
-                                           mac_.rx_bits_per_tone(), phy_ws_,
-                                           line_hal_.max_sync_offset());
+    const bool is_master = (mac_.config().role != NodeRole::Slave);
+    const PhyPolicy policy = mac_.config().phy_policy;
+    const PhyMode cur_phy = mac_.phy_mode();
+
+    bool rx_valid = false;
+    PhyMode rx_phy = cur_phy;
+    uint8_t fail_stage = 0;
+    const uint8_t* rx_payload = nullptr;
+    size_t rx_payload_len = 0;
+    float rx_snr_db = 0.0f;
+    float rx_atten_db = 0.0f;
+    float rx_noise_mv = 0.0f;
+    float rx_drift_ppm = 0.0f;
+    uint32_t rx_fec_corr = 0;
+    float rx_snr_per_tone[kDmtNumTones] = {};
+    uint8_t rx_snr_per_tone_q2[kDmtNumTones] = {};
+    const float* snr_tone_ptr = nullptr;
+
+    auto try_dmt = [&]() {
+        DmtRxView res = PhyDmt::demodulate_q12(rx_q12_buf_.data(), count,
+                                               mac_.rx_bits_per_tone(), phy_ws_,
+                                               line_hal_.max_sync_offset());
+        if (res.valid) {
+            rx_valid = true;
+            rx_phy = PhyMode::Dmt;
+            rx_payload = res.payload;
+            rx_payload_len = res.payload_len;
+            rx_snr_db = res.snr_db;
+            rx_atten_db = res.attenuation_db;
+            rx_noise_mv = res.preamble_noise_mv;
+            rx_drift_ppm = res.clock_drift_ppm;
+            rx_fec_corr = res.fec_corrected;
+            std::memcpy(rx_snr_per_tone, res.snr_per_tone_db, sizeof(rx_snr_per_tone));
+            std::memcpy(rx_snr_per_tone_q2, res.snr_per_tone_q2, sizeof(rx_snr_per_tone_q2));
+            snr_tone_ptr = rx_snr_per_tone;
+            return true;
+        }
+        fail_stage = res.fail_stage;
+        return false;
+    };
+
+    auto try_css = [&]() {
+        CssRxView res = PhyCss::demodulate_q12(rx_q12_buf_.data(), count,
+                                               phy_ws_, line_hal_.max_sync_offset());
+        if (res.valid) {
+            rx_valid = true;
+            rx_phy = PhyMode::Css;
+            rx_payload = res.payload;
+            rx_payload_len = res.payload_len;
+            rx_snr_db = res.snr_db;
+            rx_atten_db = res.attenuation_db;
+            rx_noise_mv = res.preamble_noise_mv;
+            rx_drift_ppm = 0.0f;
+            rx_fec_corr = res.fec_corrected;
+            snr_tone_ptr = nullptr;
+            return true;
+        }
+        fail_stage = res.fail_stage;
+        return false;
+    };
+
+    if (cur_phy == PhyMode::Css) {
+        if (!try_css() && !is_master && policy == PhyPolicy::Auto) {
+            // Slave auto-detects if Master switched back to DMT (e.g., new Dial).
+            if (try_dmt()) {
+                bool is_dial = (rx_payload_len >= 1 && (rx_payload[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::Dial));
+                if (mac_.link_state() != LinkState::Idle && mac_.link_state() != LinkState::Dialing && !is_dial) {
+                    rx_valid = false;
+                }
+            }
+        }
+    } else {
+        if (!try_dmt() && !is_master && policy == PhyPolicy::Auto) {
+            // Slave auto-detects if Master fell back to CSS (e.g., CSS Dial).
+            if (try_css()) {
+                bool is_dial = (rx_payload_len >= 1 && (rx_payload[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::Dial));
+                if (mac_.link_state() != LinkState::Idle && mac_.link_state() != LinkState::Dialing && !is_dial) {
+                    rx_valid = false;
+                }
+            }
+        }
+    }
+
     last_demod_us_ = static_cast<uint32_t>(clock_hal_.now_us() - demod_t0);
 
-    if (!res.valid) {
-        if (res.fail_stage < 7) ++fail_stages_[res.fail_stage];
+    if (!rx_valid) {
+        if (fail_stage < 7) ++fail_stages_[fail_stage];
         mac_.on_rx_failure(now_us);
         sync_stats_from_mac();
         publish_stats_if_due(now_us);
         return false;
     }
 
+    if (!is_master && rx_phy != mac_.phy_mode()) {
+        mac_.set_phy_mode(rx_phy);
+    }
+
     // 6. Deliver valid MAC frame & forward decoded Text / ACK / Voice to BLE (zero heap alloc).
     bool accepted = mac_.on_rx_frame(
-        res.payload, res.payload_len, res.snr_per_tone_db, now_us,
+        rx_payload, rx_payload_len, snr_tone_ptr, now_us,
         [this](uint16_t seq, const uint8_t* txt, size_t tlen) {
             size_t n = make_ble_text_packet(seq, txt, tlen, host_pkt_buf_, sizeof(host_pkt_buf_));
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
@@ -269,12 +380,16 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         });
 
-    stats_.snr_db = res.snr_db;
-    stats_.attenuation_db = res.attenuation_db;
-    stats_.preamble_noise_mv = res.preamble_noise_mv;
-    stats_.clock_drift_ppm = res.clock_drift_ppm;
-    stats_.fec_corrected_total += res.fec_corrected;
-    std::memcpy(stats_.snr_per_tone, res.snr_per_tone_q2, kDmtNumTones);
+    stats_.snr_db = rx_snr_db;
+    stats_.attenuation_db = rx_atten_db;
+    stats_.preamble_noise_mv = rx_noise_mv;
+    stats_.clock_drift_ppm = rx_drift_ppm;
+    stats_.fec_corrected_total += rx_fec_corr;
+    if (rx_phy == PhyMode::Dmt) {
+        std::memcpy(stats_.snr_per_tone, rx_snr_per_tone_q2, kDmtNumTones);
+    } else {
+        std::memset(stats_.snr_per_tone, 0, kDmtNumTones);
+    }
     sync_stats_from_mac();
 
     publish_stats_if_due(now_us);
@@ -307,7 +422,8 @@ void Modem::tick() {
                 // Space out sounding bursts (~25 ms) so 32 sounding steps span ~1.5 s across many
                 // 50/60 Hz mains cycles & intermittent noise; keep 250 us turnaround in Showtime/verify.
                 awaiting_reply_ = false;
-                uint32_t pace_us = (mac_.link_state() == LinkState::Training &&
+                uint32_t pace_us = (mac_.phy_mode() == PhyMode::Dmt &&
+                                    mac_.link_state() == LinkState::Training &&
                                     mac_.train_step() < MacTdd::kBitloadStep)
                                        ? 25000u
                                        : 250u;
@@ -324,6 +440,9 @@ void Modem::tick() {
             timeout_us = std::max<uint32_t>(200000, timeout_us);
         } else if (mac_.link_state() == LinkState::Training) {
             timeout_us = std::min<uint32_t>(120000, timeout_us);
+        } else if (mac_.phy_mode() == PhyMode::Css) {
+            const uint32_t dyn = 3000u * mac_.rtt_ms() + 25000u;
+            timeout_us = std::max(timeout_us, std::clamp<uint32_t>(dyn, 80000u, 150000u));
         } else {
             // Dynamic Showtime retry timeout (~65..100 ms instead of 180 ms) cuts CRC-loss stalls ~2-3x.
             const uint32_t dyn = 3000u * mac_.rtt_ms() + 25000u;

@@ -21,7 +21,8 @@ struct PersistedConfig {
     uint8_t snr_margin_db = 2;
     uint8_t max_mod_bits = 6;
     uint8_t sra_enabled = 1;
-    uint8_t pad[2] = {};
+    uint8_t phy_policy = static_cast<uint8_t>(PhyPolicy::Auto);
+    uint8_t pad = 0;
     uint32_t tone_mask = kDefaultToneMask;
     uint32_t tdd_slot_us = 120000;
     uint32_t stats_interval_us = 250000;
@@ -42,8 +43,7 @@ struct PersistedConfig {
         magic = kMagic;
         version = kVersion;
         reserved = 0;
-        pad[0] = 0;
-        pad[1] = 0;
+        pad = 0;
         hostname[kHostnameBytes - 1] = '\0';
         crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
     }
@@ -55,6 +55,7 @@ struct PersistedConfig {
         }
         if (snr_margin_db > 12) return false;
         if (max_mod_bits != 1 && max_mod_bits != 2 && max_mod_bits != 4 && max_mod_bits != 6) return false;
+        if (phy_policy > static_cast<uint8_t>(PhyPolicy::CssOnly)) return false;
         if (tdd_slot_us < 50000 || tdd_slot_us > 500000) return false;
         if (stats_interval_us < 100000 || stats_interval_us > 2000000) return false;
         uint32_t expected = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
@@ -68,6 +69,7 @@ struct PersistedConfig {
         cfg.snr_margin_db = snr_margin_db;
         cfg.max_mod_bits = max_mod_bits;
         cfg.sra_enabled = (sra_enabled != 0);
+        cfg.phy_policy = static_cast<PhyPolicy>(phy_policy);
         cfg.tone_mask = tone_mask & kDefaultToneMask;
         cfg.tdd_slot_us = tdd_slot_us;
         cfg.stats_interval_us = stats_interval_us;
@@ -85,6 +87,7 @@ struct PersistedConfig {
         out.snr_margin_db = cfg.snr_margin_db;
         out.max_mod_bits = cfg.max_mod_bits;
         out.sra_enabled = cfg.sra_enabled ? 1 : 0;
+        out.phy_policy = static_cast<uint8_t>(cfg.phy_policy);
         out.tone_mask = cfg.tone_mask & kDefaultToneMask;
         out.tdd_slot_us = cfg.tdd_slot_us;
         out.stats_interval_us = cfg.stats_interval_us;

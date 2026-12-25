@@ -46,7 +46,7 @@ float read_f32(const uint8_t* p) {
 
 size_t serialize_stats(const StatsSnapshot& s, uint8_t* out, size_t max_len) {
     if (!out || max_len < kStatsPacketBytes) return 0;
-    // Fixed header (54 bytes) + 64 scope + 32 snr_per_tone + 32 bits_per_tone + 32 spectrum + 16 ext = 230 bytes.
+    // Fixed header (54 bytes) + 64 scope + 32 snr_per_tone + 32 bits_per_tone + 32 spectrum + 16 ext + 1 phy_mode = 231 bytes.
     size_t off = 0;
     out[off++] = kStatsMagicV2;
     out[off++] = static_cast<uint8_t>(s.link_state);
@@ -77,6 +77,7 @@ size_t serialize_stats(const StatsSnapshot& s, uint8_t* out, size_t max_len) {
     write_f32(out, off, s.preamble_noise_mv);
     write_u32(out, off, s.tx_duration_us);
     write_u32(out, off, s.demod_us);
+    out[off++] = static_cast<uint8_t>(s.phy_mode);
     return off;
 }
 
@@ -126,6 +127,9 @@ bool deserialize_stats(const uint8_t* data, size_t len, StatsSnapshot& out) {
     out.preamble_noise_mv = extended ? read_f32(data + off + 4) : 0;
     out.tx_duration_us = extended ? read_u32(data + off + 8) : 0;
     out.demod_us = extended ? read_u32(data + off + 12) : 0;
+    out.phy_mode = (len >= off + 17 && data[off + 16] == static_cast<uint8_t>(PhyMode::Css))
+                       ? PhyMode::Css
+                       : PhyMode::Dmt;
     return true;
 }
 

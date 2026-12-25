@@ -25,6 +25,7 @@ struct ChannelParams {
     static ChannelParams fence_500m_earth();
     static ChannelParams survival_extreme();
     static ChannelParams harsh_high_rc_long_line();
+    static ChannelParams css_extreme();
 };
 
 class ChannelModel {

@@ -90,6 +90,23 @@ ChannelParams ChannelParams::harsh_high_rc_long_line() {
     return p;
 }
 
+ChannelParams ChannelParams::css_extreme() {
+    // Extreme degraded copper / barbed-wire / wet-earth link where DMT completely fails
+    // (negative in-band SNR, 5 kHz RC cutoff, 0.09x attenuation, heavy AWGN + hum + impulses + echo).
+    ChannelParams p;
+    p.attenuation = 0.09f;
+    p.rc_cutoff_hz = 5000.0f;
+    p.dc_offset_v = 0.90f;
+    p.mains_hum_vpp = 0.55f;
+    p.noise_vrms = 0.045f;
+    p.impulse_prob = 0.002f;
+    p.impulse_amp_v = 0.55f;
+    p.echo_gain = 0.25f;
+    p.echo_delay_samples = 8;
+    p.clock_drift_ppm = 55.0f;
+    return p;
+}
+
 ChannelModel::ChannelModel(const ChannelParams& p, uint32_t seed) : params_(p), rng_(seed) {}
 
 std::vector<uint16_t> ChannelModel::transmit_through_wire(const int16_t* tx_q15, size_t count) {

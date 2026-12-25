@@ -84,6 +84,8 @@ public:
     static constexpr uint8_t kBitloadStep = 32;   // Step 32: exchange negotiated bit-loading tables + margin
     static constexpr uint8_t kVerifySteps = 6;    // Steps 33..38: bit-loaded PRBS verification bursts
     static constexpr uint8_t kTrainingSteps = kSoundingSteps + 1 + kVerifySteps;
+    static constexpr uint8_t kCssTrainingSteps = 2; // Steps 0..1: quick CSS link verification before Showtime
+    static constexpr uint8_t kDialProbesPerMode = 4; // DMT Dial probes before Auto fallback to CSS
     static constexpr uint64_t kSpeedTestDurationUs = 12000000; // 12 s total (6 s TX + 6 s RX)
     static constexpr uint64_t kSpeedTestPhaseUs = 6000000;     // 6 s per direction
 
@@ -118,6 +120,8 @@ public:
     void check_timeout(uint64_t now_us);
 
     LinkState link_state() const { return link_state_; }
+    PhyMode phy_mode() const { return phy_mode_; }
+    void set_phy_mode(PhyMode mode);
     uint8_t session_id() const { return session_id_; }
     uint8_t train_step() const { return train_step_; }
     uint16_t rtt_ms() const { return rtt_ms_; }
@@ -139,7 +143,7 @@ public:
     }
 
 private:
-    void reset_to_dialing();
+    void reset_to_dialing(bool count_dmt_failure = false);
     void accumulate_sounding(const float snr_per_tone_db[kDmtNumTones]);
     void finalize_rx_bit_loading();
     bool propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency);
@@ -149,6 +153,9 @@ private:
     uint8_t peer_max_mod_bits_ = 6;
     uint32_t peer_tone_mask_ = kDefaultToneMask;
     LinkState link_state_ = LinkState::Idle;
+    PhyMode phy_mode_ = PhyMode::Dmt;
+    uint8_t dmt_fail_cycles_ = 0;
+    uint8_t dial_probes_in_mode_ = 0;
     uint8_t session_id_ = 1;
     uint8_t train_step_ = 0;
 

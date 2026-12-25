@@ -485,7 +485,9 @@ void test_slave_profile_honesty_and_flash_persistence() {
     feed_str(master, "int dsl 0\r", t);
     feed_str(master, "dsl max-mod qpsk\r", t);
     feed_str(master, "dsl target-snr-margin 5\r", t);
+    feed_str(master, "dsl phy css\r", t);
     feed_str(master, "end\r", t);
+    assert(master.dsl_config().phy_policy == PhyPolicy::CssOnly);
 
     hm.clear_out();
     feed_str(master, "wr mem\r", t);
@@ -497,6 +499,7 @@ void test_slave_profile_honesty_and_flash_persistence() {
     assert(hm.out.find("hostname CO-DSL-1") != std::string::npos);
     assert(hm.out.find("dsl max-modulation qpsk") != std::string::npos);
     assert(hm.out.find("dsl target-snr-margin 5") != std::string::npos);
+    assert(hm.out.find("dsl phy css") != std::string::npos);
 
     // Simulate reboot into fresh SerialConsole loading persisted config
     Harness hm2;
@@ -507,6 +510,23 @@ void test_slave_profile_honesty_and_flash_persistence() {
     assert(std::string(rebooted.hostname()) == "CO-DSL-1");
     assert(rebooted.dsl_config().max_mod_bits == 2);
     assert(rebooted.dsl_config().snr_margin_db == 5);
+    assert(rebooted.dsl_config().phy_policy == PhyPolicy::CssOnly);
+
+    // Verify CSS telemetry rendering in `show interfaces` and `test tones`
+    auto css_snap = snap;
+    css_snap.phy_mode = PhyMode::Css;
+    css_snap.active_tones = 0;
+    css_snap.max_mod_bits = 0;
+    css_snap.tx_bitrate_bps = 7812;
+    css_snap.rx_bitrate_bps = 7812;
+    master.on_stats_update(css_snap, phy, t += 10000);
+    hm.clear_out();
+    feed_str(master, "sh int dsl 0\r", t);
+    assert(hm.out.find("CSS (SF4)") != std::string::npos);
+    assert(hm.out.find("CSS-SF4") != std::string::npos);
+    hm.clear_out();
+    feed_str(master, "test tones\r", t);
+    assert(hm.out.find("CSS-SF4") != std::string::npos);
 
     // Erase startup-config
     hm.clear_out();

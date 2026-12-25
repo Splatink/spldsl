@@ -206,7 +206,7 @@ bool SerialConsole::action_retrain(uint64_t now_us) {
 bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason) {
     uint16_t tdd_ms = static_cast<uint16_t>(std::clamp<uint32_t>(dsl_cfg_.tdd_slot_us / 1000u, 50u, 500u));
     uint16_t st_ms = static_cast<uint16_t>(std::clamp<uint32_t>(dsl_cfg_.stats_interval_us / 1000u, 100u, 2000u));
-    uint8_t pkt[15];
+    uint8_t pkt[16];
     pkt[0] = static_cast<uint8_t>(BleMsgType::Config);
     pkt[1] = 2; // Extended full DSL config update
     pkt[2] = static_cast<uint8_t>(dsl_cfg_.role);
@@ -222,6 +222,7 @@ bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason)
     pkt[12] = static_cast<uint8_t>((tdd_ms >> 8) & 0xFFu);
     pkt[13] = static_cast<uint8_t>(st_ms & 0xFFu);
     pkt[14] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
+    pkt[15] = static_cast<uint8_t>(dsl_cfg_.phy_policy);
     bool ok = tx_fn_ ? tx_fn_(pkt, sizeof(pkt), user_) : false;
     if (ok && log_reason) {
         add_log(now_us, "%s", log_reason);

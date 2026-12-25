@@ -10,6 +10,7 @@
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/dsp_utils.hpp"
 #include "spldsl/fec.hpp"
+#include "spldsl/phy_css.hpp"
 #include "spldsl/phy_dmt.hpp"
 
 using namespace spldsl;
@@ -239,13 +240,16 @@ static void test_ble_stats_roundtrip() {
     s.preamble_noise_mv = 12.5f;
     s.tx_duration_us = 22334;
     s.demod_us = 7123;
+    s.phy_mode = PhyMode::Css;
     auto bytes = serialize_stats(s);
-    CHECK(bytes.size() == 230);
+    CHECK(bytes.size() == 231);
     StatsSnapshot out;
     CHECK(deserialize_stats(bytes.data(), bytes.size(), out));
     CHECK(out.attenuation_db == s.attenuation_db && out.preamble_noise_mv == s.preamble_noise_mv);
     CHECK(out.tx_duration_us == s.tx_duration_us && out.demod_us == s.demod_us);
-    CHECK(deserialize_stats(bytes.data(), 214, out) && out.demod_us == 0);
+    CHECK(out.phy_mode == PhyMode::Css);
+    CHECK(deserialize_stats(bytes.data(), 230, out) && out.phy_mode == PhyMode::Dmt);
+    CHECK(deserialize_stats(bytes.data(), 214, out) && out.demod_us == 0 && out.phy_mode == PhyMode::Dmt);
     CHECK(out.link_state == s.link_state);
     CHECK(out.active_tones == 26);
     CHECK(out.max_mod_bits == 4);
@@ -256,6 +260,81 @@ static void test_ble_stats_roundtrip() {
     CHECK(out.bits_per_tone[5] == 4);
     CHECK(out.spectrum[5] == 201);
     std::cout << "[PASS] BLE StatsSnapshot v2 binary roundtrip (" << bytes.size() << " bytes)\n";
+}
+
+static void test_css_phy_and_cross_rejection() {
+    const std::string msg = "CSS-SF4 wire!!"; // 14 bytes (fits in kMaxPayloadBytes=14)
+    auto css_wave = PhyCss::modulate(reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+    CHECK(!css_wave.empty() && css_wave.size() <= kMaxBurstSamples - 400);
+    CHECK(css_wave.size() == PhyCss::estimate_burst_samples(msg.size()));
+
+    // 1. Clean bench + ±60 ppm clock drift roundtrip.
+    for (float drift : {-60.0f, 0.0f, 60.0f}) {
+        auto p = ChannelParams::bench_10cm();
+        p.clock_drift_ppm = drift;
+        ChannelModel ch(p, 901);
+        auto adc = ch.transmit_through_wire(css_wave.data(), css_wave.size());
+        std::vector<float> rx(adc.size());
+        DcBlocker dc;
+        float dc_mv = 0.0f;
+        dc.process_block(adc.data(), rx.data(), adc.size(), dc_mv);
+        auto res = PhyCss::demodulate(rx.data(), rx.size());
+        if (!res.valid) {
+            std::cerr << "CSS bench drift=" << drift << " fail_stage=" << (int)res.fail_stage
+                      << " snr=" << res.snr_db << "\n";
+        }
+        CHECK(res.valid);
+        CHECK(res.payload.size() == msg.size());
+        CHECK(std::memcmp(res.payload.data(), msg.data(), msg.size()) == 0);
+    }
+
+    // 2. Extreme channel where DMT fails -> CSS decodes cleanly!
+    {
+        uint8_t robust[kDmtNumTones];
+        PhyDmt::make_robust_profile(robust);
+        auto dmt_wave = PhyDmt::modulate(reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), robust, false);
+
+        ChannelModel ch_dmt(ChannelParams::css_extreme(), 902);
+        auto dmt_adc = ch_dmt.transmit_through_wire(dmt_wave.data(), dmt_wave.size());
+        std::vector<float> dmt_rx(dmt_adc.size());
+        DcBlocker dc;
+        float dc_mv = 0.0f;
+        dc.process_block(dmt_adc.data(), dmt_rx.data(), dmt_adc.size(), dc_mv);
+        auto dmt_res = PhyDmt::demodulate(dmt_rx.data(), dmt_rx.size(), robust);
+        CHECK(!dmt_res.valid); // Confirms DMT fails on css_extreme()!
+
+        ChannelModel ch_css(ChannelParams::css_extreme(), 902);
+        auto css_adc = ch_css.transmit_through_wire(css_wave.data(), css_wave.size());
+        std::vector<float> css_rx(css_adc.size());
+        dc.reset();
+        dc.process_block(css_adc.data(), css_rx.data(), css_adc.size(), dc_mv);
+        auto css_res = PhyCss::demodulate(css_rx.data(), css_rx.size());
+        if (!css_res.valid) {
+            std::cerr << "CSS extreme failed at stage=" << (int)css_res.fail_stage
+                      << " snr=" << css_res.snr_db << "\n";
+        }
+        CHECK(css_res.valid);
+        CHECK(css_res.payload.size() == msg.size());
+        CHECK(std::memcmp(css_res.payload.data(), msg.data(), msg.size()) == 0);
+        std::cout << "[PASS] CSS css_extreme (SNR=" << css_res.snr_db
+                  << " dB, raw=" << PhyCss::kRawBitrateBps
+                  << " bps, FEC=" << css_res.fec_corrected << ", DMT rejected as expected)\n";
+    }
+
+    // 3. Cross-rejection: DMT rejects CSS waveform, CSS rejects DMT waveform.
+    {
+        uint8_t robust[kDmtNumTones];
+        PhyDmt::make_robust_profile(robust);
+        auto dmt_wave = PhyDmt::modulate(reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), robust, false);
+
+        std::vector<float> css_f(css_wave.size()), dmt_f(dmt_wave.size());
+        for (size_t i = 0; i < css_wave.size(); ++i) css_f[i] = static_cast<float>(css_wave[i]) / 32768.0f;
+        for (size_t i = 0; i < dmt_wave.size(); ++i) dmt_f[i] = static_cast<float>(dmt_wave[i]) / 32768.0f;
+
+        CHECK(!PhyDmt::demodulate(css_f.data(), css_f.size(), robust).valid);
+        CHECK(!PhyCss::demodulate(dmt_f.data(), dmt_f.size()).valid);
+        std::cout << "[PASS] DMT <-> CSS waveform cross-rejection verified\n";
+    }
 }
 
 int main() {
@@ -280,6 +359,7 @@ int main() {
                      "High-RC long-line reach verified!", 1);
     test_triggered_capture_and_drift();
     test_path_loss();
+    test_css_phy_and_cross_rejection();
     test_ble_stats_roundtrip();
     std::cout << "All DMT PHY & DSP unit tests passed!\n";
     return 0;

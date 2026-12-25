@@ -13,8 +13,8 @@ constexpr const char* kBleCharTxUuid      = "7e570002-5b1d-4d51-a100-00000000000
 constexpr const char* kBleCharRxUuid      = "7e570003-5b1d-4d51-a100-000000000001";
 constexpr const char* kBleCharStatsUuid   = "7e570004-5b1d-4d51-a100-000000000001";
 
-constexpr uint8_t kStatsMagicV2 = 0xA6; // Mini-ADSL DMT telemetry format (214-byte base + 16-byte extension)
-constexpr size_t kStatsPacketBytes = 230;
+constexpr uint8_t kStatsMagicV2 = 0xA6; // Mini-ADSL DMT/CSS telemetry format (214B base + 16B ext + 1B phy_mode)
+constexpr size_t kStatsPacketBytes = 231;
 constexpr size_t kSpeedTestPacketBytes = 21;
 
 enum class BleMsgType : uint8_t {
@@ -37,6 +37,7 @@ enum class SpeedTestState : uint8_t {
 
 struct StatsSnapshot {
     LinkState link_state = LinkState::Idle;
+    PhyMode phy_mode = PhyMode::Dmt; // Active PHY (DMT or CSS fallback)
     uint8_t active_tones = 0;       // Number of active loaded data tones (0..26)
     uint8_t max_mod_bits = 0;       // Max constellation order loaded (0, 1=BPSK, 2=QPSK, 4=16-QAM)
     uint32_t tx_bitrate_bps = 0;

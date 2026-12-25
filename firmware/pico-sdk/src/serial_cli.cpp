@@ -74,6 +74,7 @@ constexpr CmdHelp kConfigIfNoDslCmds[] = {
 
 constexpr CmdHelp kDslSubCmds[] = {
     {"max-modulation",    "Cap max constellation per tone (bpsk|qpsk|16qam|64qam)"},
+    {"phy",               "Set PHY policy (auto|dmt|css — auto falls back to CSS)"},
     {"role",              "Set node role (master|slave)"},
     {"sra",               "Enable Showtime Seamless Rate Adaptation (bit-swap)"},
     {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
@@ -232,6 +233,19 @@ const char* mod_cli_name(uint8_t max_bits) {
         case 6: return "64qam";
         default: return "64qam";
     }
+}
+
+const char* phy_policy_name(PhyPolicy p) {
+    switch (p) {
+        case PhyPolicy::Auto: return "auto";
+        case PhyPolicy::DmtOnly: return "dmt";
+        case PhyPolicy::CssOnly: return "css";
+        default: return "auto";
+    }
+}
+
+const char* phy_mode_name(PhyMode m) {
+    return (m == PhyMode::Css) ? "CSS (SF4)" : "DMT";
 }
 
 void fmt1(char* out, size_t n, float v) {
@@ -1136,6 +1150,24 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             write_fmt("Max modulation capped at %s (retraining).\r\n", modulation_name(bits));
             return;
         }
+        if (std::strcmp(sub, "phy") == 0) {
+            if (ntoks < 3) {
+                write_str("% Usage: dsl phy <auto|dmt|css>\r\n");
+                return;
+            }
+            PhyPolicy pol = PhyPolicy::Auto;
+            if (iprefix(toks[2], "auto")) pol = PhyPolicy::Auto;
+            else if (iprefix(toks[2], "dmt")) pol = PhyPolicy::DmtOnly;
+            else if (iprefix(toks[2], "css")) pol = PhyPolicy::CssOnly;
+            else {
+                write_str("% Usage: dsl phy <auto|dmt|css>\r\n");
+                return;
+            }
+            dsl_cfg_.phy_policy = pol;
+            action_apply_config(now_us, "PHY policy updated");
+            write_fmt("DSL PHY policy set to %s (retraining).\r\n", phy_policy_name(pol));
+            return;
+        }
         if (std::strcmp(sub, "sra") == 0) {
             if (ntoks >= 3) {
                 write_str("% Usage: dsl sra (use 'no dsl sra' to disable)\r\n");
@@ -1263,12 +1295,13 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       modulation_name(raw_stats_.max_mod_bits));
             return;
         }
-        write_fmt("SPLDSL Mini-ADSL (TDD-DMT / OFDM) Firmware\r\n"
+        write_fmt("SPLDSL Mini-ADSL (TDD-DMT / OFDM + CSS Fallback) Firmware\r\n"
                   "  Hostname     : %s (default: %s)\r\n"
                   "  Node Role    : %s\r\n"
                   "  Uptime       : %s\r\n"
-                  "  Baseband PHY : 250 kHz, 64-pt Q15 FFT, 12-sample CP, 26 data tones + 2 pilots\r\n"
-                  "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM, K=5 Soft Viterbi FEC\r\n"
+                  "  Primary PHY  : DMT 250 kHz, 64-pt Q15 FFT, 12-sample CP, 26 data tones + 2 pilots\r\n"
+                  "  Fallback PHY : Chirp Spread Spectrum (SF4, 31.25 kHz, 16-ary orthogonal chirps)\r\n"
+                  "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM / CSS-SF4, K=5 Soft Viterbi FEC\r\n"
                   "  Console      : USB CDC (Cisco IOS-like CLI)\r\n",
                   hostname_, default_node_name_, role_name(dsl_cfg_.role), up);
         return;
@@ -1301,11 +1334,14 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             fmt1(atten, sizeof(atten), s.attenuation_db);
             const char* admin_s = !dsl_cfg_.admin_up ? "admin-down" : (linked ? "up" : "down");
             const char* proto_s = !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle);
-            write_str("Interface  Role    Status      Protocol  TX-Rate   RX-Rate   SNR     Atten   Tones\r\n");
-            write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %2u/26\r\n",
+            const bool is_css = has_stats_ && raw_stats_.phy_mode == PhyMode::Css;
+            char tones_col[12];
+            if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
+            else std::snprintf(tones_col, sizeof(tones_col), "%2u/26", static_cast<unsigned>(raw_stats_.active_tones));
+            write_str("Interface  Role    Status      Protocol  TX-Rate   RX-Rate   SNR     Atten   Mode\r\n");
+            write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
                       "dsl 0", role_name(dsl_cfg_.role), admin_s, proto_s,
-                      tx_k, rx_k, snr, atten,
-                      static_cast<unsigned>(raw_stats_.active_tones));
+                      tx_k, rx_k, snr, atten, tones_col);
             return;
         }
 
@@ -1361,12 +1397,15 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         fmt2(pay_s, sizeof(pay_s), ptx + prx);
 
         const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
-        write_fmt("dsl 0 is %s, line protocol is %s (%s)\r\n",
+        const bool is_css = has_stats_ && raw_stats_.phy_mode == PhyMode::Css;
+        write_fmt("dsl 0 is %s, line protocol is %s (%s, PHY: %s)\r\n",
                   !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
                   !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
-                  role_name(dsl_cfg_.role));
-        write_fmt("  Line profile%s: margin=%udB max-mod=%s SRA=%s tones=%u/26 tdd=%lums\r\n",
+                  role_name(dsl_cfg_.role),
+                  phy_mode_name(has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt));
+        write_fmt("  Line profile%s: phy=%s margin=%udB max-mod=%s SRA=%s tones=%u/26 tdd=%lums\r\n",
                   dsl_cfg_.role == NodeRole::Slave ? " (from Master)" : "",
+                  phy_policy_name(dsl_cfg_.phy_policy),
                   static_cast<unsigned>(eff.snr_margin_db),
                   modulation_name(eff.max_mod_bits),
                   dsl_cfg_.sra_enabled ? "on" : "off",
@@ -1379,11 +1418,12 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "    Quiet floor      : %s dBFS      Signal-to-noise: %s dB\r\n",
                   vpp, bias, rise, drift, atten, pnoise, floor_s, snr);
         write_fmt("  Modulation & timing:\r\n"
-                  "    Data tones       : %u            Max modulation : %s\r\n"
-                  "    Raw TX           : %s kbps      Raw RX         : %s kbps\r\n"
+                  "    Active PHY       : %-12s  Max modulation : %s\r\n"
+                  "    Data tones       : %-12u  Raw TX / RX    : %s / %s kbps\r\n"
                   "    TX duration      : %s ms        RX demod       : %s ms\r\n",
+                  phy_mode_name(has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt),
+                  is_css ? "CSS-SF4" : modulation_name(raw_stats_.max_mod_bits),
                   static_cast<unsigned>(raw_stats_.active_tones),
-                  modulation_name(raw_stats_.max_mod_bits),
                   tx_k, rx_k, tx_d, dmu);
         write_fmt("  Transport:\r\n"
                   "    Payload rate     : %s kbps      Round trip     : %u ms\r\n"
@@ -1657,6 +1697,9 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
     if (!brief || cfg.sra_enabled != def.sra_enabled) {
         write_fmt(" %sdsl sra\r\n", cfg.sra_enabled ? "" : "no ");
     }
+    if (!brief || cfg.phy_policy != def.phy_policy) {
+        write_fmt(" dsl phy %s\r\n", phy_policy_name(cfg.phy_policy));
+    }
     if (!brief || cfg.tdd_slot_us != def.tdd_slot_us) {
         write_fmt(" dsl tdd-timeout %lu\r\n", static_cast<unsigned long>(cfg.tdd_slot_us / 1000u));
     }
@@ -1887,6 +1930,10 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
     if (std::strcmp(sub, "tones") == 0) {
         if (!has_stats_) {
             write_str("DMT Tone Qualification Test: FAIL (no telemetry received yet)\r\n");
+            return;
+        }
+        if (raw_stats_.phy_mode == PhyMode::Css) {
+            write_str("DMT Tone Qualification Test: N/A (active PHY is CSS-SF4 fallback; DMT tones not in use)\r\n");
             return;
         }
         const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;

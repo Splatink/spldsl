@@ -237,6 +237,44 @@ int main() {
               << " bps, active_tones=" << (int)nodeA.stats().active_tones
               << ", max=" << (int)nodeA.stats().max_mod_bits << "b/tone)\n";
 
+    // 2c. Degrade wire to css_extreme() where DMT completely fails -> Auto policy must fall back
+    //     to Chirp Spread Spectrum (CSS-SF4), deliver multi-fragment ARQ text cleanly!
+    wire.set_params(ChannelParams::css_extreme());
+    nodeA.on_ble_tx_write(cfg_retrain, sizeof(cfg_retrain));
+    nodeB.on_ble_tx_write(cfg_retrain, sizeof(cfg_retrain));
+    received_text_at_B.clear();
+    ack_received_at_A = false;
+    const std::string msg2c = "CSS fallback alive on extreme wire!!"; // 36 bytes -> multi-fragment over CSS
+    auto ble_txt2c = make_ble_text_packet(4, reinterpret_cast<const uint8_t*>(msg2c.data()), msg2c.size());
+    nodeA.on_ble_tx_write(ble_txt2c.data(), ble_txt2c.size());
+    for (int step = 0; step < 300; ++step) {
+        clock.advance_us(120000);
+        nodeA.tick();
+        nodeB.tick();
+        nodeA.tick();
+        if (nodeA.stats().link_state == LinkState::Showtime &&
+            nodeB.stats().link_state == LinkState::Showtime &&
+            received_text_at_B == msg2c && ack_received_at_A) {
+            break;
+        }
+    }
+    if (nodeA.stats().link_state != LinkState::Showtime || nodeA.stats().phy_mode != PhyMode::Css) {
+        std::cerr << "CSS E2E debug: A state=" << (int)nodeA.stats().link_state
+                  << " phy=" << (int)nodeA.stats().phy_mode
+                  << " tx=" << nodeA.stats().tx_frames_total << " rx=" << nodeA.stats().rx_frames_total
+                  << " | B state=" << (int)nodeB.stats().link_state
+                  << " phy=" << (int)nodeB.stats().phy_mode
+                  << " tx=" << nodeB.stats().tx_frames_total << " rx=" << nodeB.stats().rx_frames_total << "\n";
+    }
+    CHECK(nodeA.stats().link_state == LinkState::Showtime);
+    CHECK(nodeB.stats().link_state == LinkState::Showtime);
+    CHECK(nodeA.stats().phy_mode == PhyMode::Css);
+    CHECK(nodeB.stats().phy_mode == PhyMode::Css);
+    CHECK(received_text_at_B == msg2c);
+    CHECK(ack_received_at_A);
+    std::cout << "[PASS] E2E Automatic DMT -> CSS fallback on css_extreme (raw=" << nodeA.stats().tx_bitrate_bps
+              << " bps, SNR=" << nodeA.stats().snr_db << " dB, 36B ARQ text)\n";
+
     // 3. Simulate a 3-second wire unplug -> must return to Offline (Idle) -> replug -> Showtime!
     lineA.connect_peer(nullptr);
     lineB.connect_peer(nullptr);

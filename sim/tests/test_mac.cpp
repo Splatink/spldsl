@@ -320,6 +320,52 @@ int main() {
         CHECK(std::memcmp(s3.tx_bits_per_tone(), m3.rx_bits_per_tone(), kDmtNumTones) == 0);
     }
 
+    // Verify Auto PHY fallback from DMT to CSS after unanswered DMT Dial probes, plus 2-step CSS Training -> Showtime!
+    {
+        ModemConfig mcfg, scfg;
+        mcfg.role = NodeRole::Master;
+        mcfg.phy_policy = PhyPolicy::Auto;
+        scfg.role = NodeRole::Slave;
+        scfg.phy_policy = PhyPolicy::Auto;
+        MacTdd m4(mcfg), s4(scfg);
+        uint64_t t = 0;
+        bool bl_m = false, bl_s = false;
+
+        // First kDialProbesPerMode Dial bursts are DMT.
+        for (uint8_t i = 0; i < MacTdd::kDialProbesPerMode; ++i) {
+            t += 200000;
+            (void)m4.build_tx_frame(t, bl_m);
+            CHECK(m4.phy_mode() == PhyMode::Dmt);
+        }
+        // Next Dial burst must automatically switch to CSS!
+        t += 200000;
+        auto css_dial = m4.build_tx_frame(t, bl_m);
+        CHECK(m4.phy_mode() == PhyMode::Css && !bl_m);
+
+        // Slave auto-detects CSS Dial, replies with CSS DialAck, then 2 CSS Train exchanges -> Showtime!
+        s4.set_phy_mode(PhyMode::Css);
+        CHECK(s4.on_rx_frame(css_dial.data(), css_dial.size(), nullptr, t, {}, {}, {}));
+        auto css_dack = s4.build_tx_frame(t, bl_s);
+        CHECK(s4.phy_mode() == PhyMode::Css && !bl_s);
+        CHECK(m4.on_rx_frame(css_dack.data(), css_dack.size(), nullptr, t, {}, {}, {}));
+        for (int i = 0; i < MacTdd::kCssTrainingSteps; ++i) {
+            t += 60000;
+            auto mf = m4.build_tx_frame(t, bl_m);
+            CHECK(!bl_m && s4.on_rx_frame(mf.data(), mf.size(), nullptr, t, {}, {}, {}));
+            auto sf = s4.build_tx_frame(t, bl_s);
+            CHECK(!bl_s && m4.on_rx_frame(sf.data(), sf.size(), nullptr, t, {}, {}, {}));
+        }
+        CHECK(m4.link_state() == LinkState::Showtime && m4.phy_mode() == PhyMode::Css);
+        // First Data frame brings Slave to Showtime and respects CSS max payload (<= 19 bytes).
+        t += 60000;
+        const std::string cmsg = "CSS fragmented ARQ text payload test!!";
+        m4.enqueue_text(5, reinterpret_cast<const uint8_t*>(cmsg.data()), cmsg.size());
+        auto df = m4.build_tx_frame(t, bl_m);
+        CHECK(!bl_m && df.size() <= 19);
+        CHECK(s4.on_rx_frame(df.data(), df.size(), nullptr, t, {}, {}, {}));
+        CHECK(s4.link_state() == LinkState::Showtime && s4.phy_mode() == PhyMode::Css);
+    }
+
     std::cout << "All MAC TDD-DMT unit tests passed!\n";
     return 0;
 }
