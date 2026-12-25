@@ -51,6 +51,7 @@ public:
     virtual bool transmit_digital(const uint8_t* /*bytes*/, size_t /*count*/) { return false; }
     virtual size_t receive_digital(uint8_t* /*out_bytes*/, size_t /*max_count*/) { return 0; }
     virtual void set_digital_mode(bool /*enabled*/) {}
+    virtual void on_digital_sync_fail() {}
 };
 
 // Hardware Abstraction Layer for host transport (Core 0 bridge / Virtual Host).

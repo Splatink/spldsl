@@ -297,7 +297,7 @@ int main() {
     nodeB.on_ble_tx_write(cfg_retrain, sizeof(cfg_retrain));
     received_text_at_B.clear();
     ack_received_at_A = false;
-    const std::string msg2d = "Direct PIO Digital 625 kbps ultra-fast link!";
+    const std::string msg2d = "Direct PIO Digital 125 kbps ultra-fast link!";
     auto ble_txt2d = make_ble_text_packet(5, reinterpret_cast<const uint8_t*>(msg2d.data()), msg2d.size());
     nodeA.on_ble_tx_write(ble_txt2d.data(), ble_txt2d.size());
     for (int step = 0; step < 120; ++step) {

@@ -198,7 +198,7 @@ std::vector<uint8_t> ChannelModel::transmit_digital_through_wire(const uint8_t* 
     if (!wire_bytes || count == 0) return {};
 
     constexpr int kOsr = 8;
-    const float fs = static_cast<float>(PhyDigital::kBaudRate * kOsr); // 5.0 MHz
+    const float fs = static_cast<float>(PhyDigital::kBaudRate * kOsr); // 1.0 MHz
     const float dt = 1.0f / fs;
     const float rc = 1.0f / (2.0f * kPi * std::max(params_.rc_cutoff_hz, 300.0f));
     const float alpha = dt / (rc + dt);

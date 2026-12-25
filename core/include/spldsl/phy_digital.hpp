@@ -16,18 +16,18 @@ struct DigitalRxView {
     size_t payload_len = 0;
 };
 
-// Direct PIO differential digital PHY (8N1 UART-framed bytes @ 625 kbps).
-// Exact integer 8x PIO divider on both RP2040 (125 MHz / 25 = 5 MHz) and RP2350 (150 MHz / 30 = 5 MHz).
+// Direct PIO differential digital PHY (8N1 UART-framed bytes @ 125 kbps).
+// Exact integer 8x PIO divider on both RP2040 (125 MHz / 125 = 1 MHz) and RP2350 (150 MHz / 150 = 1 MHz).
 class PhyDigital {
 public:
-    static constexpr uint32_t kBaudRate = 625000;
+    static constexpr uint32_t kBaudRate = 125000;
     static constexpr uint32_t kRawBitrateBps = kBaudRate;
     static constexpr uint8_t kSync0 = 0xA5;
     static constexpr uint8_t kSync1 = 0x5A;
     static constexpr size_t kHeaderBytes = 4; // [0xA5][0x5A][len_lo][len_hi]
     static constexpr size_t kCrcBytes = 2;    // CRC-16-CCITT over [len_lo][len_hi][payload...]
-    static constexpr size_t kMaxPayloadBytes = kMaxFrameBytes; // 1024
-    static constexpr size_t kMaxWireBytes = kHeaderBytes + kMaxPayloadBytes + kCrcBytes; // 1030
+    static constexpr size_t kMaxPayloadBytes = 512; // Fits full burst inside RP2350 22k-sample ADC0 DMA @ 500 kS/s
+    static constexpr size_t kMaxWireBytes = kHeaderBytes + kMaxPayloadBytes + kCrcBytes; // 518
 
     static size_t encode_frame(const uint8_t* payload, size_t len,
                                uint8_t* out_wire, size_t max_wire);

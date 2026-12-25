@@ -444,6 +444,9 @@ bool Modem::process_rx_digital(const uint8_t* wire_bytes, size_t count) {
 
     if (!res.valid) {
         if (res.fail_stage < 7) ++fail_stages_[res.fail_stage];
+        if (res.fail_stage == 2 && mac_.link_state() != LinkState::Showtime) {
+            line_hal_.on_digital_sync_fail();
+        }
         mac_.on_rx_failure(now_us);
         sync_stats_from_mac();
         publish_stats_if_due(now_us);
@@ -482,6 +485,10 @@ bool Modem::process_rx_digital(const uint8_t* wire_bytes, size_t count) {
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         });
 
+    stats_.snr_db = 0.0f;
+    stats_.attenuation_db = 0.0f;
+    stats_.preamble_noise_mv = 0.0f;
+    stats_.clock_drift_ppm = 0.0f;
     std::memset(stats_.snr_per_tone, 0, kDmtNumTones);
     sync_stats_from_mac();
     publish_stats_if_due(now_us);

@@ -596,13 +596,13 @@ void test_slave_profile_honesty_and_flash_persistence() {
     dig_snap.phy_mode = PhyMode::Digital;
     dig_snap.active_tones = 0;
     dig_snap.max_mod_bits = 0;
-    dig_snap.tx_bitrate_bps = 625000;
-    dig_snap.rx_bitrate_bps = 625000;
+    dig_snap.tx_bitrate_bps = 125000;
+    dig_snap.rx_bitrate_bps = 125000;
     master.on_stats_update(dig_snap, phy, t += 10000);
     hm.clear_out();
     feed_str(master, "sh int dsl 0\r", t);
     assert(hm.out.find("Digital (PIO)") != std::string::npos);
-    assert(hm.out.find("PIO-625k") != std::string::npos);
+    assert(hm.out.find("PIO-125k") != std::string::npos);
     hm.clear_out();
     feed_str(master, "sh int br\r", t);
     assert(hm.out.find("DIG") != std::string::npos);

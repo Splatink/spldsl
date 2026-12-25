@@ -347,7 +347,7 @@ static void test_css_phy_and_cross_rejection() {
 }
 
 static void test_digital_phy() {
-    const std::string msg = "Direct PIO Digital 625 kbps framed test!";
+    const std::string msg = "Direct PIO Digital 125 kbps framed test!";
     std::vector<uint8_t> wire(PhyDigital::kMaxWireBytes);
     size_t wn = PhyDigital::encode_frame(
         reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), wire.data(), wire.size());

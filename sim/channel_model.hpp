@@ -39,7 +39,7 @@ public:
     // and return 12-bit ADC samples (0..4095 representing 0..3.3V).
     std::vector<uint16_t> transmit_through_wire(const int16_t* tx_q15, size_t count);
 
-    // Pass 8N1 UART-framed digital bytes @ 625 kbps (8x oversampled) through the physical wire model
+    // Pass 8N1 UART-framed digital bytes @ 125 kbps (8x oversampled) through the physical wire model
     // and decode with CMOS Schmitt thresholds (2.0V / 0.8V) matching PIO digital_rx.
     std::vector<uint8_t> transmit_digital_through_wire(const uint8_t* wire_bytes, size_t count);
 

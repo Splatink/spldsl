@@ -1,4 +1,5 @@
 #include "spldsl/mac_tdd.hpp"
+#include "spldsl/phy_digital.hpp"
 #include "spldsl/phy_dmt.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -419,7 +420,7 @@ int main() {
         CHECK(m4d.active_voice_codec() == VoiceCodec::Opus48);
         m4d.start_speedtest(t);
         auto stf = m4d.build_tx_frame(t, bl_m);
-        CHECK(!bl_m && stf.size() == kMaxFrameBytes);
+        CHECK(!bl_m && stf.size() == PhyDigital::kMaxPayloadBytes);
         CHECK(s4d.on_rx_frame(stf.data(), stf.size(), nullptr, t, {}, {}, {}));
         CHECK(s4d.link_state() == LinkState::Showtime && s4d.phy_mode() == PhyMode::Digital);
         CHECK(s4d.active_voice_codec() == VoiceCodec::Opus48);

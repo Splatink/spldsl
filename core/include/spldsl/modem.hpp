@@ -62,7 +62,7 @@ private:
 
     std::array<uint16_t, kMaxBurstSamples> rx_adc_buf_ = {};
     std::array<int16_t, kMaxBurstSamples> rx_q12_buf_ = {};
-    std::array<uint8_t, PhyDigital::kMaxWireBytes> rx_dig_buf_ = {};
+    std::array<uint8_t, PhyDigital::kMaxWireBytes + 16> rx_dig_buf_ = {};
     PhyWorkspace phy_ws_{};
     uint8_t host_pkt_buf_[256] = {};
     uint64_t last_tx_us_ = 0;
