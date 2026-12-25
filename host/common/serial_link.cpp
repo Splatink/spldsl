@@ -4,6 +4,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -43,6 +44,10 @@ bool SerialLink::open(const std::string& device_path, std::string* err) {
         ::close(fd);
         return false;
     }
+
+    // Assert DTR & RTS so TinyUSB tud_cdc_n_connected(1) reports connected immediately.
+    int modem_bits = TIOCM_DTR | TIOCM_RTS;
+    ::ioctl(fd, TIOCMBIS, &modem_bits);
 
     tcflush(fd, TCIOFLUSH);
     fd_ = fd;
@@ -130,9 +135,11 @@ bool SerialLink::poll(int timeout_ms, const PacketCallback& cb) {
             ssize_t r = ::read(fd_, buf, sizeof(buf));
             if (r > 0) {
                 feed_bytes(buf, static_cast<size_t>(r), cb);
-            } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            } else if (r == 0) {
+                break; // Non-blocking VMIN=0, VTIME=0: buffer drained, not EOF
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
-            } else if (r < 0 && errno == EINTR) {
+            } else if (errno == EINTR) {
                 continue;
             } else {
                 return false;

@@ -70,12 +70,12 @@ Each Pico enumerates as a composite **dual-CDC USB device**:
 - **CDC 0 (`"SPLDSL CLI"`)**: Cisco IOS-like serial console (`screen`/`picocom` stays usable during active calls).
 - **CDC 1 (`"SPLDSL Data"`)**: General-purpose **COBS-framed** (`0x00`-delimited) binary packet channel where every packet starts with a 1-byte `BleMsgType` (or `0xA6` for `StatsSnapshot`), leaving `0x08..0x7F` open for future image, file, or custom datagram modules via the shared `host/common/serial_link.{hpp,cpp}` library (`spldsl_host_link`).
 
-`spldsl` is the unified host companion for CDC 1. Its voice module (`host/voice/`) handles host microphone/speaker I/O (PortAudio, 48 kHz mono), jitter buffering with Opus PLC, and codec encode/decode (**Opus 48k → 24k → 12k → 6k** and optional **Codec2 2400 → 450 bps** when `codec2` is installed):
+`spldsl` is the unified host companion for CDC 1. Its voice module (`host/voice/`) handles host microphone/speaker I/O via native **PipeWire** (`libpipewire-0.3`, 48 kHz mono, streams connected only during active calls), jitter buffering with Opus PLC, and codec encode/decode (**Opus 48k → 24k → 12k → 6k** and optional **Codec2 2400 → 450 bps** when `codec2` is installed):
 
 ```bash
-# Built automatically with the root CMake project when libopus and portaudio-2.0 are installed
-./build/host/spldsl --list-devices
+# Built automatically with the root CMake project when libopus and libpipewire-0.3 are installed
 ./build/host/spldsl --port /dev/ttyACM1   # CDC 1 ("SPLDSL Data") of your Pico
+# Optional PipeWire node targeting: --input-node <name> --output-node <name>
 # Interactive commands: call | answer | hangup | status | quit
 ```
 
