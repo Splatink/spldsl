@@ -325,21 +325,28 @@ void test_cli_diagnostics_and_monitor() {
     assert(h.out.find("DMT Tone Qualification Test") != std::string::npos);
     assert(h.out.find("Result: PASS") != std::string::npos);
 
-    // Top-level `ping 2` -> 2 ARQ probes with ACKs
+    // Top-level `ping 2` -> Cisco IOS blocking mode with inline `!!` and pacing
     h.clear_out();
     h.clear_tx();
     feed_str(console, "ping 2\r", t);
     assert(console.ping_running());
+    assert(h.out.find("Type escape sequence to abort.") != std::string::npos);
     assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Text));
+    // Normal keystrokes are ignored while ping blocks the CLI
+    console.on_rx_byte('x', t += 1000);
+    assert(console.ping_running());
     uint16_t seq1 = static_cast<uint16_t>(h.tx_packets[0][1]) | (static_cast<uint16_t>(h.tx_packets[0][2]) << 8);
     uint8_t ack1[3] = {static_cast<uint8_t>(BleMsgType::TextAck), static_cast<uint8_t>(seq1 & 0xFF), static_cast<uint8_t>(seq1 >> 8)};
     console.on_rx_packet(ack1, sizeof(ack1), t += 18000);
     assert(console.ping_running());
+    assert(h.tx_packets.size() == 1); // Waiting 350 ms pacing before probe #2
+    console.tick(t += 360000, true);
     assert(h.tx_packets.size() == 2);
     uint16_t seq2 = static_cast<uint16_t>(h.tx_packets[1][1]) | (static_cast<uint16_t>(h.tx_packets[1][2]) << 8);
     uint8_t ack2[3] = {static_cast<uint8_t>(BleMsgType::TextAck), static_cast<uint8_t>(seq2 & 0xFF), static_cast<uint8_t>(seq2 >> 8)};
     console.on_rx_packet(ack2, sizeof(ack2), t += 22000);
     assert(!console.ping_running());
+    assert(h.out.find("!!") != std::string::npos);
     assert(h.out.find("Success rate is 100 percent (2/2)") != std::string::npos);
 
     // `test retrain` -> transitions Training -> Showtime -> PASS
@@ -608,11 +615,16 @@ void test_eu_greece_audio_and_dialer() {
     hs.clear_out();
     hs.clear_tx();
     feed_str(slave, "dial\r", t);
-    assert(hs.out.find("Calling Master over dsl 0") != std::string::npos);
+    assert(slave.dial_running());
+    assert(hs.out.find("Type escape sequence to abort.") != std::string::npos);
+    assert(hs.out.find("Dialing Master over dsl 0") != std::string::npos);
     assert(hs.tx_packets.size() == 1);
     const auto& pkt = hs.tx_packets[0];
     assert(pkt[0] == static_cast<uint8_t>(BleMsgType::Text));
     assert(std::string(reinterpret_cast<const char*>(pkt.data() + 3), pkt.size() - 3) == "/dial");
+    // Normal keystrokes are ignored while dial blocks the CLI
+    slave.on_rx_byte('z', t += 1000);
+    assert(slave.dial_running());
 
     // 4. Delivering that exact `/dial` packet to Master rings the Master with OTE cadence (pure 425 Hz, 1s ON / 4s OFF)
     ah.clear();
@@ -620,21 +632,31 @@ void test_eu_greece_audio_and_dialer() {
     master.on_rx_packet(pkt.data(), pkt.size(), t += 10000);
     assert(hm.out.find("Incoming call from Slave") != std::string::npos);
     assert(master.audio().is_playing());
+    // Acknowledge `/dial` back to Slave and verify blocking `......` completes after 6 s
+    uint8_t dial_ack[3] = {static_cast<uint8_t>(BleMsgType::TextAck), pkt[1], pkt[2]};
+    slave.on_rx_packet(dial_ack, sizeof(dial_ack), t += 15000);
+    assert(slave.dial_running());
     // Sample first 100 ms of the OTE ring burst
     for (int i = 0; i < 10; ++i) {
         t += 10000;
         master.tick(t, true);
     }
     assert(ah.last_hz == 425);
-    // During the 4 s OFF gap (e.g. at +1.5 s), speaker is silent
+    // During the 4 s OFF gap (at +1.5 s), speaker is silent and Slave still blocking
     t += 1500000;
     master.tick(t, true);
+    slave.tick(t, true);
     assert(ah.last_hz == 0);
-    // After 3 rings (>11 s), ring finishes and stays silent
-    t += 10000000;
+    assert(slave.dial_running());
+    // After 2 full rings (>=6 s), Master goes silent and Slave finishes with `......`
+    t += 5000000;
     master.tick(t, true);
+    slave.tick(t, true);
     assert(!master.audio().is_playing());
     assert(ah.last_hz == 0);
+    assert(!slave.dial_running());
+    assert(hs.out.find("......") != std::string::npos);
+    assert(hs.out.find("Call completed (Master rung).") != std::string::npos);
 
     std::printf("  [PASS] Master handshake audio & Slave-to-Master OTE dial ring\n");
 }

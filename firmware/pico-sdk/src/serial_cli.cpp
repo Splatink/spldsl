@@ -321,6 +321,25 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
+    // Cisco IOS blocking mode during active `ping` or `dial`:
+    // Ignore normal input; only Ctrl-C (0x03) or Cisco escape Ctrl-Shift-6 (0x1E) aborts.
+    if (ping_active_ || dial_active_) {
+        if (key == 0x03 || key == 0x1E) {
+            if (ping_active_) {
+                cli_finish_ping(now_us, true);
+            }
+            if (dial_active_) {
+                cli_finish_dial(now_us, true, dial_acked_);
+            }
+            cli_len_ = 0;
+            cli_cursor_ = 0;
+            cli_line_[0] = '\0';
+            cli_hist_pos_ = -1;
+            cli_print_prompt();
+        }
+        return;
+    }
+
     if (key == '?') {
         bool in_send = iprefix("send ", cli_line_);
         if (!in_send) {
@@ -353,7 +372,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
             cli_push_history(s);
             cli_execute_line(s, now_us);
         }
-        if (session_active_ && monitor_view_ == MonitorView::None && !ping_active_) {
+        if (session_active_ && monitor_view_ == MonitorView::None && !ping_active_ && !dial_active_) {
             cli_print_prompt();
         }
         return;
@@ -841,7 +860,7 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
             write_str("% Ping already in progress (Ctrl-C to abort).\r\n");
             return;
         }
-        int count = 4;
+        int count = 5;
         if (ntoks >= 2) {
             count = std::atoi(toks[1]);
             if (count < 1 || count > 20) {
@@ -1652,13 +1671,16 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
 
 void SerialConsole::cli_start_ping(uint8_t count, uint64_t now_us) {
     ping_active_ = true;
+    ping_waiting_ack_ = false;
     ping_total_ = count;
     ping_sent_ = 0;
     ping_ok_ = 0;
     ping_rtt_min_ms_ = 0;
     ping_rtt_max_ms_ = 0;
     ping_rtt_sum_ms_ = 0;
-    write_fmt("Sending %u ARQ echo probes over dsl 0 (timeout 2000 ms, Ctrl-C to abort):\r\n",
+    ping_next_send_us_ = now_us;
+    write_fmt("Type escape sequence to abort.\r\n"
+              "Sending %u, ARQ echo probes over dsl 0, timeout is 2 seconds:\r\n",
               static_cast<unsigned>(count));
     cli_send_next_ping(now_us);
 }
@@ -1669,6 +1691,7 @@ void SerialConsole::cli_send_next_ping(uint64_t now_us) {
     next_text_seq_ = static_cast<uint16_t>((next_text_seq_ + 1u) & kChatSeqMask);
     ping_seq_ = seq;
     ping_sent_us_ = now_us;
+    ping_waiting_ack_ = true;
 
     char payload[24];
     int plen = std::snprintf(payload, sizeof(payload), "PING %u/%u",
@@ -1681,14 +1704,20 @@ void SerialConsole::cli_send_next_ping(uint64_t now_us) {
     pkt[2] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
     std::memcpy(pkt + 3, payload, static_cast<size_t>(plen));
     if (!tx_fn_ || !tx_fn_(pkt, 3u + static_cast<size_t>(plen), user_)) {
-        write_fmt("  . seq=%u/%u tx-queue-full\r\n",
-                  static_cast<unsigned>(ping_sent_),
-                  static_cast<unsigned>(ping_total_));
+        ping_waiting_ack_ = false;
+        if (monitor_view_ == MonitorView::None) write_str(".");
+        if (ping_sent_ >= ping_total_) {
+            cli_finish_ping(now_us, false);
+        } else {
+            ping_next_send_us_ = now_us + 250000ULL;
+        }
     }
 }
 
 void SerialConsole::cli_finish_ping(uint64_t now_us, bool aborted) {
     ping_active_ = false;
+    ping_waiting_ack_ = false;
+    write_str("\r\n");
     uint8_t sent = ping_sent_ > 0 ? ping_sent_ : 1;
     uint32_t pct = (static_cast<uint32_t>(ping_ok_) * 100u) / static_cast<uint32_t>(sent);
     if (ping_ok_ > 0) {
@@ -1708,6 +1737,25 @@ void SerialConsole::cli_finish_ping(uint64_t now_us, bool aborted) {
                   static_cast<unsigned>(ping_sent_),
                   aborted ? " (aborted)" : "");
         add_log(now_us, "Ping test 0/%u (failed)", static_cast<unsigned>(ping_sent_));
+    }
+    if (!aborted && session_active_ && monitor_view_ == MonitorView::None) {
+        cli_print_prompt();
+    }
+}
+
+void SerialConsole::cli_finish_dial(uint64_t now_us, bool aborted, bool acked) {
+    dial_active_ = false;
+    dial_acked_ = false;
+    write_str("\r\n");
+    if (aborted) {
+        write_str("Call aborted.\r\n");
+        add_log(now_us, "Dial aborted");
+    } else if (acked) {
+        write_str("Call completed (Master rung).\r\n");
+        add_log(now_us, "Dial completed (Master rung)");
+    } else {
+        write_str("Call failed (no acknowledgment from Master).\r\n");
+        add_log(now_us, "Dial failed (no ACK)");
     }
     if (!aborted && session_active_ && monitor_view_ == MonitorView::None) {
         cli_print_prompt();
@@ -1899,11 +1947,18 @@ void SerialConsole::cli_execute_dial(const char* const* /*toks*/, size_t ntoks, 
         return;
     }
     uint16_t seq = 0;
-    if (action_send_text("/dial", now_us, &seq)) {
-        write_fmt("Calling Master over dsl 0 (OTE ring, #%u)...\r\n", static_cast<unsigned>(seq));
-    } else {
+    if (!action_send_text("/dial", now_us, &seq)) {
         write_str("% Cannot dial Master (link must be in Showtime and bandwidth test idle).\r\n");
+        return;
     }
+    dial_active_ = true;
+    dial_acked_ = false;
+    dial_seq_ = seq;
+    dial_start_us_ = now_us;
+    dial_ack_us_ = 0;
+    dial_dots_printed_ = 0;
+    write_str("Type escape sequence to abort.\r\n"
+              "Dialing Master over dsl 0 (OTE 425 Hz ring):\r\n");
 }
 
 void SerialConsole::cli_execute_monitor(const char* const* toks, size_t ntoks, uint64_t now_us) {

@@ -95,6 +95,7 @@ public:
     CliMode cli_mode() const { return cli_mode_; }
     MonitorView monitor_view() const { return monitor_view_; }
     bool ping_running() const { return ping_active_; }
+    bool dial_running() const { return dial_active_; }
     bool retrain_test_running() const { return retrain_test_active_; }
     const ModemConfig& dsl_config() const { return dsl_cfg_; }
     const char* hostname() const { return hostname_; }
@@ -181,6 +182,7 @@ private:
     void cli_start_ping(uint8_t count, uint64_t now_us);
     void cli_send_next_ping(uint64_t now_us);
     void cli_finish_ping(uint64_t now_us, bool aborted);
+    void cli_finish_dial(uint64_t now_us, bool aborted, bool acked);
     void cli_handle_question(uint64_t now_us);
     void cli_handle_tab();
     void cli_push_history(const char* line);
@@ -265,16 +267,26 @@ private:
     size_t cli_hist_head_ = 0;
     int cli_hist_pos_ = -1;
 
-    // Active `test ping` state
+    // Active blocking Cisco-style `ping` state
     bool ping_active_ = false;
+    bool ping_waiting_ack_ = false;
     uint8_t ping_total_ = 0;
     uint8_t ping_sent_ = 0;
     uint8_t ping_ok_ = 0;
     uint16_t ping_seq_ = 0;
     uint64_t ping_sent_us_ = 0;
+    uint64_t ping_next_send_us_ = 0;
     uint32_t ping_rtt_min_ms_ = 0;
     uint32_t ping_rtt_max_ms_ = 0;
     uint32_t ping_rtt_sum_ms_ = 0;
+
+    // Active blocking Cisco-style `dial` state (Slave -> Master OTE ring)
+    bool dial_active_ = false;
+    bool dial_acked_ = false;
+    uint16_t dial_seq_ = 0;
+    uint64_t dial_start_us_ = 0;
+    uint64_t dial_ack_us_ = 0;
+    uint8_t dial_dots_printed_ = 0;
 
     // Active `test retrain` state
     bool retrain_test_active_ = false;

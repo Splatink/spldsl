@@ -92,8 +92,8 @@ void ModemAudio::tick(uint64_t now_us) {
     }
 
     if (mode_ == Mode::OteRing) {
-        // Real Greece OTE / ETSI ringing tone: pure 425 Hz, 1.0 s ON / 4.0 s OFF (3 rings, then silent).
-        if (elapsed_ms >= 11000ULL) {
+        // Real Greece OTE / ETSI ringing tone: pure 425 Hz, 1.0 s ON / 4.0 s OFF (2 rings = 6 s, then silent).
+        if (elapsed_ms >= 6000ULL) {
             stop();
             return;
         }

@@ -297,16 +297,33 @@ void SerialConsole::on_rx_byte(uint8_t b, uint64_t now_us) {
         return;
     }
 
-    if (ping_active_ && now_us >= ping_sent_us_ + 2000000ULL) {
-        if (monitor_view_ == MonitorView::None) {
-            write_fmt("  . seq=%u/%u timeout\r\n",
-                      static_cast<unsigned>(ping_sent_),
-                      static_cast<unsigned>(ping_total_));
-        }
-        if (ping_sent_ >= ping_total_) {
-            cli_finish_ping(now_us, false);
-        } else {
+    if (ping_active_) {
+        if (ping_waiting_ack_ && now_us >= ping_sent_us_ + 2000000ULL) {
+            ping_waiting_ack_ = false;
+            if (monitor_view_ == MonitorView::None) write_str(".");
+            if (ping_sent_ >= ping_total_) {
+                cli_finish_ping(now_us, false);
+            } else {
+                ping_next_send_us_ = now_us + 250000ULL;
+            }
+        } else if (!ping_waiting_ack_ && ping_sent_ < ping_total_ && now_us >= ping_next_send_us_) {
             cli_send_next_ping(now_us);
+        }
+    }
+    if (dial_active_) {
+        if (!dial_acked_ && now_us >= dial_start_us_ + 2000000ULL) {
+            if (monitor_view_ == MonitorView::None) write_str(".");
+            cli_finish_dial(now_us, false, false);
+        } else if (dial_acked_) {
+            uint64_t elapsed_ms = (now_us >= dial_ack_us_) ? ((now_us - dial_ack_us_) / 1000ULL) : 0;
+            uint8_t target_dots = static_cast<uint8_t>(std::min<uint64_t>(6ULL, elapsed_ms / 1000ULL + 1ULL));
+            while (dial_dots_printed_ < target_dots) {
+                if (monitor_view_ == MonitorView::None) write_str(".");
+                ++dial_dots_printed_;
+            }
+            if (elapsed_ms >= 6000ULL) {
+                cli_finish_dial(now_us, false, true);
+            }
         }
     }
     if (retrain_test_active_ && now_us >= retrain_start_us_ + 15000000ULL) {
@@ -325,6 +342,9 @@ void SerialConsole::on_usb_disconnected() {
     esc_state_ = 0;
     monitor_view_ = MonitorView::None;
     ping_active_ = false;
+    ping_waiting_ack_ = false;
+    dial_active_ = false;
+    dial_acked_ = false;
     retrain_test_active_ = false;
     cli_mode_ = CliMode::Exec;
     session_active_ = false;
@@ -384,16 +404,33 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
     if (!data || len < 2) return;
 
     if (session_active_) {
-        if (ping_active_ && now_us >= ping_sent_us_ + 2000000ULL) {
-            if (monitor_view_ == MonitorView::None) {
-                write_fmt("  . seq=%u/%u timeout\r\n",
-                          static_cast<unsigned>(ping_sent_),
-                          static_cast<unsigned>(ping_total_));
-            }
-            if (ping_sent_ >= ping_total_) {
-                cli_finish_ping(now_us, false);
-            } else {
+        if (ping_active_) {
+            if (ping_waiting_ack_ && now_us >= ping_sent_us_ + 2000000ULL) {
+                ping_waiting_ack_ = false;
+                if (monitor_view_ == MonitorView::None) write_str(".");
+                if (ping_sent_ >= ping_total_) {
+                    cli_finish_ping(now_us, false);
+                } else {
+                    ping_next_send_us_ = now_us + 250000ULL;
+                }
+            } else if (!ping_waiting_ack_ && ping_sent_ < ping_total_ && now_us >= ping_next_send_us_) {
                 cli_send_next_ping(now_us);
+            }
+        }
+        if (dial_active_) {
+            if (!dial_acked_ && now_us >= dial_start_us_ + 2000000ULL) {
+                if (monitor_view_ == MonitorView::None) write_str(".");
+                cli_finish_dial(now_us, false, false);
+            } else if (dial_acked_) {
+                uint64_t elapsed_ms = (now_us >= dial_ack_us_) ? ((now_us - dial_ack_us_) / 1000ULL) : 0;
+                uint8_t target_dots = static_cast<uint8_t>(std::min<uint64_t>(6ULL, elapsed_ms / 1000ULL + 1ULL));
+                while (dial_dots_printed_ < target_dots) {
+                    if (monitor_view_ == MonitorView::None) write_str(".");
+                    ++dial_dots_printed_;
+                }
+                if (elapsed_ms >= 6000ULL) {
+                    cli_finish_dial(now_us, false, true);
+                }
             }
         }
         if (retrain_test_active_ && now_us >= retrain_start_us_ + 15000000ULL) {
@@ -484,22 +521,29 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         }
     } else if (type == BleMsgType::TextAck) {
         uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
-        if (ping_active_ && seq == ping_seq_) {
+        if (ping_active_ && ping_waiting_ack_ && seq == ping_seq_) {
+            ping_waiting_ack_ = false;
             uint32_t rtt_ms = static_cast<uint32_t>((now_us - ping_sent_us_) / 1000ULL);
             if (ping_ok_ == 0 || rtt_ms < ping_rtt_min_ms_) ping_rtt_min_ms_ = rtt_ms;
             if (rtt_ms > ping_rtt_max_ms_) ping_rtt_max_ms_ = rtt_ms;
             ping_rtt_sum_ms_ += rtt_ms;
             ++ping_ok_;
             if (session_active_ && monitor_view_ == MonitorView::None) {
-                write_fmt("  ! seq=%u/%u time=%lu ms\r\n",
-                          static_cast<unsigned>(ping_sent_),
-                          static_cast<unsigned>(ping_total_),
-                          static_cast<unsigned long>(rtt_ms));
+                write_str("!");
             }
             if (ping_sent_ >= ping_total_) {
                 cli_finish_ping(now_us, false);
             } else {
-                cli_send_next_ping(now_us);
+                ping_next_send_us_ = now_us + 350000ULL;
+            }
+            return;
+        }
+        if (dial_active_ && !dial_acked_ && seq == dial_seq_) {
+            dial_acked_ = true;
+            dial_ack_us_ = now_us;
+            dial_dots_printed_ = 1;
+            if (session_active_ && monitor_view_ == MonitorView::None) {
+                write_str(".");
             }
             return;
         }
@@ -531,16 +575,33 @@ void SerialConsole::tick(uint64_t now_us, bool usb_connected) {
     }
 
     if (session_active_) {
-        if (ping_active_ && now_us >= ping_sent_us_ + 2000000ULL) {
-            if (monitor_view_ == MonitorView::None) {
-                write_fmt("  . seq=%u/%u timeout\r\n",
-                          static_cast<unsigned>(ping_sent_),
-                          static_cast<unsigned>(ping_total_));
-            }
-            if (ping_sent_ >= ping_total_) {
-                cli_finish_ping(now_us, false);
-            } else {
+        if (ping_active_) {
+            if (ping_waiting_ack_ && now_us >= ping_sent_us_ + 2000000ULL) {
+                ping_waiting_ack_ = false;
+                if (monitor_view_ == MonitorView::None) write_str(".");
+                if (ping_sent_ >= ping_total_) {
+                    cli_finish_ping(now_us, false);
+                } else {
+                    ping_next_send_us_ = now_us + 250000ULL;
+                }
+            } else if (!ping_waiting_ack_ && ping_sent_ < ping_total_ && now_us >= ping_next_send_us_) {
                 cli_send_next_ping(now_us);
+            }
+        }
+        if (dial_active_) {
+            if (!dial_acked_ && now_us >= dial_start_us_ + 2000000ULL) {
+                if (monitor_view_ == MonitorView::None) write_str(".");
+                cli_finish_dial(now_us, false, false);
+            } else if (dial_acked_) {
+                uint64_t elapsed_ms = (now_us >= dial_ack_us_) ? ((now_us - dial_ack_us_) / 1000ULL) : 0;
+                uint8_t target_dots = static_cast<uint8_t>(std::min<uint64_t>(6ULL, elapsed_ms / 1000ULL + 1ULL));
+                while (dial_dots_printed_ < target_dots) {
+                    if (monitor_view_ == MonitorView::None) write_str(".");
+                    ++dial_dots_printed_;
+                }
+                if (elapsed_ms >= 6000ULL) {
+                    cli_finish_dial(now_us, false, true);
+                }
             }
         }
         if (retrain_test_active_ && now_us >= retrain_start_us_ + 15000000ULL) {
@@ -577,6 +638,9 @@ void SerialConsole::end_session() {
         write_str("\x1b[?25h");
     }
     ping_active_ = false;
+    ping_waiting_ack_ = false;
+    dial_active_ = false;
+    dial_acked_ = false;
     retrain_test_active_ = false;
     cli_mode_ = CliMode::Exec;
     if (session_active_) {
