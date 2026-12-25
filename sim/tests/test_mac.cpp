@@ -168,6 +168,31 @@ int main() {
     CHECK(receive(slave, bulk, snr_b));
     CHECK(receive(master, slave.build_tx_frame(now, bl), snr_a));
     CHECK(master.speedtest_status(now).bytes_acked == 1014);
+    CHECK(master.speedtest_status(now).phase == 0);
+    // Advance smoothly across Phase 1 (TX) into Phase 2 (RX, >= 6 s) without tripping 2.5 s link timeout.
+    for (int step = 0; step < 5; ++step) {
+        now += 1000000;
+        auto mf = master.build_tx_frame(now, bl);
+        CHECK(receive(slave, mf, snr_b));
+        CHECK(receive(master, slave.build_tx_frame(now, bl), snr_a));
+    }
+    now += 1100000;
+    auto rx_req = master.build_tx_frame(now, bl);
+    CHECK(bl && (rx_req[0] & 0x80u) && rx_req.size() == 10);
+    CHECK(receive(slave, rx_req, snr_b));
+    auto rx_bulk = slave.build_tx_frame(now, bl);
+    CHECK(bl && (rx_bulk[0] & 0x80u) && rx_bulk.size() > 100);
+    CHECK(receive(master, rx_bulk, snr_a));
+    auto st_p2 = master.speedtest_status(now);
+    CHECK(st_p2.phase == 1 && st_p2.rx_bytes == rx_bulk.size() - 10 && st_p2.rx_bps > 0);
+    for (int step = 0; step < 6; ++step) {
+        now += 1000000;
+        auto mf = master.build_tx_frame(now, bl);
+        CHECK(receive(slave, mf, snr_b));
+        CHECK(receive(master, slave.build_tx_frame(now, bl), snr_a));
+    }
+    auto st_done = master.speedtest_status(now);
+    CHECK(st_done.state == SpeedTestState::Complete && st_done.bps > 0 && st_done.rx_bps > 0);
     // A completely undecodable forward path produces no CRC event at the Master.
     for (int i = 0; i < 3; ++i) {
         slave.on_rx_failure(now);
@@ -257,6 +282,42 @@ int main() {
                                  CHECK(len == 242 && p[0] == 120 && p[1] == 0xA1 && p[121] == 120 && p[122] == 0xB2);
                              }));
         CHECK(rx_voice_len == 242);
+    }
+
+    // Verify Master-authoritative line profile (max_mod_bits, tone_mask, snr_margin_db) propagates to Slave!
+    {
+        ModemConfig mcfg;
+        mcfg.role = NodeRole::Master;
+        mcfg.max_mod_bits = 1; // BPSK cap on Master only
+        mcfg.snr_margin_db = 4;
+        mcfg.tone_mask = kDefaultToneMask & ~(1u << 28) & ~(1u << 29); // Mask T28 and T29
+        ModemConfig scfg;
+        scfg.role = NodeRole::Slave;
+        scfg.max_mod_bits = 6; // Slave defaults to 64-QAM and all tones
+        MacTdd m3(mcfg), s3(scfg);
+        uint64_t t = 0;
+        float clean_snr[kDmtNumTones];
+        fill_snr(clean_snr, 35.0f);
+        for (int i = 0; i < 1 + MacTdd::kTrainingSteps + 1; ++i) {
+            t += 40000;
+            bool bl_m = false, bl_s = false;
+            auto mf = m3.build_tx_frame(t, bl_m);
+            CHECK(s3.on_rx_frame(mf.data(), mf.size(), clean_snr, t, {}, {}, {}));
+            auto sf = s3.build_tx_frame(t, bl_s);
+            CHECK(m3.on_rx_frame(sf.data(), sf.size(), clean_snr, t, {}, {}, {}));
+        }
+        CHECK(m3.link_state() == LinkState::Showtime && s3.link_state() == LinkState::Showtime);
+        // Both TX and RX directions must obey Master's BPSK cap and tone mask!
+        for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+            CHECK(m3.rx_bits_per_tone()[k] <= 1);
+            CHECK(m3.tx_bits_per_tone()[k] <= 1);
+            CHECK(s3.rx_bits_per_tone()[k] <= 1);
+            CHECK(s3.tx_bits_per_tone()[k] <= 1);
+        }
+        CHECK(m3.rx_bits_per_tone()[28] == 0 && m3.rx_bits_per_tone()[29] == 0);
+        CHECK(m3.tx_bits_per_tone()[28] == 0 && m3.tx_bits_per_tone()[29] == 0);
+        CHECK(std::memcmp(m3.tx_bits_per_tone(), s3.rx_bits_per_tone(), kDmtNumTones) == 0);
+        CHECK(std::memcmp(s3.tx_bits_per_tone(), m3.rx_bits_per_tone(), kDmtNumTones) == 0);
     }
 
     std::cout << "All MAC TDD-DMT unit tests passed!\n";

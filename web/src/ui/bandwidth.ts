@@ -64,23 +64,37 @@ export class BandwidthPanel {
   private render(): void {
     const r = this.report;
     const label = speedTestLabel(r?.state ?? SpeedTestState.Idle, this.linked);
-    status.textContent = label;
+    const phaseLabel =
+      r?.state === SpeedTestState.Running && r.phase !== undefined ? (r.phase ? ' (RX)' : ' (TX)') : '';
+    status.textContent = label + phaseLabel;
     if (r) {
+      const totalBytes = r.bytesAcked + (r.rxBytes ?? 0);
       status.append(
-        ' · ' + (r.elapsedMs / 1000).toFixed(1) + ' s · ' + (r.bytesAcked / 1000).toFixed(1) + ' kB',
+        ' · ' + (r.elapsedMs / 1000).toFixed(1) + ' s · ' + (totalBytes / 1000).toFixed(1) + ' kB',
       );
     } else this.samples = [];
     $('throughput').textContent = '—';
     if (r) {
       const unit = document.createElement('small');
       unit.textContent = 'kbps';
-      $('throughput').replaceChildren((r.bps / 1000).toFixed(1) + ' ', unit);
+      if (r.rxBps !== undefined && (r.phase === 1 || r.rxBps > 0)) {
+        $('throughput').replaceChildren(
+          `TX ${(r.bps / 1000).toFixed(1)} · RX ${(r.rxBps / 1000).toFixed(1)} `,
+          unit,
+        );
+      } else {
+        $('throughput').replaceChildren((r.bps / 1000).toFixed(1) + ' ', unit);
+      }
     }
-    const peak = Math.max(1, ...this.samples.map((sample) => sample.bps));
+    const sampleBps = (s: SpeedTestReport) => (s.phase === 1 && s.rxBps !== undefined ? s.rxBps : s.bps);
+    const peak = Math.max(1, ...this.samples.map(sampleBps));
     const path = this.samples
       .map(
-        ({ elapsedMs, bps }, i) =>
-          (i ? 'L' : 'M') + 145 * Math.min(1, elapsedMs / TEST_MS) + ' ' + (51 - (48 * bps) / peak),
+        (sample, i) =>
+          (i ? 'L' : 'M') +
+          145 * Math.min(1, sample.elapsedMs / TEST_MS) +
+          ' ' +
+          (51 - (48 * sampleBps(sample)) / peak),
       )
       .join(' ');
     chart.innerHTML = path

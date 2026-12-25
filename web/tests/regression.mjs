@@ -90,6 +90,25 @@ test('Pico-to-Pico wire speedtest control and progress report codec', () => {
   });
   assert.equal(speedTestLabel(SpeedTestState.Running, true), 'Testing wire');
   assert.equal(formatTestSpeed(report), '20.8 kbps');
+
+  // Extended 21-byte bidirectional TX + RX speedtest report
+  const ext = new Uint8Array(21);
+  ext.set(raw);
+  const edv = new DataView(ext.buffer);
+  edv.setUint32(12, 29400, true);
+  edv.setUint32(16, 19600, true);
+  ext[20] = 1;
+  const extReport = decodeSpeedTest(ext);
+  assert.deepEqual(extReport, {
+    state: SpeedTestState.Complete,
+    elapsedMs: 12000,
+    bytesAcked: 31200,
+    bps: 20800,
+    rxBytes: 29400,
+    rxBps: 19600,
+    phase: 1,
+  });
+  assert.equal(formatTestSpeed(extReport), 'TX 20.8 / RX 19.6 kbps');
 });
 
 const { slipEncode } = await loadModule('src/transport/web_serial.ts');

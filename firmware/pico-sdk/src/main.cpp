@@ -15,7 +15,7 @@ namespace {
 
 constexpr uint kStatusLedGpio = 15;
 
-// SLIP framing, ANSI TUI, and Cisco-like CLI are handled on Core 0 by SerialConsole.
+// SLIP framing and Cisco-like CLI are handled on Core 0 by SerialConsole.
 
 // Lock-free SPSC packet ring buffer for inter-core communication (Core 0 <-> Core 1).
 template <size_t Depth, size_t MaxBytes>
@@ -191,7 +191,7 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 } // namespace
 
-// Core 0: USB CDC host bridge (SLIP Web Serial + ANSI TUI + Cisco-like CLI) and GPIO15 status LED.
+// Core 0: USB CDC host bridge (SLIP Web Serial + Cisco-like CLI) and GPIO15 status LED.
 int main() {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
@@ -221,7 +221,7 @@ int main() {
         bool did_work = false;
         uint64_t now = g_clock_hal.now_us();
 
-        // 1. Read incoming bytes from USB CDC (SLIP frames, TUI keys, or CLI input).
+        // 1. Read incoming bytes from USB CDC (SLIP frames or CLI input).
         for (int n = 0; n < 64; ++n) {
             int ch = getchar_timeout_us(0);
             if (ch == PICO_ERROR_TIMEOUT) break;
@@ -229,7 +229,7 @@ int main() {
             console.on_rx_byte(static_cast<uint8_t>(ch), now);
         }
 
-        // 2. Forward Core 1 decoded RX packets -> SerialConsole (SLIP / TUI / CLI).
+        // 2. Forward Core 1 decoded RX packets -> SerialConsole (SLIP / CLI).
         size_t len = 0;
         while (g_c1_to_c0_rx.pop(pkt_buf, sizeof(pkt_buf), len)) {
             did_work = true;
@@ -243,7 +243,7 @@ int main() {
             console.on_stats_update(latest_stats, stats_raw, stats_len, snapshot_phy_counters(), now);
         }
 
-        // 4. Update GPIO15 status LED and periodic console tick (1 Hz SLIP log or TUI refresh).
+        // 4. Update GPIO15 status LED and periodic console tick (1 Hz SLIP log).
         now = g_clock_hal.now_us();
         update_status_led(static_cast<spldsl::LinkState>(g_live_link_state), now);
         console.tick(now, stdio_usb_connected());

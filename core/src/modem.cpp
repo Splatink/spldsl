@@ -117,7 +117,8 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
                 }
                 auto st = mac_.speedtest_status(now_us);
                 last_reported_st_state_ = st.state;
-                auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps);
+                auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
+                                                     st.rx_bytes, st.rx_bps, st.phase);
                 ble_hal_.send_rx_notification(pkt.data(), pkt.size());
             }
             break;
@@ -352,12 +353,14 @@ void Modem::publish_stats_if_due(uint64_t now_us) {
         ble_hal_.send_stats_notification(bytes.data(), bytes.size());
         if (st.state == SpeedTestState::Running || st_transition) {
             last_reported_st_state_ = st.state;
-            auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps);
+            auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
+                                                 st.rx_bytes, st.rx_bps, st.phase);
             ble_hal_.send_rx_notification(pkt.data(), pkt.size());
         }
     } else if (st_transition) {
         last_reported_st_state_ = st.state;
-        auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps);
+        auto pkt = make_ble_speedtest_packet(st.state, st.elapsed_ms, st.bytes_acked, st.bps,
+                                             st.rx_bytes, st.rx_bps, st.phase);
         ble_hal_.send_rx_notification(pkt.data(), pkt.size());
     }
 }

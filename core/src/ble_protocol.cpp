@@ -159,14 +159,19 @@ std::vector<uint8_t> make_ble_voice_packet(uint8_t codec_mode, uint8_t seq, cons
 }
 
 std::vector<uint8_t> make_ble_speedtest_packet(SpeedTestState state, uint16_t elapsed_ms,
-                                               uint32_t bytes_acked, uint32_t bps) {
+                                               uint32_t bytes_acked, uint32_t bps,
+                                               uint32_t rx_bytes, uint32_t rx_bps,
+                                               uint8_t phase) {
     std::vector<uint8_t> out;
-    out.reserve(12);
+    out.reserve(21);
     out.push_back(static_cast<uint8_t>(BleMsgType::SpeedTest));
     out.push_back(static_cast<uint8_t>(state));
     push_u16(out, elapsed_ms);
     push_u32(out, bytes_acked);
     push_u32(out, bps);
+    push_u32(out, rx_bytes);
+    push_u32(out, rx_bps);
+    out.push_back(phase);
     return out;
 }
 

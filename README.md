@@ -13,7 +13,7 @@ Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for *
   - **Showtime**: solid on
 
 ## Dual-Core & DMT/OFDM Architecture
-- **Core 0**: USB CDC host bridge (SLIP-framed **Web Serial**, on-device ANSI **TUI** line monitor, and **Cisco IOS-like CLI**) and `GPIO15` status LED.
+- **Core 0**: USB CDC host bridge (SLIP-framed **Web Serial** and **Cisco IOS-like CLI**) and `GPIO15` status LED.
 - **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, SRAM ping-pong DMA-fed 32 MHz PIO1 Sigma-Delta TX, 250 kHz ADC DMA RX (`48 MHz / 192`, 0 ppm) with early silence stop, 64-point rounded Q15 FFT/IFFT, 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
 - **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
 - **ADSL Handshake**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged.
@@ -42,21 +42,19 @@ Run `npm ci` and `npm run dev` in `web/`, then open the localhost URL in Chrome 
 
 **Monitor** displays wire voltage and tone loading. The scope shows the first 16, 32 or 64 samples of each downsampled capture. The firmware does not report sample spacing, so the horizontal axis shows sample indices. Pause the trace to inspect a capture with the pointer or arrow keys. **Diagnostics** shows line and transport measurements. **Event log** records session events and exports them as CSV.
 
-### Serial TUI & Cisco-like CLI
+### Serial Cisco-like CLI
 
-Connect to either Pico directly with any VT100/ANSI serial terminal (no browser or host software required):
+Connect to either Pico directly with any serial terminal (no browser or host software required):
 
 ```bash
 screen /dev/ttyACM0 115200
 # or: picocom -b 115200 /dev/ttyACM0
 ```
 
-Boards boot in binary **SLIP** mode so Web Serial and `serial_roundtrip.py` work unchanged. Pressing **Enter** (or any printable key) switches the USB CDC session to the live **TUI**; receiving a valid SLIP TX frame (or pressing `q` in TUI / typing `slip` in CLI) returns to SLIP mode.
+Boards boot in binary **SLIP** mode so Web Serial and `serial_roundtrip.py` work unchanged. Pressing **Enter** (or any printable key) switches the USB CDC session directly to the **Cisco-like CLI** (`SPLDSL-PICO-A#`); receiving a valid SLIP TX frame (or typing `slip` / `exit`) returns to SLIP mode.
 
-- **TUI pages**: `[1]` Monitor (live wire voltage scope + 32-tone SNR/bit-loading chart), `[2]` Diagnostics, `[3]` Event log (`[e]` CSV dump, `[x]` clear), `[4]` ARQ Messages (`[m]`/`Enter` compose), `[5]` Bandwidth test (`[t]`/`Enter` start/stop with live sparkline).
-- **TUI Monitor controls**: `[Space]` pause/resume scope, `[s]` cycle 16/32/64 samples, `[z]` zoom scope, `[n]`/`[b]` toggle SNR & bits/tone, `[Tab]` switch Scope/Tones focus, `[Left]`/`[Right]` inspect individual samples or tones, `[r]` retrain, `[?]` help overlay.
-- **Cisco-like CLI**: Press `[c]` or `:` in TUI to switch directly to the EXEC prompt (`SPLDSL-PICO-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`). Supports prefix abbreviations (`sh int dsl 0`, `sh dsl t`, `conf t`), `?` context-sensitive help, `Tab` completion, arrow-key history, `show status|interface dsl 0|dsl tones|dsl scope|dsl spectrum|speedtest|messages|logging [csv]|counters|running-config|version`, `retrain`, `speedtest [start|stop]`, `send <msg>`, `clear counters|logging|messages|dsl line`, `terminal monitor`, and `tui` to return to the TUI.
-  - **Live `interface dsl 0` line configuration**: `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl sra` / `no dsl sra`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, and `default`.
+- **EXEC & Configuration modes**: `SPLDSL-PICO-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int dsl 0`, `sh dsl t`, `conf t`), `?` context-sensitive help, `Tab` completion, arrow-key history, `show status|interface dsl 0|dsl tones|dsl scope|dsl spectrum|speedtest|messages|logging [csv]|counters|running-config|version`, `retrain`, `speedtest [start|stop]` (6 s TX + 6 s RX bidirectional wire test), `send <msg>`, `clear counters|logging|messages|dsl line`, `terminal monitor`, and `slip` to return to Web Serial.
+  - **Live `interface dsl 0` line configuration** (Master-authoritative across the link): `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl sra` / `no dsl sra`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, and `default`.
 
 ### Reading the line measurements
 

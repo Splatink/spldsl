@@ -34,6 +34,9 @@ export interface SpeedTestReport {
   elapsedMs: number;
   bytesAcked: number;
   bps: number;
+  rxBytes?: number;
+  rxBps?: number;
+  phase?: number;
 }
 
 export interface StatsSnapshot {
@@ -112,12 +115,18 @@ export function decodeStats(buf: Uint8Array): StatsSnapshot | null {
 export function decodeSpeedTest(buf: Uint8Array): SpeedTestReport | null {
   if (buf.length < 12 || buf[0] !== BleMsgType.SpeedTest) return null;
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  return {
+  const report: SpeedTestReport = {
     state: dv.getUint8(1) as SpeedTestState,
     elapsedMs: dv.getUint16(2, true),
     bytesAcked: dv.getUint32(4, true),
     bps: dv.getUint32(8, true),
   };
+  if (buf.length >= 21) {
+    report.rxBytes = dv.getUint32(12, true);
+    report.rxBps = dv.getUint32(16, true);
+    report.phase = dv.getUint8(20);
+  }
+  return report;
 }
 
 export function encodeTextPacket(seq: number, text: string): Uint8Array {

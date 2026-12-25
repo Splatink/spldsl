@@ -16,13 +16,29 @@ namespace {
 // [4..5]: ack_seq if has_text_ack, otherwise optional Slave [tone, new_bits] request
 // [6]: train_step (during Training) or reserved (during Dial/Data)
 constexpr size_t kMacHeaderBytes = 7;
-constexpr size_t kBitloadPayloadBytes = 1 + PhyDmt::kPackedBitloadBytes; // [margin_db][10B packed bitload]
+// [backoff_margin:u8][10B packed bitload][profile:(max_bits<<4)|margin][tone_mask:u32 LE]
+constexpr size_t kBitloadPayloadBytes = 1 + PhyDmt::kPackedBitloadBytes + 5;
 constexpr size_t kVerifyTargetBytes = 160;   // Bit-loaded PRBS verification payload (exercises multi-symbol PAPR + SCO)
 constexpr uint8_t kDefaultSnrMarginDb = 2;   // Baseline ADSL SNR margin (dB) above nominal AWGN thresholds
 constexpr uint8_t kMaxVerifyAttempts = 2;    // Failed bit-loaded verify attempts before +3 dB margin backoff
 constexpr uint8_t kMaxMarginBackoffDb = 12;  // Maximum automatic SNR margin backoff during Training
 constexpr uint64_t kLinkTimeoutUs = 2500000; // 2.5 s without valid RX -> drop back to Offline
 constexpr uint64_t kArqRetryUs = 65000;      // 65 ms ARQ retry interval
+
+size_t count_data_tones_in_mask(uint32_t mask) {
+    size_t c = 0;
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        if (PhyDmt::is_data_tone(k) && ((mask >> k) & 1u)) ++c;
+    }
+    return c;
+}
+
+uint32_t read_u32_le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
 
 uint8_t verify_pattern_byte(uint8_t step, size_t idx) {
     return static_cast<uint8_t>((step * 37u + idx * 73u + 19u) & 0xFFu);
@@ -47,6 +63,11 @@ void MacTdd::reset_to_dialing() {
     pending_st_ack_seq_ = 0;
     st_in_flight_seq_ = 0;
     st_in_flight_len_ = 0;
+    st_last_rx_seq_ = 0;
+    peer_requests_st_rx_ = false;
+    peer_snr_margin_db_ = cfg_.snr_margin_db;
+    peer_max_mod_bits_ = cfg_.max_mod_bits;
+    peer_tone_mask_ = cfg_.tone_mask;
     if (st_state_ == SpeedTestState::Running) {
         st_state_ = SpeedTestState::LinkLost;
         st_end_us_ = last_rx_valid_us_;
@@ -143,7 +164,9 @@ void MacTdd::finalize_rx_bit_loading() {
         const size_t lo = trim;
         const size_t hi = (n > 2 * trim) ? (n - trim) : n;
         const float inv = 1.0f / static_cast<float>(hi - lo);
-        const float margin = static_cast<float>(cfg_.snr_margin_db + train_margin_db_);
+        const float margin = static_cast<float>(active_snr_margin_db() + train_margin_db_);
+        const uint8_t max_mod = active_max_mod_bits();
+        const uint32_t mask = active_tone_mask();
         uint8_t col[kSoundingSteps];
         for (size_t k = 0; k < kDmtNumTones; ++k) {
             for (size_t i = 0; i < n; ++i) col[i] = snr_hist_[i][k];
@@ -156,16 +179,16 @@ void MacTdd::finalize_rx_bit_loading() {
             float mean_nsr = std::max(nsr_sum * inv, 1e-5f);
             float snr_db = -10.0f * std::log10(mean_nsr);
             showtime_snr_ema_[k] = std::clamp(snr_db, 0.0f, 45.0f);
-            avg_snr[k] = std::clamp(snr_db - margin, 0.0f, 45.0f);
+            avg_snr[k] = ((mask >> k) & 1u) ? std::clamp(snr_db - margin, 0.0f, 45.0f) : -100.0f;
         }
         PhyDmt::compute_bit_loading(avg_snr, rx_bits_);
-        // Enforce configured max modulation cap and tone mask.
+        // Enforce authoritative max modulation cap and tone mask.
         for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
             if (!PhyDmt::is_data_tone(k)) continue;
-            if (((cfg_.tone_mask >> k) & 1u) == 0u) {
+            if (((mask >> k) & 1u) == 0u) {
                 rx_bits_[k] = 0;
-            } else if (rx_bits_[k] > cfg_.max_mod_bits) {
-                rx_bits_[k] = cfg_.max_mod_bits;
+            } else if (rx_bits_[k] > max_mod) {
+                rx_bits_[k] = max_mod;
             }
         }
     } else {
@@ -177,19 +200,21 @@ bool MacTdd::propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency)
     if (emergency && train_margin_db_ < kMaxMarginBackoffDb) {
         train_margin_db_ = static_cast<uint8_t>(std::min<uint8_t>(train_margin_db_ + 3u, kMaxMarginBackoffDb));
     }
-    const float margin = static_cast<float>(cfg_.snr_margin_db + train_margin_db_);
+    const float margin = static_cast<float>(active_snr_margin_db() + train_margin_db_);
+    const uint8_t max_mod = active_max_mod_bits();
+    const uint32_t mask = active_tone_mask();
     float eff_snr[kDmtNumTones] = {};
     for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
-        eff_snr[k] = std::clamp(showtime_snr_ema_[k] - margin, 0.0f, 45.0f);
+        eff_snr[k] = ((mask >> k) & 1u) ? std::clamp(showtime_snr_ema_[k] - margin, 0.0f, 45.0f) : -100.0f;
     }
     uint8_t ideal[kDmtNumTones] = {};
     PhyDmt::compute_bit_loading(eff_snr, ideal);
     for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
         if (!PhyDmt::is_data_tone(k)) continue;
-        if (((cfg_.tone_mask >> k) & 1u) == 0u) {
+        if (((mask >> k) & 1u) == 0u) {
             ideal[k] = 0;
-        } else if (ideal[k] > cfg_.max_mod_bits) {
-            ideal[k] = cfg_.max_mod_bits;
+        } else if (ideal[k] > max_mod) {
+            ideal[k] = max_mod;
         }
     }
 
@@ -225,14 +250,17 @@ void MacTdd::start_speedtest(uint64_t now_us) {
         st_state_ = SpeedTestState::LinkLost;
         st_start_us_ = st_end_us_ = now_us;
         st_bytes_acked_ = 0;
+        st_rx_bytes_ = 0;
         return;
     }
     st_state_ = SpeedTestState::Running;
     st_start_us_ = now_us;
     st_end_us_ = 0;
     st_bytes_acked_ = 0;
+    st_rx_bytes_ = 0;
     st_in_flight_seq_ = 0;
     st_in_flight_len_ = 0;
+    st_last_rx_seq_ = 0;
 }
 
 void MacTdd::stop_speedtest(uint64_t now_us, SpeedTestState reason) {
@@ -246,7 +274,7 @@ void MacTdd::stop_speedtest(uint64_t now_us, SpeedTestState reason) {
 SpeedTestStatus MacTdd::speedtest_status(uint64_t now_us) {
     if (st_state_ == SpeedTestState::Running && now_us >= st_start_us_ + kSpeedTestDurationUs) {
         st_end_us_ = st_start_us_ + kSpeedTestDurationUs;
-        st_state_ = st_bytes_acked_ ? SpeedTestState::Complete : SpeedTestState::NoAcks;
+        st_state_ = (st_bytes_acked_ || st_rx_bytes_) ? SpeedTestState::Complete : SpeedTestState::NoAcks;
         st_in_flight_seq_ = 0;
         st_in_flight_len_ = 0;
     }
@@ -257,16 +285,23 @@ SpeedTestStatus MacTdd::speedtest_status(uint64_t now_us) {
     if (elapsed_us > kSpeedTestDurationUs) elapsed_us = kSpeedTestDurationUs;
     out.elapsed_ms = static_cast<uint16_t>(elapsed_us / 1000);
     out.bytes_acked = st_bytes_acked_;
-    out.bps = (elapsed_us > 0)
-                  ? static_cast<uint32_t>((static_cast<uint64_t>(st_bytes_acked_) * 8000000ULL) / elapsed_us)
+    out.rx_bytes = st_rx_bytes_;
+    uint64_t tx_us = std::min(elapsed_us, kSpeedTestPhaseUs);
+    uint64_t rx_us = (elapsed_us > kSpeedTestPhaseUs) ? (elapsed_us - kSpeedTestPhaseUs) : 0;
+    out.bps = (tx_us > 0)
+                  ? static_cast<uint32_t>((static_cast<uint64_t>(st_bytes_acked_) * 8000000ULL) / tx_us)
                   : 0;
+    out.rx_bps = (rx_us > 0)
+                     ? static_cast<uint32_t>((static_cast<uint64_t>(st_rx_bytes_) * 8000000ULL) / rx_us)
+                     : 0;
+    out.phase = (elapsed_us >= kSpeedTestPhaseUs) ? 1u : 0u;
     return out;
 }
 
 void MacTdd::check_timeout(uint64_t now_us) {
     if (st_state_ == SpeedTestState::Running && now_us >= st_start_us_ + kSpeedTestDurationUs) {
         st_end_us_ = st_start_us_ + kSpeedTestDurationUs;
-        st_state_ = st_bytes_acked_ ? SpeedTestState::Complete : SpeedTestState::NoAcks;
+        st_state_ = (st_bytes_acked_ || st_rx_bytes_) ? SpeedTestState::Complete : SpeedTestState::NoAcks;
     }
     if (link_state_ != LinkState::Idle &&
         (link_state_ != LinkState::Dialing || cfg_.role == NodeRole::Slave) &&
@@ -364,17 +399,25 @@ std::vector<uint8_t> MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitlo
         pending_st_ack_seq_ = 0;
     }
 
-    // On kBitloadStep or Showtime BitSwap, append [margin_db][10B packed RX bit-loading table] in robust BPSK.
+    // On kBitloadStep or Showtime BitSwap, append [backoff_margin][10B bitload][profile][4B tone_mask] in robust BPSK.
+    auto append_bitload_profile = [&](const uint8_t bits[kDmtNumTones]) {
+        uint8_t packed[PhyDmt::kPackedBitloadBytes];
+        PhyDmt::pack_bit_loading(bits, packed);
+        frame.push_back(train_margin_db_);
+        frame.insert(frame.end(), packed, packed + PhyDmt::kPackedBitloadBytes);
+        uint8_t prof = static_cast<uint8_t>((active_snr_margin_db() & 0x0Fu) |
+                                            ((active_max_mod_bits() & 0x07u) << 4));
+        uint32_t mask = active_tone_mask();
+        frame.push_back(prof);
+        frame.push_back(static_cast<uint8_t>(mask & 0xFFu));
+        frame.push_back(static_cast<uint8_t>((mask >> 8) & 0xFFu));
+        frame.push_back(static_cast<uint8_t>((mask >> 16) & 0xFFu));
+        frame.push_back(static_cast<uint8_t>((mask >> 24) & 0xFFu));
+    };
     if (link_state_ == LinkState::Training && train_step_ == kBitloadStep) {
-        uint8_t packed[PhyDmt::kPackedBitloadBytes];
-        PhyDmt::pack_bit_loading(rx_bits_, packed);
-        frame.push_back(train_margin_db_);
-        frame.insert(frame.end(), packed, packed + PhyDmt::kPackedBitloadBytes);
+        append_bitload_profile(rx_bits_);
     } else if (sending_bitswap) {
-        uint8_t packed[PhyDmt::kPackedBitloadBytes];
-        PhyDmt::pack_bit_loading(is_master ? pending_rx_bits_ : rx_bits_, packed);
-        frame.push_back(train_margin_db_);
-        frame.insert(frame.end(), packed, packed + PhyDmt::kPackedBitloadBytes);
+        append_bitload_profile(is_master ? pending_rx_bits_ : rx_bits_);
         if (!is_master) pending_bitswap_ack_ = false;
     } else if (link_state_ == LinkState::Training && train_step_ > kBitloadStep) {
         // Bit-loaded PRBS verification burst: target ~24 OFDM symbols (~7.5 ms) so high-SNR
@@ -518,19 +561,44 @@ std::vector<uint8_t> MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitlo
                 }
             }
         }
-        // Priority 3: Pico-to-Pico wire speedtest payload (fills burst up to safe DMA window limit).
-        if (st_state_ == SpeedTestState::Running && frame.size() + 4 <= max_payload) {
-            size_t st_len = max_payload - frame.size() - 3;
-            if (++st_seq_ == 0) st_seq_ = 1;
-            flags |= 0x80u;
-            frame.push_back(st_seq_);
-            frame.push_back(static_cast<uint8_t>(st_len & 0xFFu));
-            frame.push_back(static_cast<uint8_t>((st_len >> 8) & 0xFFu));
-            for (size_t i = 0; i < st_len; ++i) {
-                frame.push_back(static_cast<uint8_t>((st_seq_ + i * 73u) & 0xFFu));
+        // Priority 3: Pico-to-Pico bidirectional wire speedtest (Phase 1: TX bulk, Phase 2: RX request).
+        if (st_state_ == SpeedTestState::Running) {
+            uint64_t elapsed = (now_us > st_start_us_) ? (now_us - st_start_us_) : 0;
+            if (elapsed < kSpeedTestPhaseUs) {
+                if (frame.size() + 4 <= max_payload) {
+                    size_t st_len = max_payload - frame.size() - 3;
+                    if (++st_seq_ == 0) st_seq_ = 1;
+                    flags |= 0x80u;
+                    frame.push_back(st_seq_);
+                    frame.push_back(static_cast<uint8_t>(st_len & 0xFFu));
+                    frame.push_back(static_cast<uint8_t>((st_len >> 8) & 0xFFu));
+                    for (size_t i = 0; i < st_len; ++i) {
+                        frame.push_back(static_cast<uint8_t>((st_seq_ + i * 73u) & 0xFFu));
+                    }
+                    st_in_flight_seq_ = st_seq_;
+                    st_in_flight_len_ = static_cast<uint16_t>(st_len);
+                }
+            } else if (frame.size() + 3 <= max_payload) {
+                // Phase 2 (RX): send zero-length speedtest request so peer replies with a full bulk burst.
+                if (++st_seq_ == 0) st_seq_ = 1;
+                flags |= 0x80u;
+                frame.push_back(st_seq_);
+                frame.push_back(0);
+                frame.push_back(0);
             }
-            st_in_flight_seq_ = st_seq_;
-            st_in_flight_len_ = static_cast<uint16_t>(st_len);
+        } else if (peer_requests_st_rx_) {
+            peer_requests_st_rx_ = false;
+            if (frame.size() + 4 <= max_payload) {
+                size_t st_len = max_payload - frame.size() - 3;
+                if (++st_seq_ == 0) st_seq_ = 1;
+                flags |= 0x80u;
+                frame.push_back(st_seq_);
+                frame.push_back(static_cast<uint8_t>(st_len & 0xFFu));
+                frame.push_back(static_cast<uint8_t>((st_len >> 8) & 0xFFu));
+                for (size_t i = 0; i < st_len; ++i) {
+                    frame.push_back(static_cast<uint8_t>((st_seq_ + i * 73u) & 0xFFu));
+                }
+            }
         }
     }
 
@@ -583,7 +651,6 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             if (end + 3 > len) return false;
             size_t st_len = static_cast<size_t>(frame[end + 1]) |
                             (static_cast<size_t>(frame[end + 2]) << 8);
-            if (!st_len) return false;
             end += 3 + st_len;
             if (end > len) return false;
         }
@@ -592,7 +659,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
         return false;
     }
 
-    // Reject invalid tone codes, padding and profiles below the minimum
+    // Reject invalid tone codes, padding, profile settings, and profiles below the minimum
     // budget before a control frame can change either direction.
     if (ftype == MacFrameType::BitSwap || ftype == MacFrameType::BitSwapAck ||
         ((ftype == MacFrameType::Train || ftype == MacFrameType::TrainAck) && frame[6] == kBitloadStep)) {
@@ -602,6 +669,16 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
         PhyDmt::pack_bit_loading(bits, packed);
         if (std::memcmp(packed, table, sizeof(packed)) ||
             dmt_raw_bitrate(bits) < 8 * kSampleRateHz / kDmtSymLen) return false;
+        uint8_t prof = frame[kMacHeaderBytes + 1 + PhyDmt::kPackedBitloadBytes];
+        uint8_t prof_margin = prof & 0x0Fu;
+        uint8_t prof_max_mod = (prof >> 4) & 0x07u;
+        uint32_t prof_mask = read_u32_le(frame + kMacHeaderBytes + 2 + PhyDmt::kPackedBitloadBytes);
+        if (prof_margin > 12 ||
+            !(prof_max_mod == 1 || prof_max_mod == 2 || prof_max_mod == 4 || prof_max_mod == 6) ||
+            (prof_mask & ~kDefaultToneMask) != 0u ||
+            count_data_tones_in_mask(prof_mask) < 8) {
+            return false;
+        }
     }
 
     if (!is_master && ftype == MacFrameType::Dial) {
@@ -645,6 +722,10 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
         if (step == kBitloadStep) {
             if (snr_samples_ == 0) accumulate_sounding(snr_per_tone_db);
             train_margin_db_ = std::min<uint8_t>(frame[kMacHeaderBytes], kMaxMarginBackoffDb);
+            uint8_t prof = frame[kMacHeaderBytes + 1 + PhyDmt::kPackedBitloadBytes];
+            peer_snr_margin_db_ = prof & 0x0Fu;
+            peer_max_mod_bits_ = (prof >> 4) & 0x07u;
+            peer_tone_mask_ = read_u32_le(frame + kMacHeaderBytes + 2 + PhyDmt::kPackedBitloadBytes);
             finalize_rx_bit_loading();
             PhyDmt::unpack_bit_loading(frame + kMacHeaderBytes + 1, tx_bits_);
         }
@@ -674,6 +755,10 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
                 (link_state_ == LinkState::Training && train_step_ == kTrainingSteps - 1))) {
         if (frame[6] == static_cast<uint8_t>(bit_swap_seq_ + 1)) {
             link_state_ = LinkState::Showtime;
+            uint8_t prof = frame[kMacHeaderBytes + 1 + PhyDmt::kPackedBitloadBytes];
+            peer_snr_margin_db_ = prof & 0x0Fu;
+            peer_max_mod_bits_ = (prof >> 4) & 0x07u;
+            peer_tone_mask_ = read_u32_le(frame + kMacHeaderBytes + 2 + PhyDmt::kPackedBitloadBytes);
             PhyDmt::unpack_bit_loading(frame + kMacHeaderBytes + 1, tx_bits_);
             uint8_t new_rx[kDmtNumTones];
             if (propose_bit_swap_rx(new_rx, showtime_crc_streak_ >= 3)) {
@@ -729,7 +814,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
 
     // --- Showtime Data Demux ---
     if (frame[6] != 0 && st_state_ == SpeedTestState::Running && frame[6] == st_in_flight_seq_) {
-        if (now_us <= st_start_us_ + kSpeedTestDurationUs) {
+        if (now_us <= st_start_us_ + kSpeedTestPhaseUs + 500000ULL) {
             st_bytes_acked_ += st_in_flight_len_;
         }
         st_in_flight_seq_ = 0;
@@ -810,8 +895,17 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
         size_t rx_st_len = static_cast<size_t>(frame[pos]) |
                            (static_cast<size_t>(frame[pos + 1]) << 8);
         pos += 2;
-        if (pos + rx_st_len <= len) {
+        if (rx_st_len == 0) {
+            peer_requests_st_rx_ = true;
+        } else if (pos + rx_st_len <= len) {
             pending_st_ack_seq_ = rx_st_seq;
+            if (st_state_ == SpeedTestState::Running &&
+                now_us >= st_start_us_ + kSpeedTestPhaseUs &&
+                now_us <= st_start_us_ + kSpeedTestDurationUs &&
+                rx_st_seq != st_last_rx_seq_) {
+                st_last_rx_seq_ = rx_st_seq;
+                st_rx_bytes_ += static_cast<uint32_t>(rx_st_len);
+            }
             pos += rx_st_len;
         }
     }

@@ -41,8 +41,11 @@ struct VoicePacket {
 struct SpeedTestStatus {
     SpeedTestState state = SpeedTestState::Idle;
     uint16_t elapsed_ms = 0;
-    uint32_t bytes_acked = 0;
-    uint32_t bps = 0;
+    uint32_t bytes_acked = 0; // Phase 1 TX bytes acknowledged
+    uint32_t bps = 0;         // Phase 1 TX goodput (bps)
+    uint32_t rx_bytes = 0;    // Phase 2 RX bytes received
+    uint32_t rx_bps = 0;      // Phase 2 RX goodput (bps)
+    uint8_t phase = 0;        // 0 = TX, 1 = RX
 };
 
 // ADSL-style Offline -> Dialing -> Training (Sounding, Bit-Loading & Verification) -> Showtime MAC.
@@ -52,7 +55,8 @@ public:
     static constexpr uint8_t kBitloadStep = 32;   // Step 32: exchange negotiated bit-loading tables + margin
     static constexpr uint8_t kVerifySteps = 6;    // Steps 33..38: bit-loaded PRBS verification bursts
     static constexpr uint8_t kTrainingSteps = kSoundingSteps + 1 + kVerifySteps;
-    static constexpr uint64_t kSpeedTestDurationUs = 12000000; // 12 s Pico-to-Pico wire speedtest
+    static constexpr uint64_t kSpeedTestDurationUs = 12000000; // 12 s total (6 s TX + 6 s RX)
+    static constexpr uint64_t kSpeedTestPhaseUs = 6000000;     // 6 s per direction
 
     explicit MacTdd(const ModemConfig& cfg = {});
 
@@ -99,8 +103,20 @@ private:
     void accumulate_sounding(const float snr_per_tone_db[kDmtNumTones]);
     void finalize_rx_bit_loading();
     bool propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency);
+    uint8_t active_snr_margin_db() const {
+        return (cfg_.role == NodeRole::Slave) ? peer_snr_margin_db_ : cfg_.snr_margin_db;
+    }
+    uint8_t active_max_mod_bits() const {
+        return (cfg_.role == NodeRole::Slave) ? peer_max_mod_bits_ : cfg_.max_mod_bits;
+    }
+    uint32_t active_tone_mask() const {
+        return (cfg_.role == NodeRole::Slave) ? peer_tone_mask_ : cfg_.tone_mask;
+    }
 
     ModemConfig cfg_;
+    uint8_t peer_snr_margin_db_ = 2;
+    uint8_t peer_max_mod_bits_ = 6;
+    uint32_t peer_tone_mask_ = kDefaultToneMask;
     LinkState link_state_ = LinkState::Idle;
     uint8_t session_id_ = 1;
     uint8_t train_step_ = 0;
@@ -141,15 +157,18 @@ private:
     uint32_t rx_frames_total_ = 0;
     uint32_t crc_errors_total_ = 0;
 
-    // Pico-to-Pico wire speedtest state.
+    // Pico-to-Pico bidirectional wire speedtest state (Phase 1: TX, Phase 2: RX).
     SpeedTestState st_state_ = SpeedTestState::Idle;
     uint64_t st_start_us_ = 0;
     uint64_t st_end_us_ = 0;
     uint32_t st_bytes_acked_ = 0;
+    uint32_t st_rx_bytes_ = 0;
     uint8_t st_seq_ = 0;
     uint8_t st_in_flight_seq_ = 0;
     uint16_t st_in_flight_len_ = 0;
+    uint8_t st_last_rx_seq_ = 0;
     uint8_t pending_st_ack_seq_ = 0;
+    bool peer_requests_st_rx_ = false;
 };
 
 } // namespace spldsl

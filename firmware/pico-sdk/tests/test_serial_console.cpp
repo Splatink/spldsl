@@ -97,14 +97,13 @@ void test_slip_coexistence() {
     assert(static_cast<uint8_t>(h.out[1]) == 0x02);
     assert(static_cast<uint8_t>(h.out.back()) == 0xC0);
 
-    // Pressing Enter switches from SLIP -> TUI
+    // Pressing Enter switches directly from SLIP -> CLI
     h.clear_out();
     console.on_rx_byte('\r', t += 10000);
-    assert(console.mode() == SerialConsole::Mode::Tui);
-    assert(h.out.find("spldsl") != std::string::npos);
-    assert(h.out.find("Showtime") != std::string::npos);
+    assert(console.mode() == SerialConsole::Mode::Cli);
+    assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
 
-    // Receiving a valid SLIP TX frame while in TUI auto-switches back to SLIP!
+    // Receiving a valid SLIP TX frame while in CLI auto-switches back to SLIP!
     h.clear_tx();
     const uint8_t retrain_slip[] = {0xC0, 0x03, 0x04, 0x01, 0x00, 0xC0};
     for (uint8_t b : retrain_slip) console.on_rx_byte(b, t += 1000);
@@ -113,104 +112,6 @@ void test_slip_coexistence() {
     assert(h.tx_packets[0].size() == 3 && h.tx_packets[0][0] == 0x04 && h.tx_packets[0][1] == 0x01);
 
     std::printf("  [PASS] SLIP coexistence & auto-switching\n");
-}
-
-void test_tui_features() {
-    Harness h;
-    SerialConsole console("SPLDSL-PICO-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
-    uint64_t t = 1000000;
-    auto snap = make_showtime_stats();
-    auto raw = serialize_stats(snap);
-    PhyCounters phy;
-    phy.tx_dur_us = 14200;
-    phy.demod_us = 9100;
-    console.on_stats_update(snap, raw.data(), raw.size(), phy, t);
-
-    // Enter TUI
-    console.on_rx_byte('\r', t += 10000);
-    assert(console.mode() == SerialConsole::Mode::Tui);
-    assert(console.tui_page() == SerialConsole::TuiPage::Monitor);
-
-    // Scope sample cycling 64 -> 16 -> 32 -> 64
-    assert(console.scope_samples() == 64);
-    console.on_rx_byte('s', t += 1000);
-    assert(console.scope_samples() == 16);
-    console.on_rx_byte('s', t += 1000);
-    assert(console.scope_samples() == 32);
-    console.on_rx_byte('s', t += 1000);
-    assert(console.scope_samples() == 64);
-
-    // Pause, zoom, SNR/Bits toggles (never both off)
-    console.on_rx_byte(' ', t += 1000);
-    assert(console.scope_paused());
-    console.on_rx_byte('z', t += 1000);
-    assert(console.scope_zoomed());
-    console.on_rx_byte('z', t += 1000);
-    assert(!console.scope_zoomed());
-
-    console.on_rx_byte('n', t += 1000);
-    assert(!console.show_snr() && console.show_bits());
-    console.on_rx_byte('b', t += 1000);
-    assert(console.show_snr() && !console.show_bits());
-
-    // Switch to Diagnostics (2)
-    h.clear_out();
-    console.on_rx_byte('2', t += 1000);
-    assert(console.tui_page() == SerialConsole::TuiPage::Diagnostics);
-    assert(h.out.find("LINE DIAGNOSTICS") != std::string::npos);
-    assert(h.out.find("Est. attenuation") != std::string::npos);
-    assert(h.out.find("64-QAM") != std::string::npos);
-
-    // Retrain (r)
-    h.clear_tx();
-    console.on_rx_byte('r', t += 1000);
-    assert(h.tx_packets.size() == 1);
-    assert(h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Config));
-    assert(h.tx_packets[0][1] == 1);
-
-    // Event log (3) + CSV dump (e)
-    h.clear_out();
-    console.on_rx_byte('3', t += 1000);
-    assert(console.tui_page() == SerialConsole::TuiPage::EventLog);
-    assert(h.out.find("Retrain requested") != std::string::npos);
-    h.clear_out();
-    console.on_rx_byte('e', t += 1000);
-    assert(h.out.find("Time,Event\r\n") != std::string::npos);
-    // Next key returns to TUI
-    h.clear_out();
-    console.on_rx_byte(' ', t += 1000);
-    assert(h.out.find("EVENT LOG") != std::string::npos);
-
-    // Messages (4) + compose (m) + ACK
-    h.clear_tx();
-    feed_str(console, "mHello wire!\r", t);
-    assert(console.tui_page() == SerialConsole::TuiPage::Messages);
-    assert(h.tx_packets.size() == 1);
-    assert(h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Text));
-    uint16_t seq = static_cast<uint16_t>(h.tx_packets[0][1]) | (static_cast<uint16_t>(h.tx_packets[0][2]) << 8);
-    auto ack = make_ble_text_ack_packet(seq);
-    console.on_rx_packet(ack.data(), ack.size(), t += 10000);
-    h.clear_out();
-    console.on_rx_byte(0x0C, t += 1000); // Ctrl-L redraw
-    assert(h.out.find("[delivered]") != std::string::npos);
-
-    // Speedtest (5) + start (t) + report + stop (t)
-    h.clear_tx();
-    console.on_rx_byte('5', t += 1000);
-    assert(console.tui_page() == SerialConsole::TuiPage::Speedtest);
-    console.on_rx_byte('t', t += 1000);
-    assert(console.speedtest_running());
-    assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::SpeedTest) &&
-           h.tx_packets[0][1] == 1);
-    auto rep = make_ble_speedtest_packet(SpeedTestState::Running, 4000, 95000, 190000);
-    console.on_rx_packet(rep.data(), rep.size(), t += 100000);
-    h.clear_out();
-    console.on_rx_byte(0x0C, t += 1000);
-    assert(h.out.find("190.0 kbps") != std::string::npos);
-    console.on_rx_byte('t', t += 1000);
-    assert(!console.speedtest_running());
-
-    std::printf("  [PASS] TUI pages, scope/tone controls, retrain, CSV, ARQ chat, speedtest\n");
 }
 
 void test_cisco_cli() {
@@ -222,10 +123,9 @@ void test_cisco_cli() {
     PhyCounters phy;
     console.on_stats_update(snap, raw.data(), raw.size(), phy, t);
 
-    // Enter TUI then switch to CLI with 'c' — starts directly at '#' (no useless enable gate!)
-    console.on_rx_byte('\r', t += 1000);
+    // Pressing Enter enters CLI directly at '#'
     h.clear_out();
-    console.on_rx_byte('c', t += 1000);
+    console.on_rx_byte('\r', t += 1000);
     assert(console.mode() == SerialConsole::Mode::Cli);
     assert(console.cli_mode() == SerialConsole::CliMode::Exec);
     assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
@@ -235,7 +135,7 @@ void test_cisco_cli() {
     console.on_rx_byte('?', t += 1000);
     assert(h.out.find("configure") != std::string::npos);
     assert(h.out.find("show") != std::string::npos);
-    assert(h.out.find("tui") != std::string::npos);
+    assert(h.out.find("slip") != std::string::npos);
 
     // Show commands with abbreviations work immediately
     h.clear_out();
@@ -258,6 +158,26 @@ void test_cisco_cli() {
     h.clear_out();
     feed_str(console, "sh\tver\r", t);
     assert(h.out.find("SPLDSL Mini-ADSL") != std::string::npos);
+
+    // Bidirectional TX + RX speedtest via CLI
+    h.clear_tx();
+    feed_str(console, "speedtest start\r", t);
+    assert(console.speedtest_running());
+    assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::SpeedTest) &&
+           h.tx_packets[0][1] == 1);
+    auto rep_done = make_ble_speedtest_packet(SpeedTestState::Complete, 12000, 60000, 80000, 58500, 78000, 1);
+    h.clear_out();
+    console.on_rx_packet(rep_done.data(), rep_done.size(), t += 100000);
+    assert(!console.speedtest_running());
+    assert(h.out.find("TX 80.0 kbps") != std::string::npos);
+    assert(h.out.find("RX 78.0 kbps") != std::string::npos);
+
+    h.clear_out();
+    feed_str(console, "sh speedtest\r", t);
+    assert(h.out.find("TX Goodput") != std::string::npos);
+    assert(h.out.find("80.0 kbps") != std::string::npos);
+    assert(h.out.find("RX Goodput") != std::string::npos);
+    assert(h.out.find("78.0 kbps") != std::string::npos);
 
     // Configure terminal -> hostname -> interface dsl 0 -> real DSL line settings
     h.clear_tx();
@@ -322,17 +242,11 @@ void test_cisco_cli() {
     std::string sent_txt(reinterpret_cast<const char*>(h.tx_packets[0].data() + 3), h.tx_packets[0].size() - 3);
     assert(sent_txt == "hello from cisco cli");
 
-    // Switch back to TUI from CLI
-    feed_str(console, "tui\r", t);
-    assert(console.mode() == SerialConsole::Mode::Tui);
-
-    // Switch back to CLI and exit to SLIP
-    console.on_rx_byte('c', t += 1000);
-    assert(console.mode() == SerialConsole::Mode::Cli);
+    // Exit CLI back to SLIP
     feed_str(console, "slip\r", t);
     assert(console.mode() == SerialConsole::Mode::Slip);
 
-    std::printf("  [PASS] Cisco-like CLI (direct #, real DSL line config, show, tui/slip)\n");
+    std::printf("  [PASS] Cisco-like CLI (direct #, real DSL line config, TX+RX speedtest, show, slip)\n");
 }
 
 } // namespace
@@ -340,7 +254,6 @@ void test_cisco_cli() {
 int main() {
     std::printf("Running test_serial_console...\n");
     test_slip_coexistence();
-    test_tui_features();
     test_cisco_cli();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;

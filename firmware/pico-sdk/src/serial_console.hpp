@@ -19,6 +19,9 @@ struct SpeedTestSample {
     uint16_t elapsed_ms = 0;
     uint32_t bytes_acked = 0;
     uint32_t bps = 0;
+    uint32_t rx_bytes = 0;
+    uint32_t rx_bps = 0;
+    uint8_t phase = 0;
     SpeedTestState state = SpeedTestState::Idle;
 };
 
@@ -26,16 +29,7 @@ class SerialConsole {
 public:
     enum class Mode : uint8_t {
         Slip = 0,
-        Tui = 1,
-        Cli = 2,
-    };
-
-    enum class TuiPage : uint8_t {
-        Monitor = 0,
-        Diagnostics = 1,
-        EventLog = 2,
-        Messages = 3,
-        Speedtest = 4,
+        Cli = 1,
     };
 
     enum class CliMode : uint8_t {
@@ -63,26 +57,19 @@ public:
     // Feed incoming RX packet from Core 1 (Text, TextAck, Voice, SpeedTest).
     void on_rx_packet(const uint8_t* data, size_t len, uint64_t now_us);
 
-    // Periodic tick from Core 0 (handles TUI refresh and 1 Hz SLIP log emission).
+    // Periodic tick from Core 0 (handles 1 Hz SLIP log emission).
     void tick(uint64_t now_us, bool usb_connected);
 
     // Explicit mode switches (also usable by tests).
-    void enter_tui(uint64_t now_us);
     void enter_cli(uint64_t now_us, bool show_banner = true);
     void enter_slip();
 
     // Inspection accessors.
     Mode mode() const { return mode_; }
-    TuiPage tui_page() const { return tui_page_; }
     CliMode cli_mode() const { return cli_mode_; }
     const ModemConfig& dsl_config() const { return dsl_cfg_; }
     const char* hostname() const { return hostname_; }
     bool speedtest_running() const { return st_running_; }
-    bool scope_paused() const { return scope_paused_; }
-    bool scope_zoomed() const { return scope_zoomed_; }
-    uint8_t scope_samples() const { return scope_samples_; }
-    bool show_snr() const { return show_snr_; }
-    bool show_bits() const { return show_bits_; }
     size_t event_count() const { return log_count_; }
     size_t message_count() const { return msg_count_; }
 
@@ -92,7 +79,6 @@ private:
     static constexpr size_t kMaxLogEntries = 48;
     static constexpr size_t kMaxLogText = 64;
     static constexpr size_t kMaxChatEntries = 24;
-    static constexpr size_t kMaxSpeedSamples = 48;
     static constexpr size_t kMaxCliLine = 96;
     static constexpr size_t kMaxCliHistory = 16;
     static constexpr uint16_t kChatSeqMask = 0x03FFu;
@@ -143,7 +129,7 @@ private:
     static const char* speedtest_state_name(SpeedTestState st, bool linked);
     static const char* role_name(NodeRole role);
 
-    // Modem actions shared by TUI and CLI
+    // Modem actions
     bool action_retrain(uint64_t now_us);
     bool action_apply_config(uint64_t now_us, const char* log_reason);
     bool action_speedtest(bool start, uint64_t now_us);
@@ -151,24 +137,6 @@ private:
 
     // SLIP parser helper (shared across modes for seamless auto-switch back to SLIP)
     bool feed_slip_byte(uint8_t b);
-
-    // TUI methods
-    void handle_tui_byte(uint8_t b, uint64_t now_us);
-    void handle_tui_key(int key, uint64_t now_us);
-    void handle_tui_compose_key(int key, uint64_t now_us);
-    void render_tui(uint64_t now_us);
-    void render_tui_header();
-    void render_tui_summary();
-    void render_tui_monitor();
-    void render_tui_scope(int rows);
-    void render_tui_tones(int rows);
-    void render_tui_diagnostics();
-    void render_tui_event_log();
-    void render_tui_messages();
-    void render_tui_speedtest();
-    void render_tui_help_overlay();
-    void render_tui_footer(uint64_t now_us);
-    void dump_event_log_csv();
 
     // CLI methods (Cisco IOS-like)
     void handle_cli_byte(uint8_t b, uint64_t now_us);
@@ -209,10 +177,7 @@ private:
     // Mode & timing
     Mode mode_ = Mode::Slip;
     uint64_t boot_us_ = 0;
-    uint64_t session_start_us_ = 0;
-    uint64_t last_tui_render_us_ = 0;
     uint64_t last_slip_log_us_ = 0;
-    bool tui_dirty_ = true;
 
     // SLIP receiver state
     uint8_t slip_buf_[kMaxSlipBuf] = {};
@@ -228,7 +193,6 @@ private:
     bool has_stats_ = false;
     StatsSnapshot raw_stats_ = {};
     StatsSnapshot smooth_stats_ = {};
-    StatsSnapshot captured_scope_ = {};
     uint64_t last_stats_us_ = 0;
     LinkState last_link_state_ = LinkState::Idle;
     PhyCounters phy_ = {};
@@ -246,14 +210,11 @@ private:
     bool st_running_ = false;
     bool st_has_report_ = false;
     SpeedTestSample st_latest_ = {};
-    SpeedTestSample st_samples_[kMaxSpeedSamples] = {};
-    size_t st_sample_count_ = 0;
 
     // Event log ring
     LogEntry logs_[kMaxLogEntries] = {};
     size_t log_head_ = 0;
     size_t log_count_ = 0;
-    size_t log_scroll_ = 0;
 
     // ARQ chat messages ring
     ChatEntry msgs_[kMaxChatEntries] = {};
@@ -261,22 +222,6 @@ private:
     size_t msg_count_ = 0;
     uint16_t next_text_seq_ = 1;
     char chat_status_[40] = "ARQ ready";
-
-    // TUI state
-    TuiPage tui_page_ = TuiPage::Monitor;
-    bool scope_paused_ = false;
-    bool scope_zoomed_ = false;
-    uint8_t scope_samples_ = 64; // 16, 32, or 64
-    bool show_snr_ = true;
-    bool show_bits_ = true;
-    uint8_t monitor_focus_ = 0; // 0 = scope, 1 = tones
-    int8_t scope_cursor_ = -1;  // -1 = off, 0..scope_samples_-1
-    int8_t tone_cursor_ = -1;   // -1 = off, 0..31
-    bool tui_help_open_ = false;
-    bool tui_csv_open_ = false;
-    bool tui_composing_ = false;
-    char compose_buf_[kMaxTextPayload + 1] = {};
-    size_t compose_len_ = 0;
 
     // CLI state
     CliMode cli_mode_ = CliMode::Exec;

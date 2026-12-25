@@ -21,5 +21,10 @@ export function speedTestLabel(state: SpeedTestState, linked: boolean): string {
 }
 
 export function formatTestSpeed(report: SpeedTestReport): string {
-  return (report.bps / 1000).toFixed(1) + ' kbps';
+  const tx = (report.bps / 1000).toFixed(1);
+  if (report.rxBps !== undefined) {
+    const rx = (report.rxBps / 1000).toFixed(1);
+    return `TX ${tx} / RX ${rx} kbps`;
+  }
+  return tx + ' kbps';
 }

@@ -21,7 +21,7 @@ enum class BleMsgType : uint8_t {
     Voice = 0x03,      // [type][codec_mode][seq][voice bytes...]
     Config = 0x04,     // [type][action: 0=noop, 1=retrain][role: 0=keep, 1=Master, 2=Slave]
     Ping = 0x05,       // [type][id]
-    SpeedTest = 0x06,  // TX: [0x06][action: 0=stop, 1=start] | RX: [0x06][state][elapsed_ms:u16][bytes:u32][bps:u32]
+    SpeedTest = 0x06,  // TX: [0x06][action: 0=stop, 1=start] | RX: [0x06][state][elapsed_ms:u16][tx_bytes:u32][tx_bps:u32][rx_bytes:u32][rx_bps:u32][phase:u8]
 };
 
 enum class SpeedTestState : uint8_t {
@@ -69,6 +69,8 @@ std::vector<uint8_t> make_ble_text_packet(uint16_t seq, const uint8_t* text, siz
 std::vector<uint8_t> make_ble_text_ack_packet(uint16_t seq);
 std::vector<uint8_t> make_ble_voice_packet(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len);
 std::vector<uint8_t> make_ble_speedtest_packet(SpeedTestState state, uint16_t elapsed_ms,
-                                               uint32_t bytes_acked, uint32_t bps);
+                                               uint32_t bytes_acked, uint32_t bps,
+                                               uint32_t rx_bytes = 0, uint32_t rx_bps = 0,
+                                               uint8_t phase = 0);
 
 } // namespace spldsl

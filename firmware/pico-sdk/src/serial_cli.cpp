@@ -30,7 +30,6 @@ constexpr CmdHelp kExecCmds[] = {
     {"speedtest", "Start or stop Pico-to-Pico wire bandwidth test"},
     {"terminal",  "Set terminal line parameters (terminal monitor)"},
     {"test",      "Run wire diagnostic tests (test bandwidth)"},
-    {"tui",       "Switch to the live graphical TUI monitor"},
 };
 
 constexpr CmdHelp kConfigCmds[] = {
@@ -41,7 +40,6 @@ constexpr CmdHelp kConfigCmds[] = {
     {"interface", "Select DSL interface to configure (interface dsl 0)"},
     {"no",        "Negate a setting (no terminal monitor)"},
     {"terminal",  "Enable console async notifications (terminal monitor)"},
-    {"tui",       "Switch to the live graphical TUI monitor"},
 };
 
 constexpr CmdHelp kConfigIfCmds[] = {
@@ -53,7 +51,6 @@ constexpr CmdHelp kConfigIfCmds[] = {
     {"no",       "Negate a setting (no shutdown, no dsl sra, no dsl tone <k>)"},
     {"retrain",  "Force DMT channel sounding and bit-loading retrain"},
     {"shutdown", "Administratively shut down interface dsl 0 (High-Z)"},
-    {"tui",      "Switch to the live graphical TUI monitor"},
 };
 
 constexpr CmdHelp kDslSubCmds[] = {
@@ -619,16 +616,12 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         enter_slip();
         return;
     }
-    if (std::strcmp(cmd, "tui") == 0) {
-        enter_tui(now_us);
-        return;
-    }
     if (std::strcmp(cmd, "help") == 0) {
         write_str("SPLDSL Console help:\r\n"
                   "  Type '?' at any prompt for context-sensitive command help.\r\n"
                   "  Use Tab for command completion and Up/Down for command history.\r\n"
                   "  Use 'configure terminal' -> 'interface dsl 0' to configure real DSL line settings.\r\n"
-                  "  Type 'tui' to switch to the live TUI monitor, or 'slip' for Web Serial.\r\n");
+                  "  Type 'slip' or 'exit' to return to binary SLIP mode (Web Serial).\r\n");
         return;
     }
     if (std::strcmp(cmd, "show") == 0) {
@@ -673,7 +666,7 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
             }
         }
         if (action_speedtest(start, now_us)) {
-            write_str(start ? "Bandwidth test started (12 s wire test; 'show speedtest' or Ctrl-C to stop).\r\n"
+            write_str(start ? "Bandwidth test started (6 s TX + 6 s RX; 'show speedtest' or Ctrl-C to stop).\r\n"
                             : "Bandwidth test stop requested.\r\n");
         } else {
             write_str("% Cannot start bandwidth test (link must be in Showtime).\r\n");
@@ -701,7 +694,6 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         } else if (std::strcmp(sub, "logging") == 0) {
             log_count_ = 0;
             log_head_ = 0;
-            log_scroll_ = 0;
             write_str("Event log cleared.\r\n");
         } else if (std::strcmp(sub, "messages") == 0) {
             msg_count_ = 0;
@@ -756,10 +748,6 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
     }
     if (std::strcmp(cmd, "exit") == 0) {
         cli_mode_ = iface_mode ? CliMode::Config : CliMode::Exec;
-        return;
-    }
-    if (std::strcmp(cmd, "tui") == 0) {
-        enter_tui(now_us);
         return;
     }
     if (std::strcmp(cmd, "do") == 0) {
@@ -1062,7 +1050,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "  Uptime       : %s\r\n"
                   "  Baseband PHY : 250 kHz, 64-pt Q15 FFT, 12-sample CP, 26 data tones + 2 pilots\r\n"
                   "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM, K=5 Soft Viterbi FEC\r\n"
-                  "  Console      : USB CDC (SLIP + ANSI TUI + Cisco-like CLI)\r\n",
+                  "  Console      : USB CDC (SLIP + Cisco-like CLI)\r\n",
                   hostname_, default_node_name_, role_name(dsl_cfg_.role), up);
         return;
     }
@@ -1189,7 +1177,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             return;
         }
         if (std::strcmp(dsub, "scope") == 0) {
-            uint8_t cnt = scope_samples_;
+            uint8_t cnt = 64;
             if (ntoks >= 3) {
                 int req = std::atoi(toks[2]);
                 if (req == 16 || req == 32 || req == 64) cnt = static_cast<uint8_t>(req);
@@ -1243,16 +1231,23 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             write_fmt("Bandwidth test: %s (run 'speedtest start' when in Showtime)\r\n", label);
             return;
         }
-        char kbps[16], sec_s[16], kb_s[16];
-        fmt1(kbps, sizeof(kbps), static_cast<float>(st_latest_.bps) / 1000.0f);
+        char tx_k[16], rx_k[16], sec_s[16], tx_kb[16], rx_kb[16];
+        fmt1(tx_k, sizeof(tx_k), static_cast<float>(st_latest_.bps) / 1000.0f);
+        fmt1(rx_k, sizeof(rx_k), static_cast<float>(st_latest_.rx_bps) / 1000.0f);
         fmt1(sec_s, sizeof(sec_s), static_cast<float>(st_latest_.elapsed_ms) / 1000.0f);
-        fmt1(kb_s, sizeof(kb_s), static_cast<float>(st_latest_.bytes_acked) / 1000.0f);
-        write_fmt("Bandwidth test status : %s\r\n"
-                  "  Goodput             : %s kbps (%lu bps)\r\n"
-                  "  Elapsed             : %s s\r\n"
-                  "  Acknowledged        : %s kB (%lu bytes)\r\n",
-                  label, kbps, static_cast<unsigned long>(st_latest_.bps),
-                  sec_s, kb_s, static_cast<unsigned long>(st_latest_.bytes_acked));
+        fmt1(tx_kb, sizeof(tx_kb), static_cast<float>(st_latest_.bytes_acked) / 1000.0f);
+        fmt1(rx_kb, sizeof(rx_kb), static_cast<float>(st_latest_.rx_bytes) / 1000.0f);
+        const char* phase_s = (st_latest_.state == SpeedTestState::Running)
+                                  ? (st_latest_.phase ? " (RX phase)" : " (TX phase)")
+                                  : "";
+        write_fmt("Bandwidth test status : %s%s\r\n"
+                  "  TX Goodput          : %s kbps (%lu bps, %s kB / %lu bytes)\r\n"
+                  "  RX Goodput          : %s kbps (%lu bps, %s kB / %lu bytes)\r\n"
+                  "  Elapsed             : %s s\r\n",
+                  label, phase_s,
+                  tx_k, static_cast<unsigned long>(st_latest_.bps), tx_kb, static_cast<unsigned long>(st_latest_.bytes_acked),
+                  rx_k, static_cast<unsigned long>(st_latest_.rx_bps), rx_kb, static_cast<unsigned long>(st_latest_.rx_bytes),
+                  sec_s);
         return;
     }
 
