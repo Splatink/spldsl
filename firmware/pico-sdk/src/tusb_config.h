@@ -1,16 +1,31 @@
 #ifndef _SPLDSL_TUSB_CONFIG_H
 #define _SPLDSL_TUSB_CONFIG_H
 
-#include "pico/stdio_usb.h"
-
 #define CFG_TUSB_RHPORT0_MODE   (OPT_MODE_DEVICE)
 
 #ifndef CFG_TUSB_OS
 #define CFG_TUSB_OS             (OPT_OS_PICO)
 #endif
 
-// Dual CDC: CDC 0 = "SPLDSL CLI" (pico_stdio_usb), CDC 1 = "SPLDSL Data" (COBS binary sideband)
-#define CFG_TUD_CDC             (2)
+#ifndef CFG_TUSB_MEM_SECTION
+#define CFG_TUSB_MEM_SECTION
+#endif
+
+#ifndef CFG_TUSB_MEM_ALIGN
+#define CFG_TUSB_MEM_ALIGN      __attribute__((aligned(4)))
+#endif
+
+#ifndef CFG_TUD_ENDPOINT0_SIZE
+#define CFG_TUD_ENDPOINT0_SIZE  (64)
+#endif
+
+// Composite USB device:
+// - CDC 0 (ACM): "SPLDSL CLI" (Cisco IOS-like serial console)
+// - CDC-NCM:     "SPLDSL Ethernet" (L2 Ethernet bridge over copper DSL)
+#define CFG_TUD_CDC             (1)
+#define CFG_TUD_NCM             (1)
+#define CFG_TUD_ECM_RNDIS       (0)
+#define CFG_TUD_VENDOR          (0)
 
 #ifndef CFG_TUD_CDC_RX_BUFSIZE
 #define CFG_TUD_CDC_RX_BUFSIZE  (512)
@@ -22,6 +37,11 @@
 #define CFG_TUD_CDC_EP_BUFSIZE  (64)
 #endif
 
-#define CFG_TUD_VENDOR          (0)
+// CDC-NCM Ethernet buffers (single NTB per direction to keep RP2040 SRAM lean).
+#define CFG_TUD_NET_MTU             (1514)
+#define CFG_TUD_NCM_IN_NTB_MAX_SIZE (2048)
+#define CFG_TUD_NCM_OUT_NTB_MAX_SIZE (2048)
+#define CFG_TUD_NCM_IN_NTB_N        (1)
+#define CFG_TUD_NCM_OUT_NTB_N       (1)
 
 #endif

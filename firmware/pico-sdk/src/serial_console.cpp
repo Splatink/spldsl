@@ -44,6 +44,7 @@ SerialConsole::SerialConsole(const char* default_node_name, NodeRole default_rol
     std::snprintf(default_node_name_, sizeof(default_node_name_), "%s", name);
     std::snprintf(hostname_, sizeof(hostname_), "%s", name);
     dsl_cfg_.role = default_role;
+    net_cfg_ = NetConfig::default_for_role(default_role);
     phy_.live_cfg = dsl_cfg_;
 }
 
@@ -53,7 +54,11 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
         std::snprintf(hostname_, sizeof(hostname_), "%s", cfg.hostname);
     }
     dsl_cfg_ = cfg.to_modem_config();
+    net_cfg_ = cfg.to_net_config();
     phy_.live_cfg = dsl_cfg_;
+    if (net_cfg_fn_) {
+        net_cfg_fn_(net_cfg_, net_cfg_user_);
+    }
 }
 
 void SerialConsole::write_raw(const uint8_t* data, size_t len) {
@@ -223,13 +228,21 @@ bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason)
     pkt[13] = static_cast<uint8_t>(st_ms & 0xFFu);
     pkt[14] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
     pkt[15] = static_cast<uint8_t>(dsl_cfg_.phy_mode);
-    pkt[16] = static_cast<uint8_t>(dsl_cfg_.voice_codec_policy);
+    pkt[16] = 0;
     bool ok = tx_fn_ ? tx_fn_(pkt, sizeof(pkt), user_) : false;
     if (ok && log_reason) {
         add_log(now_us, "%s", log_reason);
     }
-    notify_call_state();
     return ok;
+}
+
+void SerialConsole::apply_net_config(uint64_t now_us, const char* log_reason) {
+    if (net_cfg_fn_) {
+        net_cfg_fn_(net_cfg_, net_cfg_user_);
+    }
+    if (log_reason) {
+        add_log(now_us, "%s", log_reason);
+    }
 }
 
 bool SerialConsole::action_speedtest(bool start, uint64_t now_us) {
@@ -288,74 +301,6 @@ bool SerialConsole::action_send_text(const char* text, uint64_t now_us, uint16_t
     }
     if (out_seq) *out_seq = seq;
     return ok;
-}
-
-void SerialConsole::notify_call_state() {
-    VoiceCodec active = has_stats_ ? raw_stats_.active_voice_codec : VoiceCodec::None;
-    VoiceCodecPolicy pol = (dsl_cfg_.role == NodeRole::Slave && has_stats_)
-                               ? raw_stats_.voice_codec_policy
-                               : dsl_cfg_.voice_codec_policy;
-    last_reported_voice_codec_ = active;
-    last_reported_voice_policy_ = pol;
-    if (call_state_fn_) {
-        call_state_fn_(call_state_, active, pol, call_state_user_);
-    }
-}
-
-void SerialConsole::set_call_state(CallState next, uint64_t now_us) {
-    bool changed = (next != call_state_);
-    call_state_ = next;
-    if (next == CallState::Idle || next == CallState::Active) {
-        audio_.stop();
-    }
-    if (changed) {
-        add_log(now_us, "Voice call -> %s", call_state_name(next));
-        notify_call_state();
-    }
-}
-
-bool SerialConsole::action_call_start(uint64_t now_us) {
-    bool linked = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
-    if (!linked || st_running_ || call_state_ != CallState::Idle) return false;
-    if (!action_send_text("/call", now_us, nullptr)) return false;
-    set_call_state(CallState::OutgoingRing, now_us);
-    return true;
-}
-
-bool SerialConsole::action_call_answer(uint64_t now_us) {
-    if (call_state_ != CallState::IncomingRing) return false;
-    if (!action_send_text("/answer", now_us, nullptr)) return false;
-    set_call_state(CallState::Active, now_us);
-    return true;
-}
-
-bool SerialConsole::action_call_hangup(uint64_t now_us) {
-    if (call_state_ == CallState::Idle) return false;
-    bool linked = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
-    if (linked && !st_running_) {
-        action_send_text("/hangup", now_us, nullptr);
-    }
-    set_call_state(CallState::Idle, now_us);
-    return true;
-}
-
-void SerialConsole::on_host_call_control(uint8_t action, uint64_t now_us) {
-    switch (action) {
-        case 0: // hangup
-            action_call_hangup(now_us);
-            break;
-        case 1: // call
-            action_call_start(now_us);
-            break;
-        case 2: // answer
-            action_call_answer(now_us);
-            break;
-        case 3: // query
-            notify_call_state();
-            break;
-        default:
-            break;
-    }
 }
 
 void SerialConsole::on_rx_byte(uint8_t b, uint64_t now_us) {
@@ -439,22 +384,11 @@ void SerialConsole::on_stats_update(const StatsSnapshot& snap, const PhyCounters
             st_running_ = false;
             st_latest_.state = SpeedTestState::LinkLost;
         }
-        if (!linked && call_state_ != CallState::Idle) {
-            set_call_state(CallState::Idle, now_us);
-            if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
-                cli_async_notify("%%VOICE-5-CALL: Call dropped (link lost)");
-            }
-        }
         add_log(now_us, "Link -> %s", link_state_name(snap.link_state));
         if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
             cli_async_notify("%%DSL-5-LINK: Interface dsl 0 changed state to %s",
                              link_state_name(snap.link_state));
         }
-    }
-    if (!prev_had ||
-        snap.active_voice_codec != last_reported_voice_codec_ ||
-        snap.voice_codec_policy != last_reported_voice_policy_) {
-        notify_call_state();
     }
 
     if (retrain_test_active_) {
@@ -587,32 +521,14 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         msg_head_ = (msg_head_ + 1) % kMaxChatEntries;
         if (msg_count_ < kMaxChatEntries) ++msg_count_;
 
-        if (std::strcmp(e.text, "/dial") == 0 || std::strcmp(e.text, "/call") == 0) {
+        if (std::strcmp(e.text, "/dial") == 0) {
             if (dsl_cfg_.role == NodeRole::Master) {
                 audio_.play_ote_ring(now_us);
             }
-            if (call_state_ == CallState::Idle) {
-                set_call_state(CallState::IncomingRing, now_us);
-            }
-            add_log(now_us, "Incoming call from peer (#%u)", static_cast<unsigned>(e.seq));
+            add_log(now_us, "Incoming OTE ring from peer (#%u)", static_cast<unsigned>(e.seq));
             if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
-                cli_async_notify("%%VOICE-6-RING: Incoming call (#%u) — type 'answer' or 'hangup'",
+                cli_async_notify("%%DIAL-6-RING: Incoming OTE ring (#%u)",
                                  static_cast<unsigned>(e.seq));
-            }
-        } else if (std::strcmp(e.text, "/answer") == 0) {
-            if (call_state_ == CallState::OutgoingRing) {
-                set_call_state(CallState::Active, now_us);
-                if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
-                    cli_async_notify("%%VOICE-6-CALL: Call connected (codec=%s)",
-                                     voice_codec_name(active_voice_codec()));
-                }
-            }
-        } else if (std::strcmp(e.text, "/hangup") == 0) {
-            if (call_state_ != CallState::Idle) {
-                set_call_state(CallState::Idle, now_us);
-                if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
-                    cli_async_notify("%%VOICE-6-CALL: Peer hung up");
-                }
             }
         } else {
             add_log(now_us, "Message received (#%u)", static_cast<unsigned>(e.seq));

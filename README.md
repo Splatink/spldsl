@@ -21,7 +21,7 @@ Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for *
   - Driven via hardware PWM (slice 7A) on Core 0. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE 425 Hz cadence (`1.0 s ON / 4.0 s OFF`).
 
 ## Dual-Core & DMT/OFDM Architecture
-- **Core 0**: USB CDC **Cisco IOS-like CLI** on **CDC 0** (`"SPLDSL CLI"`), extensible COBS-framed binary sideband on **CDC 1** (`"SPLDSL Data"`, carrying `Voice`, `CallControl`, `StatsSnapshot`, `Text`/`TextAck`, and open type IDs for future images/files), and `GPIO15` status LED.
+- **Core 0**: Single-threaded TinyUSB composite device exposing **CDC-ACM 0** (`"SPLDSL CLI"`, Cisco IOS-like serial console) and **CDC-NCM** (`"SPLDSL Ethernet"`, standard L2 USB Ethernet adapter with MS OS 2.0 `WINNCM` auto-binding on Windows), minimal built-in RFC 2131 DHCPv4 server, and `GPIO15` status LED.
 - **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 differential Sigma-Delta TX, 500 kS/s round-robin (250 kS/s/wire) differential ADC DMA RX (`48 MHz / 96`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
 - **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
 - **ADSL Handshake & Master-Selected PHYs**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, Master-authoritative line profile & per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged. There is **no automatic PHY picking or fallback**: the default PHY is **DMT**, and the **Master** can explicitly select **Chirp Spread Spectrum (`CSS-SF4`)** (for extreme low-SNR / high-RC lines, `7.8 kbps` raw) or **Direct PIO Digital** (`3.125 Mbps` 8N1 complementary differential UART-framed bytes over `pio1`, driving `GPIO26`/`GPIO27` directly at `2 mA` on the line side of the `10 kΩ` DAC resistors to bypass the RC filter and RP2350-E9 for ultra-fast speeds over a clean link) via `dsl phy <dmt|css|digital>`. The Slave automatically detects and locks onto whichever PHY the Master dials with.
@@ -53,8 +53,8 @@ Press **Enter** (or any printable key) to open the **Cisco IOS-like CLI** (`SPLD
 - **EXEC & Configuration modes**: `SPLDSL-RP2350-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int br`, `sh dsl t br`, `conf t`, `wr mem`), multi-level `?` context-sensitive help, `Tab` completion, arrow-key history, `!` comment lines (pasteable `show running-config`), `show interfaces [dsl 0] [brief|counters]`, `show dsl tones [brief] | scope [16|32|64] | spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]`, `show running-config [brief]`, `show startup-config [brief]`, `show version [brief]`, `write [memory]`, `erase startup-config`, `reboot`, `ping [1-20]`, `send <msg>`, `clear counters|dsl|logging|messages`, `terminal [no] monitor`, and `exit`.
   - **Flash persistence**: `write memory` saves `running-config` (hostname and `dsl 0` profile) to the last 4 KB flash sector (CRC-32 verified and loaded automatically at boot); `show startup-config` inspects it and `erase startup-config` clears it.
   - **Diagnostic `test` suite**: `test bandwidth [start|stop]` (12 s bidirectional wire bandwidth test), `test line` (differential copper-line electrical/SNR qualification check), `test retrain` (timed DMT channel-sounding retrain verification), and `test tones` (per-tone SNR margin & active-carrier check).
-  - **Voice calls & codec control**: `call`, `answer`, `hangup`, and `show voice` manage standard call signaling over ARQ (ringing the Master's `GPIO14` piezo with the Greek OTE cadence until answered or hung up). Under `interface dsl 0`, Master configures `voice codec <auto|opus48|opus24|opus12|opus6|codec2-2400|codec2-450>` (`no voice codec` restores `auto`), auto-negotiating with hysteresis from line quality and propagating mid-call overrides without retraining.
-  - **Slave-to-Master `dial` (OTE Ring)**: On the Slave in Showtime, `dial` sends an ARQ call over the copper line to ring the Master's `GPIO14` piezo with the Greek OTE ring cadence.
+  - **Dialing (OTE Ring)**: On the Slave in Showtime, `dial` sends an ARQ ring over the copper line to ring the Master's `GPIO14` piezo with the Greek OTE ring cadence.
+  - **USB Ethernet IP & DHCP configuration**: Under `interface dsl 0`, configure `ip address <a.b.c.d> <mask>` (or `<a.b.c.d>/<1-30>`), `ip gateway <a.b.c.d>`, `ip dhcp`, `no ip address`, `no ip gateway`, and `no ip dhcp`. Defaults are `10.77.0.1/24` (Master) and `10.77.0.2/24` (Slave) with the built-in DHCPv4 server enabled so each connected computer automatically receives its configured IP. Save changes to flash with `write memory`.
   - **Cisco-style live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
   - **Live `interface dsl 0` line configuration**: `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl sra` / `no dsl sra`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, `default`, and Master-authoritative line profile settings (`dsl phy <dmt|css|digital>` — default `dmt`, no auto-picking; `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>` — rejected on Slave so only real effective settings are accepted).
 
@@ -64,30 +64,16 @@ Line attenuation compares the received power shared by both preamble copies with
 
 The original 214-byte telemetry packet is still readable. New firmware appends 16 bytes for attenuation, preamble noise and TX and demodulation times. The desktop diagnostic `build/sim/pdm_sweep` runs the firmware pulse generator through a one-pole 10 kΩ RC model, then sweeps ADC sampling phase and clock offset without adding cable noise. Capacitance is the total at the shared node. This model omits ADC aperture and nonlinearity, GPIO jitter and supply noise.
 
-## Host Companion (`spldsl`) & Extensible Data Sideband
+## USB Ethernet Adapter (CDC-NCM)
 
-Each Pico enumerates as a composite **dual-CDC USB device**:
-- **CDC 0 (`"SPLDSL CLI"`)**: Cisco IOS-like serial console (`screen`/`picocom` stays usable during active calls).
-- **CDC 1 (`"SPLDSL Data"`)**: General-purpose **COBS-framed** (`0x00`-delimited) binary packet channel where every packet starts with a 1-byte `BleMsgType` (or `0xA6` for `StatsSnapshot`), leaving `0x08..0x7F` open for future image, file, or custom datagram modules via the shared `host/common/serial_link.{hpp,cpp}` library (`spldsl_host_link`).
-
-`spldsl` is the native **GTK4 / libadwaita** host companion for CDC 1 (using native **PipeWire** `libpipewire-0.3` for 48 kHz mono audio, streams connected only during active calls). It organizes features into extensible tabs:
-- **Voice**: Compact auto-discovered CDC-1 port selector (`SPLDSL …7938 (ttyACM3)`), Refresh, Connect/Disconnect, Call / Answer / Hang Up buttons, incoming-call banner, active codec & policy display, and live PipeWire mic/speaker level meters.
-- **Messages**: Reliable ARQ text messaging with delivery status.
-- **Files**: Reliable stop-and-wait file transfer over `BleMsgType::BulkData` / `BulkAck` (`0x08` / `0x09`) with native file picker, progress bar, speed readout, Cancel, CRC-32 verification, and automatic save to `~/Downloads/SPLDSL`.
-- **Line**: Live DSL telemetry and per-tone SNR / bit-loading chart (`T02..T29`).
-
-```bash
-# Built automatically with the root CMake project when libopus, libpipewire-0.3, and libadwaita-1 are installed
-./build/host/spldsl
-# Optional auto-connect / PipeWire node targeting:
-./build/host/spldsl --port /dev/ttyACM1 --input-node <name> --output-node <name>
-```
-
-> In `CSS-SF4` fallback mode (`PhyCss::kMaxPayloadBytes = 14`), `Codec2 450 bps` uses a compact 2-byte voice subheader (`[mode][seq]`, implicit 5-byte payload for two 18-bit / 40 ms frames = 80 ms) so full-duplex speech fits in `7 + 2 + 5 = 14` bytes.
+Each Pico enumerates as a composite **CDC-ACM + CDC-NCM** USB device (no host companion app required):
+- **CDC 0 (`"SPLDSL CLI"`)**: Cisco IOS-like serial console (`screen`/`picocom` stays usable while Ethernet traffic flows).
+- **CDC-NCM (`"SPLDSL Ethernet"`)**: Standard L2 Ethernet interface (1500-byte MTU / 1514-byte Ethernet II frames) bridged over the copper DSL link (`MacFrameType::EthData` with fragmentation and stop-and-wait ARQ). Any IP traffic (ping, SSH, HTTP, TCP/UDP, custom apps) works directly over the OS network interface.
+- **Built-in DHCPv4 Server**: Each Pico assigns its configured IPv4 address (default `10.77.0.1/24` on Master, `10.77.0.2/24` on Slave) and netmask/gateway to the attached computer, while filtering remote DHCP server replies (`UDP 67 → 68`) so both ends remain independently configured. Disable with `no ip dhcp` under `interface dsl 0` to use static host IPs or bridge DHCP across the wire.
 
 ## Tests
 
-From the repository root, run the native C++ test suites (`test_phy_tiers`, `test_e2e_modem`, `test_mac`, `test_sigma_delta`, `test_serial_console`):
+From the repository root, run the native C++ test suites (`test_phy_tiers`, `test_e2e_modem`, `test_mac`, `test_sigma_delta`, `test_serial_console`, `test_usb_net`):
 
 ```bash
 cmake -S . -B build

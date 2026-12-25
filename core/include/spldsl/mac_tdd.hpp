@@ -18,6 +18,7 @@ enum class MacFrameType : uint8_t {
     Data = 4,      // Showtime synchronous TDD-DMT payload (Voice + ARQ Text)
     BitSwap = 5,   // Master -> Slave atomic Showtime bit-loading update (SRA, robust BPSK)
     BitSwapAck = 6,// Slave -> Master atomic Showtime bit-loading ACK (SRA, robust BPSK)
+    EthData = 7,   // Showtime fragmented L2 Ethernet frame + stop-and-wait ACK
 };
 
 struct PendingText {
@@ -32,17 +33,16 @@ struct PendingText {
     bool deferred = false;
 };
 
-struct PendingBulk {
+struct PendingEthTx {
     bool active = false;
-    uint16_t seq = 0;
-    uint8_t data[kMaxBulkPayload] = {};
-    uint8_t len = 0;
-    size_t offset = 0;
-    size_t last_chunk_len = 0;
+    uint8_t pkt_id = 0;
     uint8_t frag_idx = 0;
-    uint64_t last_sent_us = 0;
     uint8_t retries = 0;
-    bool deferred = false;
+    uint16_t len = 0;
+    uint16_t offset = 0;
+    uint16_t last_chunk_len = 0;
+    uint64_t last_sent_us = 0;
+    uint8_t data[kMaxEthFrameBytes] = {};
 };
 
 struct VoicePacket {
@@ -109,8 +109,9 @@ public:
     const ModemConfig& config() const { return cfg_; }
 
     void enqueue_text(uint16_t seq, const uint8_t* data, size_t len);
-    void enqueue_bulk(uint16_t seq, const uint8_t* data, size_t len);
     void enqueue_voice(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len);
+    bool enqueue_eth(const uint8_t* frame, size_t len);
+    bool eth_tx_busy() const { return eth_tx_.active; }
 
     // Pico-to-Pico copper wire speedtest (zero BLE traffic in the data path).
     void start_speedtest(uint64_t now_us);
@@ -128,8 +129,7 @@ public:
                      const std::function<void(uint16_t seq, const uint8_t*, size_t)>& on_text,
                      const std::function<void(uint16_t seq)>& on_text_ack,
                      const std::function<void(uint8_t mode, uint8_t seq, const uint8_t*, size_t)>& on_voice,
-                     const std::function<void(uint16_t seq, const uint8_t*, size_t)>& on_bulk = {},
-                     const std::function<void(uint16_t seq)>& on_bulk_ack = {});
+                     const std::function<void(const uint8_t*, size_t)>& on_eth = {});
 
     void on_rx_failure(uint64_t now_us);
     void on_reply_timeout();
@@ -147,6 +147,11 @@ public:
     uint32_t voice_tx_frames_total() const { return voice_tx_frames_total_; }
     uint32_t voice_rx_frames_total() const { return voice_rx_frames_total_; }
     uint32_t voice_drops_total() const { return voice_drops_total_; }
+    uint32_t eth_tx_frames_total() const { return eth_tx_frames_total_; }
+    uint32_t eth_rx_frames_total() const { return eth_rx_frames_total_; }
+    uint32_t eth_tx_bytes_total() const { return eth_tx_bytes_total_; }
+    uint32_t eth_rx_bytes_total() const { return eth_rx_bytes_total_; }
+    uint32_t eth_drops_total() const { return eth_drops_total_; }
 
     VoiceCodec active_voice_codec() const { return active_voice_codec_; }
     VoiceCodecPolicy active_voice_codec_policy() const {
@@ -211,12 +216,18 @@ private:
     uint8_t rx_text_next_frag_ = 0;
     uint8_t rx_text_buf_[kMaxTextPayload] = {};
     size_t rx_text_len_ = 0;
-    PendingBulk bulk_tx_;
-    uint16_t last_rx_bulk_seq_ = 0xFFFF;
-    uint16_t rx_bulk_seq_ = 0xFFFF;
-    uint8_t rx_bulk_next_frag_ = 0;
-    uint8_t rx_bulk_buf_[kMaxBulkPayload] = {};
-    size_t rx_bulk_len_ = 0;
+    PendingEthTx eth_tx_;
+    uint8_t next_eth_pkt_id_ = 1;
+    uint8_t rx_eth_buf_[kMaxEthFrameBytes] = {};
+    uint16_t rx_eth_len_ = 0;
+    uint8_t rx_eth_pkt_id_ = 0;
+    uint8_t rx_eth_next_frag_ = 0;
+    bool rx_eth_active_ = false;
+    bool has_last_delivered_eth_ = false;
+    uint8_t last_delivered_eth_pkt_id_ = 0;
+    bool has_pending_eth_ack_ = false;
+    uint8_t pending_eth_ack_pkt_id_ = 0;
+    uint8_t pending_eth_ack_frag_idx_ = 0;
     bool has_pending_text_ack_ = false;
     uint16_t pending_text_ack_seq_ = 0;
 
@@ -232,6 +243,11 @@ private:
     uint32_t voice_tx_frames_total_ = 0;
     uint32_t voice_rx_frames_total_ = 0;
     uint32_t voice_drops_total_ = 0;
+    uint32_t eth_tx_frames_total_ = 0;
+    uint32_t eth_rx_frames_total_ = 0;
+    uint32_t eth_tx_bytes_total_ = 0;
+    uint32_t eth_rx_bytes_total_ = 0;
+    uint32_t eth_drops_total_ = 0;
 
     // Pico-to-Pico bidirectional wire speedtest state (Phase 1: TX, Phase 2: RX).
     SpeedTestState st_state_ = SpeedTestState::Idle;

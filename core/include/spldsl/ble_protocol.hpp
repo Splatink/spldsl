@@ -16,7 +16,6 @@ constexpr const char* kBleCharStatsUuid   = "7e570004-5b1d-4d51-a100-00000000000
 constexpr uint8_t kStatsMagicV2 = 0xA6; // Mini-ADSL DMT/CSS telemetry format (214B base + 16B ext + 1B phy_mode + 2B voice)
 constexpr size_t kStatsPacketBytes = 233;
 constexpr size_t kSpeedTestPacketBytes = 21;
-constexpr size_t kCallStatePacketBytes = 4;
 
 enum class BleMsgType : uint8_t {
     Text = 0x01,       // [type][seq_lo][seq_hi][utf8 bytes...]
@@ -25,9 +24,6 @@ enum class BleMsgType : uint8_t {
     Config = 0x04,     // [type][action: 0=noop, 1=retrain, 2=full][role: 0=keep, 1=Master, 2=Slave][...]
     Ping = 0x05,       // [type][id]
     SpeedTest = 0x06,  // TX: [0x06][action: 0=stop, 1=start] | RX: [0x06][state][elapsed_ms:u16][tx_bytes:u32][tx_bps:u32][rx_bytes:u32][rx_bps:u32][phase:u8]
-    CallControl = 0x07,// Host->MCU: [0x07][action: 0=hangup, 1=call, 2=answer, 3=query] | MCU->Host: [0x07][call_state][active_codec][codec_policy]
-    BulkData = 0x08,   // [0x08][seq_lo][seq_hi][bytes...] (reliable ARQ bulk/file data, up to kMaxBulkPayload)
-    BulkAck = 0x09,    // [0x09][seq_lo][seq_hi]
 };
 
 enum class SpeedTestState : uint8_t {
@@ -83,10 +79,6 @@ size_t make_ble_speedtest_packet(SpeedTestState state, uint16_t elapsed_ms,
                                  uint32_t bytes_acked, uint32_t bps,
                                  uint32_t rx_bytes, uint32_t rx_bps,
                                  uint8_t phase, uint8_t* out, size_t max_len);
-size_t make_ble_call_state_packet(CallState call_state, VoiceCodec active_codec,
-                                  VoiceCodecPolicy codec_policy, uint8_t* out, size_t max_len);
-size_t make_ble_bulk_packet(uint16_t seq, const uint8_t* data, size_t len, uint8_t* out, size_t max_len);
-size_t make_ble_bulk_ack_packet(uint16_t seq, uint8_t* out, size_t max_len);
 
 std::vector<uint8_t> make_ble_text_packet(uint16_t seq, const uint8_t* text, size_t len);
 std::vector<uint8_t> make_ble_text_ack_packet(uint16_t seq);

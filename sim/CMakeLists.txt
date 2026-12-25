@@ -26,10 +26,19 @@ add_executable(test_serial_console
     ../firmware/pico-sdk/src/modem_audio.cpp
     ../firmware/pico-sdk/src/serial_console.cpp
     ../firmware/pico-sdk/src/serial_cli.cpp
+    ../firmware/pico-sdk/src/usb_net.cpp
 )
 target_include_directories(test_serial_console PRIVATE ../firmware/pico-sdk/src)
 target_link_libraries(test_serial_console PRIVATE spldsl_core)
 add_test(NAME test_serial_console COMMAND test_serial_console)
+
+add_executable(test_usb_net
+    ../firmware/pico-sdk/tests/test_usb_net.cpp
+    ../firmware/pico-sdk/src/usb_net.cpp
+)
+target_include_directories(test_usb_net PRIVATE ../firmware/pico-sdk/src)
+target_link_libraries(test_usb_net PRIVATE spldsl_core)
+add_test(NAME test_usb_net COMMAND test_usb_net)
 
 add_executable(pdm_sweep pdm_sweep.cpp)
 target_include_directories(pdm_sweep PRIVATE ../firmware/pico-sdk/src)

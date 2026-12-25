@@ -8,16 +8,16 @@
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "pico/multicore.h"
-#include "pico/stdio.h"
-#include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
 #include "tusb.h"
 #include "flash_config.hpp"
 #include "pico_line_hal.hpp"
 #include "serial_console.hpp"
 #include "spldsl/ble_protocol.hpp"
-#include "spldsl/cobs.hpp"
 #include "spldsl/modem.hpp"
+#include "usb_net.hpp"
+
+extern "C" void spldsl_usb_init_mac(void);
 
 namespace {
 
@@ -43,8 +43,6 @@ void __not_in_flash_func(buzzer_pwm_wrap_isr)() {
 }
 
 void init_buzzer_pwm() {
-    // Soft-clipped warm sine LUT (tanh saturation): rolls off harsh high harmonics
-    // while keeping enough 3rd/5th/7th harmonic energy (~1.3-3 kHz) to drive a passive piezo audibly at 425 Hz.
     const double norm = std::tanh(4.0);
     for (int i = 0; i < 256; ++i) {
         double angle = (2.0 * 3.14159265358979323846 * static_cast<double>(i)) / 256.0;
@@ -87,8 +85,6 @@ void buzzer_tone_cb(uint16_t freq_hz, void* /*user*/) {
     pwm_set_irq_enabled(g_buzzer_slice, true);
 }
 #endif
-
-// Cisco IOS-like serial CLI is handled on Core 0 by SerialConsole.
 
 // Lock-free SPSC packet ring buffer for inter-core communication (Core 0 <-> Core 1).
 template <size_t Depth, size_t MaxBytes>
@@ -161,23 +157,44 @@ private:
 static uint32_t g_core1_stack[6144]; // 24,576 bytes
 
 spldsl::pico::PicoClockHal g_clock_hal;
-spldsl::pico::PicoLineHal g_line_hal(20, 21, 26, 27); // TX+=GPIO20, TX-=GPIO21 (PIO1 diff SD DAC), RX+=GPIO26 (ADC0), RX-=GPIO27 (ADC1)
+spldsl::pico::PicoLineHal g_line_hal(20, 21, 26, 27);
 
-SpscPacketRing<16, 256> g_c0_to_c1_tx;
-SpscPacketRing<16, 256> g_c1_to_c0_rx;
+// Control/CLI SPSC rings (Core 0 <-> Core 1).
+SpscPacketRing<8, 256> g_c0_to_c1_tx;
+SpscPacketRing<8, 256> g_c1_to_c0_rx;
+// L2 Ethernet SPSC rings (Core 0 <-> Core 1).
+SpscPacketRing<4, spldsl::kMaxEthFrameBytes> g_c0_to_c1_eth_tx;
+SpscPacketRing<4, spldsl::kMaxEthFrameBytes> g_c1_to_c0_eth_rx;
+// USB RX staging ring (filled inside tud_network_recv_cb, drained in main loop).
+SpscPacketRing<2, spldsl::kMaxEthFrameBytes> g_usb_rx_staging;
+
 StatsMailbox g_c1_to_c0_stats;
 volatile uint8_t g_live_link_state = 0; // LinkState::Idle
 volatile uint32_t g_fail_stages[7] = {};
 volatile uint32_t g_tx_stalls = 0;
 volatile uint32_t g_tx_dur_us = 0;
 volatile uint32_t g_demod_us = 0;
-volatile uint32_t g_voice_tx_frames = 0;
-volatile uint32_t g_voice_rx_frames = 0;
-volatile uint32_t g_voice_drops = 0;
+volatile uint32_t g_eth_tx_frames = 0;
+volatile uint32_t g_eth_rx_frames = 0;
+volatile uint32_t g_eth_tx_bytes = 0;
+volatile uint32_t g_eth_rx_bytes = 0;
+volatile uint32_t g_eth_drops_dsl = 0;
+volatile uint32_t g_eth_drops_usb = 0;
 volatile uint8_t g_active_snr_margin = 2;
 volatile uint8_t g_active_max_mod = 6;
 volatile uint32_t g_active_tone_mask = spldsl::kDefaultToneMask;
 spldsl::ModemConfig g_boot_modem_cfg = {};
+
+// Core 0 USB Ethernet / DHCP engine and pending USB TX buffer.
+spldsl::UsbNetEngine g_usb_net;
+volatile bool g_usb_net_ready = false;
+uint8_t g_usb_reply_buf[512];
+size_t g_usb_reply_len = 0;
+bool g_usb_reply_pending = false;
+
+uint8_t g_usb_tx_buf[spldsl::kMaxEthFrameBytes];
+size_t g_usb_tx_len = 0;
+bool g_usb_tx_pending = false;
 
 class Core1HostProxy : public spldsl::IBleHal {
 public:
@@ -195,18 +212,33 @@ public:
 
 Core1HostProxy g_core1_host_proxy;
 
-// Core 1: Dedicated real-time TDD-DMT / OFDM modem (PIO1 Sigma-Delta TX, ADC DMA RX, Q15 FFT, Equalizer, FEC).
+void core1_eth_rx_cb(const uint8_t* frame, size_t len, void* /*user*/) {
+    if (!g_c1_to_c0_eth_rx.push(frame, len)) {
+        g_eth_drops_dsl = g_eth_drops_dsl + 1u;
+    }
+}
+
+// Core 1: Dedicated real-time TDD-DMT / OFDM / CSS / Digital modem.
 void core1_entry() {
     multicore_lockout_victim_init();
     g_line_hal.init();
 
     static spldsl::Modem modem(g_line_hal, g_core1_host_proxy, g_clock_hal, g_boot_modem_cfg);
+    modem.set_eth_rx_handler(core1_eth_rx_cb, nullptr);
 
     static uint8_t tx_buf[256];
+    static uint8_t eth_tx_buf[spldsl::kMaxEthFrameBytes];
     while (true) {
         size_t len = 0;
         while (g_c0_to_c1_tx.pop(tx_buf, sizeof(tx_buf), len)) {
             modem.on_ble_tx_write(tx_buf, len);
+        }
+
+        if (!modem.eth_tx_busy() && modem.stats().link_state == spldsl::LinkState::Showtime) {
+            size_t eth_len = 0;
+            if (g_c0_to_c1_eth_tx.pop(eth_tx_buf, sizeof(eth_tx_buf), eth_len)) {
+                modem.enqueue_eth_tx(eth_tx_buf, eth_len);
+            }
         }
 
         modem.tick();
@@ -215,9 +247,11 @@ void core1_entry() {
         g_tx_stalls = g_line_hal.tx_stall_count();
         g_tx_dur_us = modem.last_tx_dur_us();
         g_demod_us = modem.last_demod_us();
-        g_voice_tx_frames = modem.voice_tx_frames_total();
-        g_voice_rx_frames = modem.voice_rx_frames_total();
-        g_voice_drops = modem.voice_drops_total();
+        g_eth_tx_frames = modem.eth_tx_frames_total();
+        g_eth_rx_frames = modem.eth_rx_frames_total();
+        g_eth_tx_bytes = modem.eth_tx_bytes_total();
+        g_eth_rx_bytes = modem.eth_rx_bytes_total();
+        g_eth_drops_dsl = modem.eth_drops_total();
         g_active_snr_margin = modem.active_snr_margin_db();
         g_active_max_mod = modem.active_max_mod_bits();
         g_active_tone_mask = modem.active_tone_mask();
@@ -229,51 +263,48 @@ void update_status_led(spldsl::LinkState state, uint64_t now_us) {
     uint64_t now_ms = now_us / 1000;
     bool on = false;
     switch (state) {
-        case spldsl::LinkState::Idle:     on = false; break;                       // Offline = off
-        case spldsl::LinkState::Dialing:  on = ((now_ms / 500) & 1u) != 0; break;  // Dialing = slow blink
-        case spldsl::LinkState::Training: on = ((now_ms / 100) & 1u) != 0; break;  // Training = fast blink
-        case spldsl::LinkState::Showtime: on = true; break;                        // Showtime = solid on
+        case spldsl::LinkState::Idle:     on = false; break;
+        case spldsl::LinkState::Dialing:  on = ((now_ms / 500) & 1u) != 0; break;
+        case spldsl::LinkState::Training: on = ((now_ms / 100) & 1u) != 0; break;
+        case spldsl::LinkState::Showtime: on = true; break;
     }
     gpio_put(kStatusLedGpio, on ? 1 : 0);
 }
 
 void usb_output_cb(const uint8_t* data, size_t len, void* /*user*/) {
-    if (!stdio_usb_connected() || !data || len == 0) return;
-    for (size_t i = 0; i < len; ++i) {
-        putchar_raw(data[i]);
+    if (!tud_cdc_n_connected(0) || !data || len == 0) return;
+    size_t sent = 0;
+    uint32_t spins = 0;
+    while (sent < len && spins < 200) {
+        uint32_t avail = tud_cdc_n_write_available(0);
+        if (avail > 0) {
+            size_t chunk = (len - sent < avail) ? (len - sent) : avail;
+            sent += tud_cdc_n_write(0, data + sent, static_cast<uint32_t>(chunk));
+            tud_cdc_n_write_flush(0);
+            spins = 0;
+        } else {
+            tud_task();
+            ++spins;
+        }
     }
-    stdio_flush();
+    tud_cdc_n_write_flush(0);
 }
 
 bool c0_to_c1_tx_cb(const uint8_t* data, size_t len, void* /*user*/) {
     return g_c0_to_c1_tx.push(data, len);
 }
 
+void net_config_cb(const spldsl::NetConfig& cfg, void* /*user*/) {
+    g_usb_net.set_config(cfg);
+}
+
 void hardware_reboot_cb(void* /*user*/) {
-    stdio_flush();
+    tud_cdc_n_write_flush(0);
     sleep_ms(50);
     watchdog_reboot(0, 0, 10);
     while (true) {
         tight_loop_contents();
     }
-}
-
-void send_cdc1_frame(const uint8_t* pkt, size_t len) {
-    if (!tud_cdc_n_connected(1) || !pkt || len == 0 || len > 256) return;
-    static uint8_t enc[264];
-    size_t n = spldsl::cobs_encode(pkt, len, enc, sizeof(enc) - 1);
-    if (n == 0) return;
-    enc[n++] = 0x00;
-    if (tud_cdc_n_write_available(1) < n) return;
-    tud_cdc_n_write(1, enc, n);
-    tud_cdc_n_write_flush(1);
-}
-
-void call_state_cdc1_cb(spldsl::CallState state, spldsl::VoiceCodec active_codec,
-                        spldsl::VoiceCodecPolicy policy, void* /*user*/) {
-    uint8_t pkt[spldsl::kCallStatePacketBytes];
-    size_t n = spldsl::make_ble_call_state_packet(state, active_codec, policy, pkt, sizeof(pkt));
-    if (n > 0) send_cdc1_frame(pkt, n);
 }
 
 spldsl::PhyCounters snapshot_phy_counters() {
@@ -282,9 +313,15 @@ spldsl::PhyCounters snapshot_phy_counters() {
     phy.tx_stalls = g_tx_stalls;
     phy.tx_dur_us = g_tx_dur_us;
     phy.demod_us = g_demod_us;
-    phy.voice_tx_frames = g_voice_tx_frames;
-    phy.voice_rx_frames = g_voice_rx_frames;
-    phy.voice_drops = g_voice_drops;
+    phy.eth_tx_frames = g_eth_tx_frames;
+    phy.eth_rx_frames = g_eth_rx_frames;
+    phy.eth_tx_bytes = g_eth_tx_bytes;
+    phy.eth_rx_bytes = g_eth_rx_bytes;
+    phy.eth_drops = g_eth_drops_dsl + g_eth_drops_usb;
+    std::memcpy(phy.usb_mac, tud_network_mac_address, 6);
+    phy.usb_net_connected = g_usb_net_ready && tud_mounted();
+    phy.dhcp_lease_active = g_usb_net.lease_active();
+    std::memcpy(phy.dhcp_leased_mac, g_usb_net.leased_mac(), 6);
     phy.live_cfg.snr_margin_db = g_active_snr_margin;
     phy.live_cfg.max_mod_bits = g_active_max_mod;
     phy.live_cfg.tone_mask = g_active_tone_mask;
@@ -293,11 +330,36 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 } // namespace
 
-// Core 0: USB CDC Cisco IOS-like CLI and GPIO15 status LED.
+// TinyUSB CDC-NCM callbacks (single-threaded on Core 0 inside tud_task()).
+extern "C" {
+
+void tud_network_init_cb(void) {
+    g_usb_net_ready = true;
+}
+
+bool tud_network_recv_cb(const uint8_t* src, uint16_t size) {
+    if (src && size >= 14 && size <= spldsl::kMaxEthFrameBytes) {
+        if (!g_usb_rx_staging.push(src, size)) {
+            g_eth_drops_usb = g_eth_drops_usb + 1u;
+        }
+    }
+    tud_network_recv_renew();
+    return true;
+}
+
+uint16_t tud_network_xmit_cb(uint8_t* dst, void* ref, uint16_t arg) {
+    if (!dst || !ref || arg == 0) return 0;
+    std::memcpy(dst, ref, arg);
+    return arg;
+}
+
+} // extern "C"
+
+// Core 0: Single-threaded TinyUSB (CDC-ACM CLI + CDC-NCM Ethernet), DHCP server, and GPIO15 LED.
 int main() {
+    spldsl_usb_init_mac();
+    g_usb_net.set_device_mac(tud_network_mac_address);
     tusb_init();
-    stdio_init_all();
-    stdio_set_translate_crlf(&stdio_usb, false);
 
     gpio_init(kStatusLedGpio);
     gpio_set_dir(kStatusLedGpio, GPIO_OUT);
@@ -313,14 +375,16 @@ int main() {
     g_boot_modem_cfg.role = spldsl::NodeRole::Slave;
 #endif
     g_boot_modem_cfg.stats_interval_us = 250000;
+    g_usb_net.set_config(spldsl::NetConfig::default_for_role(g_boot_modem_cfg.role));
 
     spldsl::PersistedConfig saved_cfg{};
     bool has_saved_cfg = spldsl::pico::flash_config_load(saved_cfg);
     if (has_saved_cfg) {
         g_boot_modem_cfg = saved_cfg.to_modem_config();
+        g_usb_net.set_config(saved_cfg.to_net_config());
     }
 
-    // Launch real-time DMT modem on Core 1 with explicit 24 KB static stack.
+    // Launch real-time modem on Core 1 with explicit 24 KB static stack.
     multicore_launch_core1_with_stack(core1_entry, g_core1_stack, sizeof(g_core1_stack));
 
     static spldsl::SerialConsole console(
@@ -333,7 +397,7 @@ int main() {
         usb_output_cb, c0_to_c1_tx_cb, nullptr);
     console.set_config_store(spldsl::pico::make_flash_config_ops());
     console.set_reboot_handler(hardware_reboot_cb, nullptr);
-    console.set_call_state_handler(call_state_cdc1_cb, nullptr);
+    console.set_net_config_handler(net_config_cb, nullptr);
 #if SPLDSL_IS_MASTER
     console.set_audio_output(buzzer_tone_cb, nullptr);
 #endif
@@ -342,9 +406,7 @@ int main() {
     }
 
     static uint8_t pkt_buf[256];
-    static uint8_t cdc1_rx_raw[264];
-    static size_t cdc1_rx_len = 0;
-    static uint8_t cdc1_decoded[256];
+    static uint8_t usb_rx_buf[spldsl::kMaxEthFrameBytes];
     static spldsl::StatsSnapshot latest_stats;
     uint32_t last_stats_seq = 0;
 
@@ -354,76 +416,77 @@ int main() {
         uint64_t now = g_clock_hal.now_us();
 
         // 1. Read incoming bytes from USB CDC 0 (CLI console).
-        for (int n = 0; n < 64; ++n) {
-            int ch = getchar_timeout_us(0);
-            if (ch == PICO_ERROR_TIMEOUT) break;
+        uint8_t ch = 0;
+        for (int n = 0; n < 64 && tud_cdc_n_available(0); ++n) {
+            if (tud_cdc_n_read(0, &ch, 1) != 1) break;
             did_work = true;
-            console.on_rx_byte(static_cast<uint8_t>(ch), now);
+            console.on_rx_byte(ch, now);
         }
 
-        // 1b. Read COBS-framed binary packets from USB CDC 1 ("SPLDSL Data").
-        while (tud_cdc_n_available(1)) {
-            uint8_t b = 0;
-            if (tud_cdc_n_read(1, &b, 1) != 1) break;
+        // 2. Drain USB Ethernet RX staging ring -> local DHCP server or DSL bridge TX.
+        size_t eth_len = 0;
+        if (!g_usb_reply_pending && g_usb_rx_staging.pop(usb_rx_buf, sizeof(usb_rx_buf), eth_len)) {
             did_work = true;
-            if (b == 0x00) {
-                if (cdc1_rx_len > 0) {
-                    size_t dn = spldsl::cobs_decode(cdc1_rx_raw, cdc1_rx_len,
-                                                    cdc1_decoded, sizeof(cdc1_decoded));
-                    cdc1_rx_len = 0;
-                    if (dn >= 2) {
-                        auto t = static_cast<spldsl::BleMsgType>(cdc1_decoded[0]);
-                        if (t == spldsl::BleMsgType::Voice) {
-                            if (console.call_state() == spldsl::CallState::Active) {
-                                g_c0_to_c1_tx.push(cdc1_decoded, dn);
-                            }
-                        } else if (t == spldsl::BleMsgType::CallControl) {
-                            console.on_host_call_control(cdc1_decoded[1], now);
-                        } else if (t == spldsl::BleMsgType::Text || t == spldsl::BleMsgType::BulkData) {
-                            g_c0_to_c1_tx.push(cdc1_decoded, dn);
-                        }
+            size_t reply_len = 0;
+            auto action = g_usb_net.handle_usb_rx(usb_rx_buf, eth_len,
+                                                  g_usb_reply_buf, sizeof(g_usb_reply_buf), reply_len);
+            if (action == spldsl::UsbNetEngine::RxAction::ReplyToUsb && reply_len > 0) {
+                g_usb_reply_len = reply_len;
+                g_usb_reply_pending = true;
+            } else if (action == spldsl::UsbNetEngine::RxAction::ForwardToDsl) {
+                if (g_live_link_state == static_cast<uint8_t>(spldsl::LinkState::Showtime)) {
+                    if (!g_c0_to_c1_eth_tx.push(usb_rx_buf, eth_len)) {
+                        g_eth_drops_usb = g_eth_drops_usb + 1u;
                     }
+                } else {
+                    g_eth_drops_usb = g_eth_drops_usb + 1u;
                 }
-            } else if (cdc1_rx_len < sizeof(cdc1_rx_raw)) {
-                cdc1_rx_raw[cdc1_rx_len++] = b;
-            } else {
-                cdc1_rx_len = 0; // Overflow: resync on next 0x00 delimiter
             }
         }
 
-        // 2. Forward Core 1 decoded RX packets -> SerialConsole and CDC 1 ("SPLDSL Data").
+        // 3. Transmit pending local DHCP reply to USB host.
+        if (g_usb_reply_pending && tud_network_can_xmit(static_cast<uint16_t>(g_usb_reply_len))) {
+            did_work = true;
+            tud_network_xmit(g_usb_reply_buf, static_cast<uint16_t>(g_usb_reply_len));
+            g_usb_reply_pending = false;
+        }
+
+        // 4. Forward decoded Ethernet frames from DSL -> USB host (filtering remote DHCP replies).
+        if (!g_usb_tx_pending) {
+            size_t rx_eth_len = 0;
+            if (g_c1_to_c0_eth_rx.pop(g_usb_tx_buf, sizeof(g_usb_tx_buf), rx_eth_len)) {
+                did_work = true;
+                if (g_usb_net.should_forward_dsl_rx(g_usb_tx_buf, rx_eth_len)) {
+                    g_usb_tx_len = rx_eth_len;
+                    g_usb_tx_pending = true;
+                }
+            }
+        }
+        if (g_usb_tx_pending && !g_usb_reply_pending &&
+            tud_network_can_xmit(static_cast<uint16_t>(g_usb_tx_len))) {
+            did_work = true;
+            tud_network_xmit(g_usb_tx_buf, static_cast<uint16_t>(g_usb_tx_len));
+            g_usb_tx_pending = false;
+        }
+
+        // 5. Forward Core 1 decoded control/text/speedtest packets -> SerialConsole.
         size_t len = 0;
         while (g_c1_to_c0_rx.pop(pkt_buf, sizeof(pkt_buf), len)) {
             did_work = true;
             console.on_rx_packet(pkt_buf, len, now);
-            if (len >= 1) {
-                auto t = static_cast<spldsl::BleMsgType>(pkt_buf[0]);
-                if (t == spldsl::BleMsgType::Voice ||
-                    t == spldsl::BleMsgType::Text ||
-                    t == spldsl::BleMsgType::TextAck ||
-                    t == spldsl::BleMsgType::BulkData ||
-                    t == spldsl::BleMsgType::BulkAck) {
-                    send_cdc1_frame(pkt_buf, len);
-                }
-            }
         }
 
-        // 3. Forward Core 1 telemetry snapshot -> SerialConsole and CDC 1 ("SPLDSL Data").
+        // 6. Forward Core 1 telemetry snapshot -> SerialConsole.
         if (g_c1_to_c0_stats.consume(latest_stats, last_stats_seq)) {
             did_work = true;
             console.on_stats_update(latest_stats, snapshot_phy_counters(), now);
-            if (tud_cdc_n_connected(1)) {
-                size_t sn = spldsl::serialize_stats(latest_stats, pkt_buf, sizeof(pkt_buf));
-                if (sn > 0) send_cdc1_frame(pkt_buf, sn);
-            }
         }
 
-        // 4. Update GPIO15 status LED and periodic console tick.
+        // 7. Update GPIO15 status LED and periodic console tick.
         now = g_clock_hal.now_us();
         update_status_led(static_cast<spldsl::LinkState>(g_live_link_state), now);
-        console.tick(now, stdio_usb_connected());
+        console.tick(now, tud_cdc_n_connected(0));
 
-        // Yield briefly when idle so Core 0 does not contend with Core 1 on the shared QSPI Flash XIP cache.
         if (!did_work) {
             sleep_us(200);
         }

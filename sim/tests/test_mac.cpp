@@ -461,29 +461,55 @@ int main() {
         CHECK(m5.on_rx_frame(bsa.data(), bsa.size(), clean_snr, t, {}, {}, {}));
         CHECK(m5.link_state() == LinkState::Showtime);
 
-        // Verify BulkData (240 B) ARQ round-trip on the shared ARQ slot (msg_seq bit 9).
-        uint8_t bulk_tx[kMaxBulkPayload];
-        for (size_t i = 0; i < sizeof(bulk_tx); ++i) bulk_tx[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
-        m5.enqueue_bulk(12, bulk_tx, sizeof(bulk_tx));
-        bool bulk_rx_ok = false;
-        bool bulk_ack_ok = false;
-        for (int i = 0; i < 6 && !(bulk_rx_ok && bulk_ack_ok); ++i) {
+        // Verify full 1514B L2 Ethernet II frame fragmentation, stop-and-wait ARQ & reassembly.
+        uint8_t eth_tx[kMaxEthFrameBytes];
+        for (size_t i = 0; i < sizeof(eth_tx); ++i) eth_tx[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+        CHECK(m5.enqueue_eth(eth_tx, sizeof(eth_tx)));
+        CHECK(m5.eth_tx_busy());
+        bool eth_rx_ok = false;
+        size_t eth_rx_len = 0;
+        for (int i = 0; i < 16 && m5.eth_tx_busy(); ++i) {
             t += 70000;
             auto mf = m5.build_tx_frame(t, bl_m);
             CHECK(s5.on_rx_frame(mf.data(), mf.size(), clean_snr, t, {}, {}, {},
-                                 [&](uint16_t seq, const uint8_t* p, size_t n) {
-                                     if (seq == 12 && n == sizeof(bulk_tx) &&
-                                         std::memcmp(p, bulk_tx, sizeof(bulk_tx)) == 0) {
-                                         bulk_rx_ok = true;
-                                     }
-                                 }, {}));
-            auto sf = s5.build_tx_frame(t, bl_s);
-            CHECK(m5.on_rx_frame(sf.data(), sf.size(), clean_snr, t, {}, {}, {}, {},
-                                 [&](uint16_t seq) {
-                                     if (seq == 12) bulk_ack_ok = true;
+                                 [&](const uint8_t* p, size_t n) {
+                                     eth_rx_len = n;
+                                     eth_rx_ok = (n == sizeof(eth_tx) &&
+                                                  std::memcmp(p, eth_tx, sizeof(eth_tx)) == 0);
                                  }));
+            auto sf = s5.build_tx_frame(t, bl_s);
+            CHECK(m5.on_rx_frame(sf.data(), sf.size(), clean_snr, t, {}, {}, {}));
         }
-        CHECK(bulk_rx_ok && bulk_ack_ok);
+        CHECK(eth_rx_ok && eth_rx_len == sizeof(eth_tx));
+        CHECK(!m5.eth_tx_busy());
+        CHECK(m5.eth_tx_frames_total() == 1 && m5.eth_tx_bytes_total() == sizeof(eth_tx));
+        CHECK(s5.eth_rx_frames_total() == 1 && s5.eth_rx_bytes_total() == sizeof(eth_tx));
+
+        // Verify Ethernet lossy retransmit & duplicate suppression on a small 64B frame.
+        uint8_t arp_tx[64];
+        for (size_t i = 0; i < sizeof(arp_tx); ++i) arp_tx[i] = static_cast<uint8_t>(0xA0u ^ i);
+        CHECK(s5.enqueue_eth(arp_tx, sizeof(arp_tx)));
+        int m_eth_deliveries = 0;
+        t += 70000;
+        auto sf1 = s5.build_tx_frame(t, bl_s);
+        CHECK(m5.on_rx_frame(sf1.data(), sf1.size(), clean_snr, t, {}, {}, {},
+                             [&](const uint8_t* p, size_t n) {
+                                 CHECK(n == sizeof(arp_tx) && std::memcmp(p, arp_tx, sizeof(arp_tx)) == 0);
+                                 ++m_eth_deliveries;
+                             }));
+        CHECK(m_eth_deliveries == 1);
+        // Drop the Master's ACK so Slave retransmits the same fragment.
+        auto lost_ack = m5.build_tx_frame(t, bl_m);
+        (void)lost_ack;
+        t += 70000;
+        auto sf2 = s5.build_tx_frame(t, bl_s);
+        CHECK(m5.on_rx_frame(sf2.data(), sf2.size(), clean_snr, t, {}, {}, {},
+                             [&](const uint8_t*, size_t) { ++m_eth_deliveries; }));
+        CHECK(m_eth_deliveries == 1); // Duplicate suppressed!
+        auto mf_ack = m5.build_tx_frame(t, bl_m);
+        CHECK(s5.on_rx_frame(mf_ack.data(), mf_ack.size(), clean_snr, t, {}, {}, {}));
+        CHECK(!s5.eth_tx_busy());
+        CHECK(s5.eth_tx_frames_total() == 1);
     }
 
     std::cout << "All MAC TDD-DMT unit tests passed!\n";

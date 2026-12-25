@@ -54,6 +54,11 @@ void Modem::retrain() {
     next_master_tx_us_ = 0;
 }
 
+bool Modem::enqueue_eth_tx(const uint8_t* frame, size_t len) {
+    if (mac_.link_state() != LinkState::Showtime) return false;
+    return mac_.enqueue_eth(frame, len);
+}
+
 void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     auto type = static_cast<BleMsgType>(data[0]);
@@ -62,13 +67,6 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
             if (len >= 4) {
                 uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
                 mac_.enqueue_text(seq, data + 3, len - 3);
-            }
-            break;
-        }
-        case BleMsgType::BulkData: {
-            if (len >= 4) {
-                uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
-                mac_.enqueue_bulk(seq, data + 3, len - 3);
             }
             break;
         }
@@ -407,13 +405,8 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
             size_t n = make_ble_voice_packet(mode, seq, vdata, vlen, host_pkt_buf_, sizeof(host_pkt_buf_));
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         },
-        [this](uint16_t seq, const uint8_t* bdata, size_t blen) {
-            size_t n = make_ble_bulk_packet(seq, bdata, blen, host_pkt_buf_, sizeof(host_pkt_buf_));
-            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
-        },
-        [this](uint16_t seq) {
-            size_t n = make_ble_bulk_ack_packet(seq, host_pkt_buf_, sizeof(host_pkt_buf_));
-            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        [this](const uint8_t* eth_frame, size_t eth_len) {
+            if (eth_rx_fn_) eth_rx_fn_(eth_frame, eth_len, eth_rx_user_);
         });
 
     stats_.snr_db = rx_snr_db;
@@ -476,13 +469,8 @@ bool Modem::process_rx_digital(const uint8_t* wire_bytes, size_t count) {
             size_t n = make_ble_voice_packet(mode, seq, vdata, vlen, host_pkt_buf_, sizeof(host_pkt_buf_));
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         },
-        [this](uint16_t seq, const uint8_t* bdata, size_t blen) {
-            size_t n = make_ble_bulk_packet(seq, bdata, blen, host_pkt_buf_, sizeof(host_pkt_buf_));
-            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
-        },
-        [this](uint16_t seq) {
-            size_t n = make_ble_bulk_ack_packet(seq, host_pkt_buf_, sizeof(host_pkt_buf_));
-            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        [this](const uint8_t* eth_frame, size_t eth_len) {
+            if (eth_rx_fn_) eth_rx_fn_(eth_frame, eth_len, eth_rx_user_);
         });
 
     stats_.snr_db = 0.0f;

@@ -484,7 +484,33 @@ int main() {
         CHECK(zbleB.rx_notifies >= 2);
         CHECK(zbleA.stats_notifies >= 1);
         CHECK(allocs_after == allocs_before);
-        std::cout << "[PASS] Zero-allocation Core 1 hot path verified (0 heap allocs across full handshake + Showtime TX/RX)\n";
+
+        // Verify zero-alloc L2 Ethernet frame delivery in Showtime.
+        uint8_t eth_frame[120];
+        for (size_t i = 0; i < sizeof(eth_frame); ++i) eth_frame[i] = static_cast<uint8_t>(i * 3u + 1u);
+        struct EthCap { bool ok = false; size_t len = 0; uint8_t ref[120] = {}; } cap;
+        std::memcpy(cap.ref, eth_frame, sizeof(eth_frame));
+        zmodB->set_eth_rx_handler([](const uint8_t* f, size_t n, void* u) {
+            auto* c = static_cast<EthCap*>(u);
+            c->len = n;
+            c->ok = (n == sizeof(c->ref) && std::memcmp(f, c->ref, sizeof(c->ref)) == 0);
+        }, &cap);
+
+        const size_t eth_allocs_before = g_alloc_count.load(std::memory_order_relaxed);
+        CHECK(zmodA->enqueue_eth_tx(eth_frame, sizeof(eth_frame)));
+        for (int step = 0; step < 30 && (!cap.ok || zmodA->eth_tx_busy()); ++step) {
+            zclk.advance_us(70000);
+            zmodA->tick();
+            transfer_q15_to_adc(zlineA, zlineB);
+            zmodB->tick();
+            transfer_q15_to_adc(zlineB, zlineA);
+            zmodA->tick();
+        }
+        const size_t eth_allocs_after = g_alloc_count.load(std::memory_order_relaxed);
+        CHECK(cap.ok && cap.len == sizeof(eth_frame));
+        CHECK(!zmodA->eth_tx_busy());
+        CHECK(eth_allocs_after == eth_allocs_before);
+        std::cout << "[PASS] Zero-allocation Core 1 hot path verified (0 heap allocs across full handshake + Showtime TX/RX + Ethernet)\n";
     }
     return 0;
 }

@@ -764,83 +764,93 @@ void test_eu_greece_audio_and_dialer() {
     std::printf("  [PASS] Master handshake audio & Slave-to-Master OTE dial ring\n");
 }
 
-void test_voice_call_and_codec_cli() {
+void test_ip_config_and_usb_net_cli() {
     Harness hm, hs;
+    NetConfig last_net_cfg{};
+    int net_cb_count = 0;
+    struct NetCtx { NetConfig* last; int* count; } ctx{&last_net_cfg, &net_cb_count};
+
     SerialConsole master("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm);
     SerialConsole slave("SPLDSL-RP2040-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
+    master.set_net_config_handler([](const NetConfig& cfg, void* u) {
+        auto* c = static_cast<NetCtx*>(u);
+        *c->last = cfg;
+        ++(*c->count);
+    }, &ctx);
+
+    // Role defaults: Master = 10.77.0.1/24, Slave = 10.77.0.2/24, DHCP enabled.
+    assert(master.net_config().ip_addr == 0x0A4D0001u);
+    assert(slave.net_config().ip_addr == 0x0A4D0002u);
+    assert(master.net_config().dhcp_enabled && slave.net_config().dhcp_enabled);
+
     uint64_t t = 1000000;
     auto snap = make_showtime_stats();
-    snap.active_voice_codec = VoiceCodec::Opus48;
     PhyCounters phy;
+    phy.eth_tx_frames = 12;
+    phy.eth_rx_frames = 34;
+    phy.eth_tx_bytes = 1200;
+    phy.eth_rx_bytes = 5600;
+    phy.eth_drops = 1;
+    phy.usb_mac[0] = 0x02;
+    phy.usb_mac[1] = 0x53;
+    phy.usb_mac[2] = 0x50;
+    phy.usb_mac[3] = 0xAA;
+    phy.usb_mac[4] = 0xBB;
+    phy.usb_mac[5] = 0xCC;
+    phy.usb_net_connected = true;
+    phy.dhcp_lease_active = true;
     master.on_stats_update(snap, phy, t);
-    slave.on_stats_update(snap, phy, t);
     master.on_rx_byte('\r', t += 1000);
-    slave.on_rx_byte('\r', t += 1000);
 
-    // Master-authoritative `voice codec`
-    hm.clear_tx();
     hm.clear_out();
     feed_str(master, "conf t\r", t);
     feed_str(master, "int dsl 0\r", t);
-    feed_str(master, "voice codec opus12\r", t);
-    assert(master.dsl_config().voice_codec_policy == VoiceCodecPolicy::Opus12);
-    assert(hm.out.find("Voice codec policy set to opus12") != std::string::npos);
-    assert(!hm.tx_packets.empty() && hm.tx_packets.back().size() == 17);
-    assert(hm.tx_packets.back()[16] == static_cast<uint8_t>(VoiceCodecPolicy::Opus12));
+    feed_str(master, "ip address 192.168.50.10/24\r", t);
+    assert(master.net_config().ip_addr == 0xC0A8320Au);
+    assert(master.net_config().netmask == 0xFFFFFF00u);
+    assert(net_cb_count == 1 && last_net_cfg.ip_addr == 0xC0A8320Au);
 
+    feed_str(master, "ip gateway 192.168.50.1\r", t);
+    assert(master.net_config().gateway == 0xC0A83201u);
+
+    feed_str(master, "no ip dhcp\r", t);
+    assert(!master.net_config().dhcp_enabled);
+    feed_str(master, "ip dhcp\r", t);
+    assert(master.net_config().dhcp_enabled);
+
+    // Invalid netmask rejected without mutating state
+    hm.clear_out();
+    feed_str(master, "ip address 192.168.50.99 255.0.255.0\r", t);
+    assert(hm.out.find("Invalid") != std::string::npos);
+    assert(master.net_config().ip_addr == 0xC0A8320Au);
+
+    // running-config shows IP settings
     hm.clear_out();
     feed_str(master, "do show running-config brief\r", t);
-    assert(hm.out.find("voice codec opus12") != std::string::npos);
+    assert(hm.out.find("ip address 192.168.50.10 255.255.255.0") != std::string::npos);
+    assert(hm.out.find("ip gateway 192.168.50.1") != std::string::npos);
 
+    // show interfaces displays USB Ethernet MAC, IP, DHCP lease & counters
     feed_str(master, "end\r", t);
     hm.clear_out();
+    feed_str(master, "show interfaces\r", t);
+    assert(hm.out.find("02:53:50:AA:BB:CC") != std::string::npos);
+    assert(hm.out.find("192.168.50.10") != std::string::npos);
+    assert(hm.out.find("leased") != std::string::npos);
+    assert(hm.out.find("12 (1200 B) / 34 (5600 B)") != std::string::npos);
+
+    // PersistedConfig round-trip includes IPv4, mask, gateway & DHCP flag
+    PersistedConfig saved = PersistedConfig::from_state("TEST-NODE", master.dsl_config(), master.net_config());
+    assert(saved.is_valid());
+    NetConfig restored = saved.to_net_config();
+    assert(restored == master.net_config());
+
+    // Removed legacy voice commands are rejected
+    hm.clear_out();
     feed_str(master, "show voice\r", t);
-    assert(hm.out.find("Call state      : Idle") != std::string::npos);
-    assert(hm.out.find("Codec policy    : opus12") != std::string::npos);
-    assert(hm.out.find("Active codec    : opus48") != std::string::npos);
+    assert(hm.out.find("Invalid input") != std::string::npos);
 
-    // Slave rejects `voice codec`
-    hs.clear_tx();
-    hs.clear_out();
-    feed_str(slave, "conf t\r", t);
-    feed_str(slave, "int dsl 0\r", t);
-    feed_str(slave, "voice codec opus6\r", t);
-    assert(hs.out.find("Master-authoritative") != std::string::npos);
-    assert(hs.tx_packets.empty());
-    feed_str(slave, "end\r", t);
-
-    // Call -> Ring -> Answer -> Active -> Hangup -> Idle
-    hs.clear_tx();
-    hs.clear_out();
-    feed_str(slave, "call\r", t);
-    assert(slave.call_state() == CallState::OutgoingRing);
-    assert(!hs.tx_packets.empty());
-    master.on_rx_packet(hs.tx_packets.back().data(), hs.tx_packets.back().size(), t += 10000);
-    assert(master.call_state() == CallState::IncomingRing);
-    assert(master.audio().is_playing());
-
-    hm.clear_tx();
-    feed_str(master, "answer\r", t += 10000);
-    assert(master.call_state() == CallState::Active);
-    assert(!master.audio().is_playing());
-    slave.on_rx_packet(hm.tx_packets.back().data(), hm.tx_packets.back().size(), t += 10000);
-    assert(slave.call_state() == CallState::Active);
-
-    hs.clear_tx();
-    feed_str(slave, "hangup\r", t += 10000);
-    assert(slave.call_state() == CallState::Idle);
-    master.on_rx_packet(hs.tx_packets.back().data(), hs.tx_packets.back().size(), t += 10000);
-    assert(master.call_state() == CallState::Idle);
-
-    // Link loss drops an active call cleanly
-    feed_str(master, "call\r", t += 10000);
-    assert(master.call_state() == CallState::OutgoingRing);
-    auto offline = snap;
-    offline.link_state = LinkState::Idle;
-    master.on_stats_update(offline, phy, t += 10000);
-    assert(master.call_state() == CallState::Idle);
-
-    std::printf("  [PASS] Voice call state machine & Master-authoritative codec CLI\n");
+    std::printf("  [PASS] USB Ethernet IP/DHCP CLI & persistence\n");
 }
 
 } // namespace
@@ -852,7 +862,7 @@ int main() {
     test_cli_diagnostics_and_monitor();
     test_slave_profile_honesty_and_flash_persistence();
     test_eu_greece_audio_and_dialer();
-    test_voice_call_and_codec_cli();
+    test_ip_config_and_usb_net_cli();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;
 }

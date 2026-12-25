@@ -33,7 +33,7 @@ constexpr size_t kDmtDataTones = (kDmtLastTone - kDmtFirstTone + 1) - 2; // 26 d
 // 1024 bytes fits 7B MAC header + 3B speedtest header + 1014B bulk payload, or coalesced Opus frames + ARQ text.
 constexpr size_t kMaxFrameBytes = 1024;
 constexpr size_t kMaxTextPayload = 64;
-constexpr size_t kMaxBulkPayload = 240; // Fits 3B BleMsgType header + 240B <= 256B SPSC ring
+constexpr size_t kMaxEthFrameBytes = 1514; // Standard Ethernet II frame (14B hdr + 1500B MTU, no FCS)
 // 252 bytes fits two coalesced 20 ms 48 kbps Opus frames (2 * 121 = 242 B)
 // while keeping the MAC frame <= 256 B (Rate-1/2 FEC).
 constexpr size_t kMaxVoicePayload = 252;

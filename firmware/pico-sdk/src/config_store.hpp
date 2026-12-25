@@ -4,12 +4,13 @@
 #include <cstdint>
 #include <cstring>
 #include "spldsl/config.hpp"
+#include "usb_net.hpp"
 
 namespace spldsl {
 
 struct PersistedConfig {
     static constexpr uint32_t kMagic = 0x53504C43u; // "SPLC"
-    static constexpr uint16_t kVersion = 2;
+    static constexpr uint16_t kVersion = 3;
     static constexpr size_t kHostnameBytes = 25;
 
     uint32_t magic = kMagic;
@@ -22,10 +23,14 @@ struct PersistedConfig {
     uint8_t max_mod_bits = 6;
     uint8_t sra_enabled = 1;
     uint8_t phy_mode = static_cast<uint8_t>(PhyMode::Dmt);
-    uint8_t voice_codec_policy = static_cast<uint8_t>(VoiceCodecPolicy::Auto);
+    uint8_t dhcp_enabled = 1;
+    uint8_t pad = 0;
     uint32_t tone_mask = kDefaultToneMask;
     uint32_t tdd_slot_us = 120000;
     uint32_t stats_interval_us = 250000;
+    uint32_t ip_addr = 0x0A4D0001u; // 10.77.0.1 (Master) / 10.77.0.2 (Slave)
+    uint32_t netmask = 0xFFFFFF00u; // 255.255.255.0
+    uint32_t gateway = 0;           // 0.0.0.0 (omitted from DHCP)
     uint32_t crc32 = 0;
 
     static uint32_t compute_crc32(const uint8_t* data, size_t len) {
@@ -43,6 +48,7 @@ struct PersistedConfig {
         magic = kMagic;
         version = kVersion;
         reserved = 0;
+        pad = 0;
         hostname[kHostnameBytes - 1] = '\0';
         crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
     }
@@ -55,9 +61,9 @@ struct PersistedConfig {
         if (snr_margin_db > 12) return false;
         if (max_mod_bits != 1 && max_mod_bits != 2 && max_mod_bits != 4 && max_mod_bits != 6) return false;
         if (phy_mode > static_cast<uint8_t>(PhyMode::Digital)) return false;
-        if (voice_codec_policy > static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450)) return false;
         if (tdd_slot_us < 50000 || tdd_slot_us > 500000) return false;
         if (stats_interval_us < 100000 || stats_interval_us > 2000000) return false;
+        if (ip_addr != 0 && !is_valid_netmask(netmask)) return false;
         uint32_t expected = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
         return crc32 == expected;
     }
@@ -70,14 +76,23 @@ struct PersistedConfig {
         cfg.max_mod_bits = max_mod_bits;
         cfg.sra_enabled = (sra_enabled != 0);
         cfg.phy_mode = static_cast<PhyMode>(phy_mode);
-        cfg.voice_codec_policy = static_cast<VoiceCodecPolicy>(voice_codec_policy);
         cfg.tone_mask = tone_mask & kDefaultToneMask;
         cfg.tdd_slot_us = tdd_slot_us;
         cfg.stats_interval_us = stats_interval_us;
         return cfg;
     }
 
-    static PersistedConfig from_state(const char* host, const ModemConfig& cfg) {
+    NetConfig to_net_config() const {
+        NetConfig nc;
+        nc.ip_addr = ip_addr;
+        nc.netmask = (netmask != 0) ? netmask : 0xFFFFFF00u;
+        nc.gateway = gateway;
+        nc.dhcp_enabled = (dhcp_enabled != 0);
+        return nc;
+    }
+
+    static PersistedConfig from_state(const char* host, const ModemConfig& cfg,
+                                      const NetConfig& net_cfg = NetConfig{}) {
         PersistedConfig out{};
         if (host) {
             std::strncpy(out.hostname, host, kHostnameBytes - 1);
@@ -89,10 +104,14 @@ struct PersistedConfig {
         out.max_mod_bits = cfg.max_mod_bits;
         out.sra_enabled = cfg.sra_enabled ? 1 : 0;
         out.phy_mode = static_cast<uint8_t>(cfg.phy_mode);
-        out.voice_codec_policy = static_cast<uint8_t>(cfg.voice_codec_policy);
+        out.dhcp_enabled = net_cfg.dhcp_enabled ? 1 : 0;
+        out.pad = 0;
         out.tone_mask = cfg.tone_mask & kDefaultToneMask;
         out.tdd_slot_us = cfg.tdd_slot_us;
         out.stats_interval_us = cfg.stats_interval_us;
+        out.ip_addr = net_cfg.ip_addr;
+        out.netmask = net_cfg.netmask;
+        out.gateway = net_cfg.gateway;
         out.finalize_crc();
         return out;
     }

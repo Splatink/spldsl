@@ -48,6 +48,7 @@ add_executable(spldsl_pico
     src/serial_console.cpp
     src/serial_cli.cpp
     src/usb_descriptors.c
+    src/usb_net.cpp
 )
 
 pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio")
@@ -71,6 +72,7 @@ target_link_libraries(spldsl_pico
     pico_stdlib
     pico_multicore
     pico_sync
+    pico_unique_id
     hardware_flash
     hardware_watchdog
     hardware_pio
@@ -80,6 +82,6 @@ target_link_libraries(spldsl_pico
     tinyusb_device
 )
 
-pico_enable_stdio_usb(spldsl_pico 1)
+pico_enable_stdio_usb(spldsl_pico 0)
 pico_enable_stdio_uart(spldsl_pico 0)
 pico_add_extra_outputs(spldsl_pico)
