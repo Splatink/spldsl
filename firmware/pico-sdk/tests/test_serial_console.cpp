@@ -548,11 +548,18 @@ void test_eu_greece_audio_and_dialer() {
     auto snap = make_showtime_stats();
     PhyCounters phy;
 
-    // 1. Handshake audio plays during Dialing & Training, then goes silent on Showtime (and replays on retrain)
+    // 1. Handshake audio plays during Dialing (OTE 0.2/0.3/0.7/0.8 s at 425 Hz) & Training, then silent on Showtime
     auto s_dial = snap;
     s_dial.link_state = LinkState::Dialing;
     master.on_stats_update(s_dial, phy, t);
-    assert(ah.last_hz == 425); // ETSI/OTE 425 Hz during Dialing
+    assert(ah.last_hz == 425); // 0..200 ms ON
+    master.tick(t + 300000, false);
+    assert(ah.last_hz == 0);   // 200..500 ms OFF
+    master.tick(t + 700000, false);
+    assert(ah.last_hz == 425); // 500..1200 ms ON
+    master.tick(t + 1500000, false);
+    assert(ah.last_hz == 0);   // 1200..2000 ms OFF
+    t += 1500000;
 
     ah.clear();
     auto s_train = snap;

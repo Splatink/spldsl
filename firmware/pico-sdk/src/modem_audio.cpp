@@ -62,10 +62,10 @@ void ModemAudio::tick(uint64_t now_us) {
     uint64_t elapsed_ms = (now_us >= mode_start_us_) ? ((now_us - mode_start_us_) / 1000ULL) : 0;
 
     if (mode_ == Mode::Dialing) {
-        // Real ETSI/OTE 425 Hz dial tone / G.hs carrier probe during Dialing.
-        // 425 Hz probe pulse (600 ms ON / 400 ms OFF) until Training begins.
-        uint64_t phase = elapsed_ms % 1000ULL;
-        emit_freq(phase < 600ULL ? kOteBaseToneHz : 0);
+        // Real ITU-T E.180 Greece (OTE) dial tone: 425 Hz, 0.2s ON / 0.3s OFF / 0.7s ON / 0.8s OFF.
+        uint64_t phase = elapsed_ms % 2000ULL;
+        bool on = (phase < 200ULL) || (phase >= 500ULL && phase < 1200ULL);
+        emit_freq(on ? kOteBaseToneHz : 0);
         return;
     }
 
