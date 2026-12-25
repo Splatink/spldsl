@@ -33,9 +33,9 @@ def discover_boards():
         s = serial.Serial(p, 115200, timeout=0.2)
         time.sleep(0.15)
         out = run_cmd(s, "", 0.25)
-        if "SPLDSL-PICO-A" in out:
+        if ", Master)" in out:
             nodes["A"] = (p, s)
-        elif "SPLDSL-PICO-B" in out:
+        elif ", Slave)" in out:
             nodes["B"] = (p, s)
         else:
             s.close()

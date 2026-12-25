@@ -15,10 +15,10 @@ if(NOT DEFINED SPLDSL_NODE_ROLE)
 endif()
 
 if(SPLDSL_NODE_ROLE STREQUAL "MASTER")
-    set(SPLDSL_NODE_NAME "SPLDSL-PICO-A")
+    set(SPLDSL_NODE_SUFFIX "A")
     set(SPLDSL_IS_MASTER 1)
 else()
-    set(SPLDSL_NODE_NAME "SPLDSL-PICO-B")
+    set(SPLDSL_NODE_SUFFIX "B")
     set(SPLDSL_IS_MASTER 0)
 endif()
 
@@ -29,6 +29,13 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 pico_sdk_init()
+
+if(PICO_PLATFORM MATCHES "^rp2350")
+    set(SPLDSL_CPU_NAME "RP2350")
+else()
+    set(SPLDSL_CPU_NAME "RP2040")
+endif()
+set(SPLDSL_NODE_NAME "SPLDSL-${SPLDSL_CPU_NAME}-${SPLDSL_NODE_SUFFIX}")
 
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../core" spldsl_core_build)
 target_link_libraries(spldsl_core PRIVATE pico_platform)

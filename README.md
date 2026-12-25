@@ -1,6 +1,6 @@
 # SPLDSL — Mini-ADSL (TDD-DMT / OFDM) Copper Wireline Modem
 
-Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico W (RP2040, Master, `SPLDSL-PICO-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-PICO-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
+Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico W (RP2040, Master, `SPLDSL-RP2040-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-RP2350-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
 
 ## Hardware Wiring (Both Boards — Differential TDD)
 - **TX+ / TX−**:
@@ -46,9 +46,9 @@ screen /dev/ttyACM0 115200
 # or: picocom -b 115200 /dev/ttyACM0
 ```
 
-Press **Enter** (or any printable key) to open the **Cisco IOS-like CLI** (`SPLDSL-PICO-A#`); type `exit` to close the console session.
+Press **Enter** (or any printable key) to open the **Cisco IOS-like CLI** (`SPLDSL-RP2040-A#`); type `exit` to close the console session.
 
-- **EXEC & Configuration modes**: `SPLDSL-PICO-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int br`, `sh dsl t br`, `conf t`, `wr mem`), multi-level `?` context-sensitive help, `Tab` completion, arrow-key history, `!` comment lines (pasteable `show running-config`), `show interfaces [dsl 0] [brief|counters]`, `show dsl tones [brief] | scope [16|32|64] | spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]`, `show running-config [brief]`, `show startup-config [brief]`, `show version [brief]`, `write [memory]`, `erase startup-config`, `reboot`, `ping [1-20]`, `send <msg>`, `clear counters|dsl|logging|messages`, `terminal [no] monitor`, and `exit`.
+- **EXEC & Configuration modes**: `SPLDSL-RP2040-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int br`, `sh dsl t br`, `conf t`, `wr mem`), multi-level `?` context-sensitive help, `Tab` completion, arrow-key history, `!` comment lines (pasteable `show running-config`), `show interfaces [dsl 0] [brief|counters]`, `show dsl tones [brief] | scope [16|32|64] | spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]`, `show running-config [brief]`, `show startup-config [brief]`, `show version [brief]`, `write [memory]`, `erase startup-config`, `reboot`, `ping [1-20]`, `send <msg>`, `clear counters|dsl|logging|messages`, `terminal [no] monitor`, and `exit`.
   - **Flash persistence**: `write memory` saves `running-config` (hostname and `dsl 0` profile) to the last 4 KB flash sector (CRC-32 verified and loaded automatically at boot); `show startup-config` inspects it and `erase startup-config` clears it.
   - **Diagnostic `test` suite**: `test bandwidth [start|stop]` (12 s bidirectional wire bandwidth test), `test line` (differential copper-line electrical/SNR qualification check), `test retrain` (timed DMT channel-sounding retrain verification), and `test tones` (per-tone SNR margin & active-carrier check).
   - **Cisco-style live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
@@ -80,7 +80,7 @@ python -m venv /tmp/spldsl-serial
 
 ## Building & Flashing
 
-### Node A — Pico W (RP2040, Master, `SPLDSL-PICO-A`)
+### Node A — Pico W (RP2040, Master, `SPLDSL-RP2040-A`)
 ```bash
 cd firmware/pico-sdk
 cmake -B build-rp2040 -DPICO_BOARD=pico_w -DSPLDSL_NODE_ROLE=MASTER
@@ -88,7 +88,7 @@ cmake --build build-rp2040 -j
 # Copy build-rp2040/spldsl_pico.uf2 to the RPI-RP2 drive
 ```
 
-### Node B — Pico 2 W (RP2350, Slave, `SPLDSL-PICO-B`)
+### Node B — Pico 2 W (RP2350, Slave, `SPLDSL-RP2350-B`)
 ```bash
 cd firmware/pico-sdk
 cmake -B build-rp2350 -DPICO_BOARD=pico2_w -DSPLDSL_NODE_ROLE=SLAVE
