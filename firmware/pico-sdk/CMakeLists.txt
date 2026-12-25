@@ -36,6 +36,8 @@ target_link_libraries(spldsl_core PRIVATE pico_platform)
 add_executable(spldsl_pico
     src/main.cpp
     src/pico_line_hal.cpp
+    src/serial_console.cpp
+    src/serial_cli.cpp
 )
 
 pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio")
