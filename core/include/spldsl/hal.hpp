@@ -46,6 +46,11 @@ public:
 
     // Optional hint to size the hardware DMA capture window.
     virtual void set_rx_window_samples(size_t /*samples*/) {}
+
+    // Direct PIO digital PHY transport (raw framed bytes at PhyDigital::kBaudRate).
+    virtual bool transmit_digital(const uint8_t* /*bytes*/, size_t /*count*/) { return false; }
+    virtual size_t receive_digital(uint8_t* /*out_bytes*/, size_t /*max_count*/) { return 0; }
+    virtual void set_digital_mode(bool /*enabled*/) {}
 };
 
 // Hardware Abstraction Layer for host transport (Core 0 bridge / Virtual Host).

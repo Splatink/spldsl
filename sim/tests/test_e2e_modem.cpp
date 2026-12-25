@@ -10,6 +10,7 @@
 #include "channel_model.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/modem.hpp"
+#include "spldsl/phy_digital.hpp"
 #include "virtual_hal.hpp"
 
 static std::atomic<size_t> g_alloc_count{0};
@@ -237,14 +238,27 @@ int main() {
               << " bps, active_tones=" << (int)nodeA.stats().active_tones
               << ", max=" << (int)nodeA.stats().max_mod_bits << "b/tone)\n";
 
-    // 2c. Degrade wire to css_extreme() where DMT completely fails -> Auto policy must fall back
-    //     to Chirp Spread Spectrum (CSS-SF4), deliver multi-fragment ARQ text cleanly!
+    // 2c. Degrade wire to css_extreme() where DMT completely fails:
+    //     First verify Master stays in DMT without auto-switching.
+    //     Then explicitly select CSS on Master (Slave stays default DMT) and deliver ARQ text!
     wire.set_params(ChannelParams::css_extreme());
     nodeA.on_ble_tx_write(cfg_retrain, sizeof(cfg_retrain));
     nodeB.on_ble_tx_write(cfg_retrain, sizeof(cfg_retrain));
+    for (int step = 0; step < 30; ++step) {
+        clock.advance_us(120000);
+        nodeA.tick();
+        nodeB.tick();
+    }
+    CHECK(nodeA.stats().phy_mode == PhyMode::Dmt);
+    CHECK(nodeA.stats().link_state != LinkState::Showtime);
+
+    // Explicitly switch Master to CSS (action=2 full config packet with phy_mode=Css).
+    ModemConfig css_cfg = nodeA.config();
+    css_cfg.phy_mode = PhyMode::Css;
+    nodeA.set_config(css_cfg);
     received_text_at_B.clear();
     ack_received_at_A = false;
-    const std::string msg2c = "CSS fallback alive on extreme wire!!"; // 36 bytes -> multi-fragment over CSS
+    const std::string msg2c = "CSS explicit on extreme wire!!"; // 30 bytes -> multi-fragment over CSS
     auto ble_txt2c = make_ble_text_packet(4, reinterpret_cast<const uint8_t*>(msg2c.data()), msg2c.size());
     nodeA.on_ble_tx_write(ble_txt2c.data(), ble_txt2c.size());
     for (int step = 0; step < 300; ++step) {
@@ -272,8 +286,46 @@ int main() {
     CHECK(nodeB.stats().phy_mode == PhyMode::Css);
     CHECK(received_text_at_B == msg2c);
     CHECK(ack_received_at_A);
-    std::cout << "[PASS] E2E Automatic DMT -> CSS fallback on css_extreme (raw=" << nodeA.stats().tx_bitrate_bps
-              << " bps, SNR=" << nodeA.stats().snr_db << " dB, 36B ARQ text)\n";
+    std::cout << "[PASS] E2E Explicit Master CSS on css_extreme (no auto-fallback; raw="
+              << nodeA.stats().tx_bitrate_bps << " bps, SNR=" << nodeA.stats().snr_db << " dB)\n";
+
+    // 2d. Switch Master to Direct PIO Digital on clean bench_10cm() (Slave untouched -> auto-detects).
+    wire.set_params(ChannelParams::bench_10cm());
+    ModemConfig dig_cfg = nodeA.config();
+    dig_cfg.phy_mode = PhyMode::Digital;
+    nodeA.set_config(dig_cfg);
+    nodeB.on_ble_tx_write(cfg_retrain, sizeof(cfg_retrain));
+    received_text_at_B.clear();
+    ack_received_at_A = false;
+    const std::string msg2d = "Direct PIO Digital 625 kbps ultra-fast link!";
+    auto ble_txt2d = make_ble_text_packet(5, reinterpret_cast<const uint8_t*>(msg2d.data()), msg2d.size());
+    nodeA.on_ble_tx_write(ble_txt2d.data(), ble_txt2d.size());
+    for (int step = 0; step < 120; ++step) {
+        clock.advance_us(100000);
+        nodeA.tick();
+        nodeB.tick();
+        nodeA.tick();
+        if (nodeA.stats().link_state == LinkState::Showtime &&
+            nodeB.stats().link_state == LinkState::Showtime &&
+            received_text_at_B == msg2d && ack_received_at_A) {
+            break;
+        }
+    }
+    CHECK(nodeA.stats().link_state == LinkState::Showtime);
+    CHECK(nodeB.stats().link_state == LinkState::Showtime);
+    CHECK(nodeA.stats().phy_mode == PhyMode::Digital);
+    CHECK(nodeB.stats().phy_mode == PhyMode::Digital);
+    CHECK(nodeA.stats().tx_bitrate_bps == PhyDigital::kRawBitrateBps);
+    CHECK(received_text_at_B == msg2d);
+    CHECK(ack_received_at_A);
+    std::cout << "[PASS] E2E Explicit Master Digital PIO on bench_10cm (raw="
+              << nodeA.stats().tx_bitrate_bps << " bps, 44B ARQ text)\n";
+
+    // Restore Master to default DMT for the unplug/replug test below.
+    ModemConfig dmt_cfg = nodeA.config();
+    dmt_cfg.phy_mode = PhyMode::Dmt;
+    nodeA.set_config(dmt_cfg);
+    nodeB.on_ble_tx_write(cfg_retrain, sizeof(cfg_retrain));
 
     // 3. Simulate a 3-second wire unplug -> must return to Offline (Idle) -> replug -> Showtime!
     lineA.connect_peer(nullptr);

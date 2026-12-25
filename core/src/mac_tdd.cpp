@@ -1,5 +1,6 @@
 #include "spldsl/mac_tdd.hpp"
 #include "spldsl/phy_css.hpp"
+#include "spldsl/phy_digital.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -52,26 +53,14 @@ MacTdd::MacTdd(const ModemConfig& cfg) : cfg_(cfg) {
     reset_to_dialing();
 }
 
-void MacTdd::reset_to_dialing(bool count_dmt_failure) {
-    if (count_dmt_failure && phy_mode_ == PhyMode::Dmt &&
-        (link_state_ == LinkState::Training || link_state_ == LinkState::Showtime) &&
-        dmt_fail_cycles_ < 255u) {
-        ++dmt_fail_cycles_;
-    }
-
+void MacTdd::reset_to_dialing() {
     link_state_ = LinkState::Idle; // Displays "Offline" until a peer responds
     train_step_ = 0;
     unanswered_dials_ = 0;
-    dial_probes_in_mode_ = 0;
-    if (cfg_.phy_policy == PhyPolicy::CssOnly) {
-        phy_mode_ = PhyMode::Css;
-    } else if (cfg_.phy_policy == PhyPolicy::DmtOnly) {
-        phy_mode_ = PhyMode::Dmt;
+    if (cfg_.role != NodeRole::Slave) {
+        phy_mode_ = cfg_.phy_mode;
     } else {
-        // Auto policy: start in DMT unless DMT repeatedly failed Training/Showtime.
-        phy_mode_ = (cfg_.role != NodeRole::Slave && dmt_fail_cycles_ >= 2u)
-                        ? PhyMode::Css
-                        : PhyMode::Dmt;
+        phy_mode_ = PhyMode::Dmt;
     }
     last_rx_valid_us_ = 0;
     last_rx_text_seq_ = 0xFFFF;
@@ -140,17 +129,14 @@ void MacTdd::reset_to_dialing(bool count_dmt_failure) {
 }
 
 void MacTdd::retrain() {
-    dmt_fail_cycles_ = 0;
-    reset_to_dialing(false);
+    reset_to_dialing();
 }
 
 void MacTdd::set_phy_mode(PhyMode mode) {
-    if (cfg_.phy_policy == PhyPolicy::DmtOnly) {
-        phy_mode_ = PhyMode::Dmt;
-    } else if (cfg_.phy_policy == PhyPolicy::CssOnly) {
-        phy_mode_ = PhyMode::Css;
-    } else {
+    if (cfg_.role == NodeRole::Slave) {
         phy_mode_ = mode;
+    } else {
+        phy_mode_ = cfg_.phy_mode;
     }
 }
 
@@ -160,12 +146,11 @@ void MacTdd::set_config(const ModemConfig& cfg) {
                          (cfg.snr_margin_db != cfg_.snr_margin_db) ||
                          (cfg.max_mod_bits != cfg_.max_mod_bits) ||
                          (cfg.tone_mask != cfg_.tone_mask) ||
-                         (cfg.phy_policy != cfg_.phy_policy);
+                         (cfg.phy_mode != cfg_.phy_mode);
     bool voice_changed = (cfg.voice_codec_policy != cfg_.voice_codec_policy);
     cfg_ = cfg;
     if (needs_retrain) {
-        dmt_fail_cycles_ = 0;
-        reset_to_dialing(false);
+        reset_to_dialing();
     } else if (voice_changed && cfg_.role != NodeRole::Slave && link_state_ == LinkState::Showtime) {
         bool changed = update_active_voice_codec(last_rx_valid_us_, false);
         if (changed && phy_mode_ == PhyMode::Dmt && !bit_swap_pending_) {
@@ -306,6 +291,9 @@ bool MacTdd::propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency)
 }
 
 VoiceCodec MacTdd::select_auto_voice_codec(uint64_t now_us, bool crc_stress) const {
+    if (phy_mode_ == PhyMode::Digital) {
+        return VoiceCodec::Opus48;
+    }
     if (phy_mode_ == PhyMode::Css) {
         return VoiceCodec::Codec2_450;
     }
@@ -376,7 +364,11 @@ bool MacTdd::update_active_voice_codec(uint64_t now_us, bool crc_stress) {
 
     VoiceCodec target = VoiceCodec::None;
     if (cfg_.role == NodeRole::Slave) {
-        if (phy_mode_ == PhyMode::Css) {
+        if (phy_mode_ == PhyMode::Digital) {
+            target = (peer_voice_policy_ == VoiceCodecPolicy::Auto)
+                         ? VoiceCodec::Opus48
+                         : static_cast<VoiceCodec>(peer_voice_policy_);
+        } else if (phy_mode_ == PhyMode::Css) {
             target = (peer_voice_policy_ == VoiceCodecPolicy::Auto)
                          ? VoiceCodec::Codec2_450
                          : static_cast<VoiceCodec>(peer_voice_policy_);
@@ -465,7 +457,7 @@ void MacTdd::check_timeout(uint64_t now_us) {
             st_state_ = SpeedTestState::LinkLost;
             st_end_us_ = now_us;
         }
-        reset_to_dialing(true);
+        reset_to_dialing();
     }
 }
 
@@ -474,31 +466,13 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
     check_timeout(now_us);
 
     const bool is_master = (cfg_.role != NodeRole::Slave);
-
-    // Master Auto PHY fallback during Dialing/Idle: probe DMT first, then switch to CSS if DMT
-    // gets no response, alternating between DMT and CSS until a peer answers.
-    if (is_master && (link_state_ == LinkState::Idle || link_state_ == LinkState::Dialing)) {
-        if (cfg_.phy_policy == PhyPolicy::CssOnly) {
-            phy_mode_ = PhyMode::Css;
-        } else if (cfg_.phy_policy == PhyPolicy::DmtOnly) {
-            phy_mode_ = PhyMode::Dmt;
-        } else {
-            if (dial_probes_in_mode_ >= kDialProbesPerMode) {
-                phy_mode_ = (phy_mode_ == PhyMode::Dmt) ? PhyMode::Css : PhyMode::Dmt;
-                dial_probes_in_mode_ = 0;
-                ++session_id_;
-                if (session_id_ == 0) session_id_ = 1;
-            }
-            ++dial_probes_in_mode_;
-        }
-    }
-
+    const bool is_dmt = (phy_mode_ == PhyMode::Dmt);
     const bool is_css = (phy_mode_ == PhyMode::Css);
 
     // If bit-loaded verification fails repeatedly on Master, add +3 dB SNR margin and
     // drop back to robust BPSK kBitloadStep so both ends renegotiate conservatively.
     // Skip backoff if both directions are already at the minimum 8-tone BPSK floor.
-    if (!is_css && is_master && link_state_ == LinkState::Training && train_step_ > kBitloadStep) {
+    if (is_dmt && is_master && link_state_ == LinkState::Training && train_step_ > kBitloadStep) {
         size_t max_bps = std::max(dmt_raw_bitrate(rx_bits_), dmt_raw_bitrate(tx_bits_));
         if (verify_attempts_ >= kMaxVerifyAttempts && train_margin_db_ < kMaxMarginBackoffDb &&
             max_bps > (8u * kSampleRateHz) / kDmtSymLen) {
@@ -513,7 +487,7 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
 
     // Showtime Seamless Rate Adaptation (SRA / Bit-Swap):
     // Master initiates an atomic 1-RTT BitSwap in robust BPSK if CRC errors spike or EMA SNR shifts.
-    if (!is_css && cfg_.sra_enabled && is_master && link_state_ == LinkState::Showtime && !bit_swap_pending_) {
+    if (is_dmt && cfg_.sra_enabled && is_master && link_state_ == LinkState::Showtime && !bit_swap_pending_) {
         const bool emergency = showtime_crc_streak_ >= 3;
         // A missing reply may mean the Slave cannot decode our current TX profile.
         // Poll it in robust BPSK even when our own RX profile is unchanged.
@@ -531,14 +505,14 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
             showtime_crc_streak_ = 0;
         }
     }
-    if (is_css && is_master && link_state_ == LinkState::Showtime) {
+    if (!is_dmt && is_master && link_state_ == LinkState::Showtime) {
         update_active_voice_codec(now_us, showtime_crc_streak_ >= 3);
     }
 
-    const bool sending_bitswap = !is_css && (link_state_ == LinkState::Showtime) &&
+    const bool sending_bitswap = is_dmt && (link_state_ == LinkState::Showtime) &&
                                  ((is_master && bit_swap_pending_) || (!is_master && pending_bitswap_ack_));
 
-    out_use_bitload = !is_css &&
+    out_use_bitload = is_dmt &&
                       ((link_state_ == LinkState::Showtime && !sending_bitswap) ||
                        (link_state_ == LinkState::Training && train_step_ > kBitloadStep));
 
@@ -612,12 +586,12 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
         uint8_t vp = static_cast<uint8_t>(active_voice_codec_policy());
         push_byte(static_cast<uint8_t>((vc & 0x0Fu) | ((vp & 0x0Fu) << 4)));
     };
-    if (!is_css && link_state_ == LinkState::Training && train_step_ == kBitloadStep) {
+    if (is_dmt && link_state_ == LinkState::Training && train_step_ == kBitloadStep) {
         append_bitload_profile(rx_bits_);
     } else if (sending_bitswap) {
         append_bitload_profile(is_master ? pending_rx_bits_ : rx_bits_);
         if (!is_master) pending_bitswap_ack_ = false;
-    } else if (!is_css && link_state_ == LinkState::Training && train_step_ > kBitloadStep) {
+    } else if (is_dmt && link_state_ == LinkState::Training && train_step_ > kBitloadStep) {
         // Bit-loaded PRBS verification burst: target ~24 OFDM symbols (~7.5 ms) so high-SNR
         // 16/64-QAM lines test ~160B bursts while extreme low-SNR BPSK lines test ~16B bursts.
         size_t bits_per_sym = 0;
@@ -643,15 +617,19 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
         // Reserve room for the wake chirp, trigger offset and quiet tail. Compute
         // one budget for all three streams, including their subheaders.
         size_t max_payload = kMacHeaderBytes;
-        size_t hi = is_css ? std::min(frame_cap, PhyCss::kMaxPayloadBytes) : frame_cap;
-        while (max_payload < hi) {
-            size_t mid = (max_payload + hi + 1) / 2;
-            size_t est = is_css ? PhyCss::estimate_burst_samples(mid)
-                                : PhyDmt::estimate_burst_samples(mid, tx_bits_, true);
-            if (est > 0 && est <= kMaxBurstSamples - 400)
-                max_payload = mid;
-            else
-                hi = mid - 1;
+        if (phy_mode_ == PhyMode::Digital) {
+            max_payload = std::min(frame_cap, PhyDigital::kMaxPayloadBytes);
+        } else {
+            size_t hi = is_css ? std::min(frame_cap, PhyCss::kMaxPayloadBytes) : frame_cap;
+            while (max_payload < hi) {
+                size_t mid = (max_payload + hi + 1) / 2;
+                size_t est = is_css ? PhyCss::estimate_burst_samples(mid)
+                                    : PhyDmt::estimate_burst_samples(mid, tx_bits_, true);
+                if (est > 0 && est <= kMaxBurstSamples - 400)
+                    max_payload = mid;
+                else
+                    hi = mid - 1;
+            }
         }
         size_t voice_limit = max_payload;
         if (!text_queue_.empty()) {
@@ -669,7 +647,7 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
             out_buf[4] = static_cast<uint8_t>(pending_text_ack_seq_ & 0xFFu);
             out_buf[5] = static_cast<uint8_t>((pending_text_ack_seq_ >> 8) & 0xFFu);
             has_pending_text_ack_ = false;
-        } else if (!is_css && cfg_.sra_enabled && !is_master && showtime_rx_since_swap_ >= 48) {
+        } else if (is_dmt && cfg_.sra_enabled && !is_master && showtime_rx_since_swap_ >= 48) {
             // Carry the first changed tone as a hint. The robust exchange
             // commits both complete tables, so losing this hint is harmless.
             uint8_t proposed[kDmtNumTones];
@@ -876,7 +854,10 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     const auto ftype = static_cast<MacFrameType>(flags & 0x07u);
     const uint8_t rx_session = frame[1];
     const bool is_master = (cfg_.role != NodeRole::Slave);
+    const bool is_dmt = (phy_mode_ == PhyMode::Dmt);
     const bool is_css = (phy_mode_ == PhyMode::Css);
+    const uint8_t max_train_steps = is_dmt ? kTrainingSteps
+                                           : (is_css ? kCssTrainingSteps : kDigitalTrainingSteps);
 
     // Validate framing before mutating state.
     if (ftype == MacFrameType::Dial || ftype == MacFrameType::DialAck) {
@@ -884,8 +865,8 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     } else if (ftype == MacFrameType::Train || ftype == MacFrameType::TrainAck) {
         if (flags & 0xF8u) return false;
         uint8_t step = frame[6];
-        if (is_css) {
-            if (step >= kCssTrainingSteps || len != kMacHeaderBytes) return false;
+        if (!is_dmt) {
+            if (step >= max_train_steps || len != kMacHeaderBytes) return false;
         } else {
             if (step >= kTrainingSteps) return false;
             if (step < kSoundingSteps) {
@@ -900,7 +881,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             }
         }
     } else if (ftype == MacFrameType::BitSwap || ftype == MacFrameType::BitSwapAck) {
-        if (is_css || (flags & 0xF8u) || len != kMacHeaderBytes + kBitloadPayloadBytes) return false;
+        if (!is_dmt || (flags & 0xF8u) || len != kMacHeaderBytes + kBitloadPayloadBytes) return false;
     } else if (ftype == MacFrameType::Data) {
         if ((flags & 0x40u) && !(flags & 0x20u)) return false;
         size_t end = kMacHeaderBytes;
@@ -964,8 +945,8 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     if (!is_master && ftype == MacFrameType::Dial) {
         if (rx_session != session_id_ || link_state_ != LinkState::Dialing) {
             PhyMode detected = phy_mode_;
-            reset_to_dialing(false);
-            if (cfg_.phy_policy == PhyPolicy::Auto) phy_mode_ = detected;
+            reset_to_dialing();
+            phy_mode_ = detected;
         }
         session_id_ = rx_session;
         link_state_ = LinkState::Dialing;
@@ -974,7 +955,6 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     } else if (is_master && ftype == MacFrameType::DialAck &&
                (link_state_ == LinkState::Idle || link_state_ == LinkState::Dialing)) {
         unanswered_dials_ = 0;
-        dial_probes_in_mode_ = 0;
         link_state_ = LinkState::Training;
         train_step_ = 0;
         train_margin_db_ = 0;
@@ -984,11 +964,10 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     } else if (!is_master && ftype == MacFrameType::Train &&
                (link_state_ == LinkState::Dialing || link_state_ == LinkState::Training)) {
         uint8_t step = frame[6];
-        const uint8_t max_steps = is_css ? kCssTrainingSteps : kTrainingSteps;
-        if (step >= max_steps) return false;
+        if (step >= max_train_steps) return false;
         if (link_state_ == LinkState::Dialing && step != 0) return false;
         // Allow stepping back to kBitloadStep if Master triggers a margin backoff during verification.
-        bool backoff_renegotiate = (!is_css && link_state_ == LinkState::Training &&
+        bool backoff_renegotiate = (is_dmt && link_state_ == LinkState::Training &&
                                     step == kBitloadStep && train_step_ >= kBitloadStep);
         if (link_state_ == LinkState::Training && !backoff_renegotiate &&
             step != train_step_ && step != train_step_ + 1) {
@@ -1000,10 +979,10 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             snr_samples_ = 0;
             train_margin_db_ = 0;
         }
-        if (!is_css && step < kSoundingSteps && (link_state_ == LinkState::Dialing || step > train_step_ || snr_samples_ == 0)) {
+        if (is_dmt && step < kSoundingSteps && (link_state_ == LinkState::Dialing || step > train_step_ || snr_samples_ == 0)) {
             accumulate_sounding(snr_per_tone_db);
         }
-        if (!is_css && step == kBitloadStep) {
+        if (is_dmt && step == kBitloadStep) {
             if (snr_samples_ == 0) accumulate_sounding(snr_per_tone_db);
             train_margin_db_ = std::min<uint8_t>(frame[kMacHeaderBytes], kMaxMarginBackoffDb);
             uint8_t prof = frame[kMacHeaderBytes + 1 + PhyDmt::kPackedBitloadBytes];
@@ -1020,9 +999,9 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
         link_state_ = LinkState::Training;
     } else if (is_master && ftype == MacFrameType::TrainAck &&
                link_state_ == LinkState::Training && frame[6] == train_step_) {
-        if (is_css) {
+        if (!is_dmt) {
             ++train_step_;
-            if (train_step_ >= kCssTrainingSteps) {
+            if (train_step_ >= max_train_steps) {
                 link_state_ = LinkState::Showtime;
                 update_active_voice_codec(now_us, false);
             }
@@ -1044,7 +1023,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
                 update_active_voice_codec(now_us, false);
             }
         }
-    } else if (!is_css && !is_master && ftype == MacFrameType::BitSwap &&
+    } else if (is_dmt && !is_master && ftype == MacFrameType::BitSwap &&
                (link_state_ == LinkState::Showtime ||
                 (link_state_ == LinkState::Training && train_step_ == kTrainingSteps - 1))) {
         if (frame[6] == static_cast<uint8_t>(bit_swap_seq_ + 1)) {
@@ -1070,7 +1049,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
         }
         // Lost ACKs replay the same profile without applying margin twice.
         pending_bitswap_ack_ = true;
-    } else if (!is_css && is_master && ftype == MacFrameType::BitSwapAck &&
+    } else if (is_dmt && is_master && ftype == MacFrameType::BitSwapAck &&
                link_state_ == LinkState::Showtime && bit_swap_pending_ && frame[6] == bit_swap_seq_) {
         std::memcpy(rx_bits_, pending_rx_bits_, kDmtNumTones);
         PhyDmt::unpack_bit_loading(frame + kMacHeaderBytes + 1, tx_bits_);
@@ -1080,16 +1059,13 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     } else if (ftype == MacFrameType::Data && !bit_swap_pending_ &&
                (link_state_ == LinkState::Showtime ||
                 (!is_master && link_state_ == LinkState::Training &&
-                 train_step_ == (is_css ? (kCssTrainingSteps - 1) : (kTrainingSteps - 1))))) {
+                 train_step_ == (max_train_steps - 1)))) {
         link_state_ = LinkState::Showtime;
         if (!is_master) update_active_voice_codec(now_us, false);
-        if (!is_css && is_master && showtime_rx_since_swap_ >= 8) {
-            dmt_fail_cycles_ = 0;
-        }
-        if (!is_css && is_master && !(flags & 0x08u) && PhyDmt::is_data_tone(frame[4]) &&
+        if (is_dmt && is_master && !(flags & 0x08u) && PhyDmt::is_data_tone(frame[4]) &&
             frame[5] != tx_bits_[frame[4]]) peer_requests_swap_ = true;
         showtime_crc_streak_ = 0;
-        if (!is_css && snr_per_tone_db) {
+        if (is_dmt && snr_per_tone_db) {
             for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
                 float db = std::clamp(snr_per_tone_db[k], 0.0f, 45.0f);
                 showtime_snr_ema_[k] += (db - showtime_snr_ema_[k]) * 0.0625f;

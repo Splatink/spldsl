@@ -510,14 +510,23 @@ void test_slave_profile_honesty_and_flash_persistence() {
     feed_str(master, "sh start\r", t);
     assert(hm.out.find("startup-config is not present") != std::string::npos);
 
+    assert(master.dsl_config().phy_mode == PhyMode::Dmt);
+
     feed_str(master, "conf t\r", t);
     feed_str(master, "hostname CO-DSL-1\r", t);
     feed_str(master, "int dsl 0\r", t);
     feed_str(master, "dsl max-mod qpsk\r", t);
     feed_str(master, "dsl target-snr-margin 5\r", t);
+
+    // `dsl phy auto` must be rejected (auto-picking removed).
+    hm.clear_out();
+    feed_str(master, "dsl phy auto\r", t);
+    assert(hm.out.find("Invalid PHY mode") != std::string::npos);
+    assert(master.dsl_config().phy_mode == PhyMode::Dmt);
+
     feed_str(master, "dsl phy css\r", t);
     feed_str(master, "end\r", t);
-    assert(master.dsl_config().phy_policy == PhyPolicy::CssOnly);
+    assert(master.dsl_config().phy_mode == PhyMode::Css);
 
     hm.clear_out();
     feed_str(master, "wr mem\r", t);
@@ -540,7 +549,31 @@ void test_slave_profile_honesty_and_flash_persistence() {
     assert(std::string(rebooted.hostname()) == "CO-DSL-1");
     assert(rebooted.dsl_config().max_mod_bits == 2);
     assert(rebooted.dsl_config().snr_margin_db == 5);
-    assert(rebooted.dsl_config().phy_policy == PhyPolicy::CssOnly);
+    assert(rebooted.dsl_config().phy_mode == PhyMode::Css);
+
+    // Verify Master can select `dsl phy digital` and persist/restore it via v2 config.
+    feed_str(master, "conf t\r", t);
+    feed_str(master, "int dsl 0\r", t);
+    feed_str(master, "dsl phy digital\r", t);
+    feed_str(master, "end\r", t);
+    assert(master.dsl_config().phy_mode == PhyMode::Digital);
+    feed_str(master, "wr mem\r", t);
+    assert(MockStore::load(loaded, &store));
+    assert(loaded.to_modem_config().phy_mode == PhyMode::Digital);
+
+    // Verify Slave rejects `dsl phy` changes (Master-authoritative only).
+    Harness hs_phy;
+    SerialConsole slave_phy("SPLDSL-PICO-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs_phy);
+    slave_phy.on_rx_byte('\r', t += 1000);
+    feed_str(slave_phy, "conf t\r", t);
+    feed_str(slave_phy, "int dsl 0\r", t);
+    hs_phy.clear_out();
+    feed_str(slave_phy, "dsl phy css\r", t);
+    assert(hs_phy.out.find("Master-authoritative") != std::string::npos);
+    hs_phy.clear_out();
+    feed_str(slave_phy, "dsl phy digital\r", t);
+    assert(hs_phy.out.find("Master-authoritative") != std::string::npos);
+    assert(slave_phy.dsl_config().phy_mode == PhyMode::Dmt);
 
     // Verify CSS telemetry rendering in `show interfaces` and `test tones`
     auto css_snap = snap;
@@ -557,6 +590,25 @@ void test_slave_profile_honesty_and_flash_persistence() {
     hm.clear_out();
     feed_str(master, "test tones\r", t);
     assert(hm.out.find("CSS-SF4") != std::string::npos);
+
+    // Verify Digital telemetry rendering in `show interfaces` and `test tones`
+    auto dig_snap = snap;
+    dig_snap.phy_mode = PhyMode::Digital;
+    dig_snap.active_tones = 0;
+    dig_snap.max_mod_bits = 0;
+    dig_snap.tx_bitrate_bps = 625000;
+    dig_snap.rx_bitrate_bps = 625000;
+    master.on_stats_update(dig_snap, phy, t += 10000);
+    hm.clear_out();
+    feed_str(master, "sh int dsl 0\r", t);
+    assert(hm.out.find("Digital (PIO)") != std::string::npos);
+    assert(hm.out.find("PIO-625k") != std::string::npos);
+    hm.clear_out();
+    feed_str(master, "sh int br\r", t);
+    assert(hm.out.find("DIG") != std::string::npos);
+    hm.clear_out();
+    feed_str(master, "test tones\r", t);
+    assert(hm.out.find("Digital PIO") != std::string::npos);
 
     // Erase startup-config
     hm.clear_out();

@@ -1,5 +1,6 @@
 #include "spldsl/modem.hpp"
 #include "spldsl/phy_css.hpp"
+#include "spldsl/phy_digital.hpp"
 #include "spldsl/phy_dmt.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@ namespace spldsl {
 Modem::Modem(ILineHal& line_hal, IBleHal& ble_hal, IClockHal& clock_hal, const ModemConfig& cfg)
     : line_hal_(line_hal), ble_hal_(ble_hal), clock_hal_(clock_hal), mac_(cfg) {
     line_hal_.set_rx_window_samples(kMaxBurstSamples);
+    line_hal_.set_digital_mode(cfg.role != NodeRole::Slave && cfg.phy_mode == PhyMode::Digital);
     line_hal_.set_line_high_z();
 }
 
@@ -20,7 +22,7 @@ void Modem::set_config(const ModemConfig& cfg) {
                        (cfg.snr_margin_db != mac_.config().snr_margin_db) ||
                        (cfg.max_mod_bits != mac_.config().max_mod_bits) ||
                        (cfg.tone_mask != mac_.config().tone_mask) ||
-                       (cfg.phy_policy != mac_.config().phy_policy);
+                       (cfg.phy_mode != mac_.config().phy_mode);
     mac_.set_config(cfg);
     if (needs_reset) {
         stats_.rx_bitrate_bps = 0;
@@ -29,7 +31,10 @@ void Modem::set_config(const ModemConfig& cfg) {
         stats_.link_state = LinkState::Idle;
         std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
         std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
+        slave_probe_digital_ = false;
+        slave_probe_switch_us_ = 0;
     }
+    line_hal_.set_digital_mode(cfg.role != NodeRole::Slave && cfg.phy_mode == PhyMode::Digital);
     if (!cfg.admin_up) {
         line_hal_.set_line_high_z();
     }
@@ -100,8 +105,8 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
                     uint16_t st_ms = static_cast<uint16_t>(data[13]) | (static_cast<uint16_t>(data[14]) << 8);
                     cfg.tdd_slot_us = static_cast<uint32_t>(std::clamp<uint16_t>(tdd_ms, 50, 500)) * 1000u;
                     cfg.stats_interval_us = static_cast<uint32_t>(std::clamp<uint16_t>(st_ms, 100, 2000)) * 1000u;
-                    if (len >= 16 && data[15] <= static_cast<uint8_t>(PhyPolicy::CssOnly)) {
-                        cfg.phy_policy = static_cast<PhyPolicy>(data[15]);
+                    if (len >= 16 && data[15] <= static_cast<uint8_t>(PhyMode::Digital)) {
+                        cfg.phy_mode = static_cast<PhyMode>(data[15]);
                     }
                     if (len >= 17 && data[16] <= static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450)) {
                         cfg.voice_codec_policy = static_cast<VoiceCodecPolicy>(data[16]);
@@ -163,6 +168,16 @@ void Modem::sync_stats_from_mac() {
         return;
     }
 
+    if (stats_.phy_mode == PhyMode::Digital) {
+        stats_.active_tones = 0;
+        stats_.max_mod_bits = 0;
+        stats_.tx_bitrate_bps = PhyDigital::kRawBitrateBps;
+        stats_.rx_bitrate_bps = PhyDigital::kRawBitrateBps;
+        std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
+        std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
+        return;
+    }
+
     if (stats_.phy_mode == PhyMode::Css) {
         stats_.active_tones = 0;
         stats_.max_mod_bits = 0;
@@ -205,7 +220,10 @@ size_t Modem::transmit_burst() {
                                            phy_ws_.tx.mac_frame, sizeof(phy_ws_.tx.mac_frame));
 
     size_t sent_samples = 0;
-    if (mac_.phy_mode() == PhyMode::Css) {
+    if (mac_.phy_mode() == PhyMode::Digital) {
+        sent_samples = PhyDigital::transmit(
+            phy_ws_.tx.mac_frame, frame_len, line_hal_, phy_ws_);
+    } else if (mac_.phy_mode() == PhyMode::Css) {
         sent_samples = PhyCss::modulate_and_transmit(
             phy_ws_.tx.mac_frame, frame_len, line_hal_, phy_ws_);
     } else {
@@ -239,9 +257,9 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
             sum_abs_diff += static_cast<uint32_t>(d < 0 ? -d : d);
         }
     }
+    const bool is_master = (mac_.config().role != NodeRole::Slave);
     const bool css_possible = (mac_.phy_mode() == PhyMode::Css) ||
-                              (mac_.link_state() != LinkState::Showtime &&
-                               mac_.config().phy_policy != PhyPolicy::DmtOnly);
+                              (!is_master && mac_.link_state() != LinkState::Showtime);
     const uint32_t min_vpp = css_possible ? 32u : 100u;
     const uint32_t min_slope = css_possible ? 2u : 4u;
     if (static_cast<uint32_t>(max_v - min_v) < min_vpp || sum_abs_diff < (count - 1) * min_slope) {
@@ -277,10 +295,8 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
         compute_spectrum_32(spec_win, 64, stats_.spectrum);
     }
 
-    // 5. Demodulate burst in fixed-point Q12 using active PHY (with Slave Auto DMT/CSS detection).
+    // 5. Demodulate burst in fixed-point Q12 using active PHY (Slave detects DMT or CSS).
     uint64_t demod_t0 = clock_hal_.now_us();
-    const bool is_master = (mac_.config().role != NodeRole::Slave);
-    const PhyPolicy policy = mac_.config().phy_policy;
     const PhyMode cur_phy = mac_.phy_mode();
 
     bool rx_valid = false;
@@ -341,8 +357,8 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     };
 
     if (cur_phy == PhyMode::Css) {
-        if (!try_css() && !is_master && policy == PhyPolicy::Auto) {
-            // Slave auto-detects if Master switched back to DMT (e.g., new Dial).
+        if (!try_css() && !is_master) {
+            // Slave detects if Master switched back to DMT (e.g., new Dial).
             if (try_dmt()) {
                 bool is_dial = (rx_payload_len >= 1 && (rx_payload[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::Dial));
                 if (mac_.link_state() != LinkState::Idle && mac_.link_state() != LinkState::Dialing && !is_dial) {
@@ -351,8 +367,8 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
             }
         }
     } else {
-        if (!try_dmt() && !is_master && policy == PhyPolicy::Auto) {
-            // Slave auto-detects if Master fell back to CSS (e.g., CSS Dial).
+        if (!try_dmt() && !is_master) {
+            // Slave detects if Master selected CSS (e.g., CSS Dial).
             if (try_css()) {
                 bool is_dial = (rx_payload_len >= 1 && (rx_payload[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::Dial));
                 if (mac_.link_state() != LinkState::Idle && mac_.link_state() != LinkState::Dialing && !is_dial) {
@@ -416,39 +432,131 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     return accepted;
 }
 
+bool Modem::process_rx_digital(const uint8_t* wire_bytes, size_t count) {
+    if (!wire_bytes || count == 0) return false;
+    uint64_t now_us = clock_hal_.now_us();
+    const bool is_master = (mac_.config().role != NodeRole::Slave);
+
+    uint64_t demod_t0 = now_us;
+    DigitalRxView res = PhyDigital::decode_frame(wire_bytes, count,
+                                                 phy_ws_.rx.decoded, sizeof(phy_ws_.rx.decoded));
+    last_demod_us_ = static_cast<uint32_t>(clock_hal_.now_us() - demod_t0);
+
+    if (!res.valid) {
+        if (res.fail_stage < 7) ++fail_stages_[res.fail_stage];
+        mac_.on_rx_failure(now_us);
+        sync_stats_from_mac();
+        publish_stats_if_due(now_us);
+        return false;
+    }
+
+    if (!is_master && mac_.phy_mode() != PhyMode::Digital) {
+        bool is_dial = (res.payload_len >= 1 &&
+                        (res.payload[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::Dial));
+        if (mac_.link_state() != LinkState::Idle && mac_.link_state() != LinkState::Dialing && !is_dial) {
+            return false;
+        }
+        mac_.set_phy_mode(PhyMode::Digital);
+    }
+
+    bool accepted = mac_.on_rx_frame(
+        res.payload, res.payload_len, nullptr, now_us,
+        [this](uint16_t seq, const uint8_t* txt, size_t tlen) {
+            size_t n = make_ble_text_packet(seq, txt, tlen, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        },
+        [this](uint16_t seq) {
+            size_t n = make_ble_text_ack_packet(seq, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        },
+        [this](uint8_t mode, uint8_t seq, const uint8_t* vdata, size_t vlen) {
+            size_t n = make_ble_voice_packet(mode, seq, vdata, vlen, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        },
+        [this](uint16_t seq, const uint8_t* bdata, size_t blen) {
+            size_t n = make_ble_bulk_packet(seq, bdata, blen, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        },
+        [this](uint16_t seq) {
+            size_t n = make_ble_bulk_ack_packet(seq, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        });
+
+    std::memset(stats_.snr_per_tone, 0, kDmtNumTones);
+    sync_stats_from_mac();
+    publish_stats_if_due(now_us);
+    return accepted;
+}
+
 void Modem::tick() {
     uint64_t now_us = clock_hal_.now_us();
     if (!mac_.config().admin_up) {
         line_hal_.set_line_high_z();
-        // Drain any stale ADC capture without processing.
+        // Drain any stale capture without processing.
         line_hal_.receive_adc(rx_adc_buf_.data(), rx_adc_buf_.size());
+        line_hal_.receive_digital(rx_dig_buf_.data(), rx_dig_buf_.size());
         publish_stats_if_due(now_us);
         return;
     }
     mac_.check_timeout(now_us);
 
     bool is_master = (mac_.config().role != NodeRole::Slave);
+    bool want_digital = false;
+    if (is_master) {
+        want_digital = (mac_.phy_mode() == PhyMode::Digital);
+    } else if (mac_.link_state() == LinkState::Training || mac_.link_state() == LinkState::Showtime) {
+        want_digital = (mac_.phy_mode() == PhyMode::Digital);
+    } else {
+        if (slave_probe_switch_us_ == 0) {
+            slave_probe_switch_us_ = now_us;
+        } else if (now_us >= slave_probe_switch_us_ && (now_us - slave_probe_switch_us_) >= 450000ULL) {
+            slave_probe_digital_ = !slave_probe_digital_;
+            slave_probe_switch_us_ = now_us;
+        }
+        want_digital = slave_probe_digital_;
+    }
+    line_hal_.set_digital_mode(want_digital);
 
-    // Drain any new ADC samples.
-    size_t n = line_hal_.receive_adc(rx_adc_buf_.data(), rx_adc_buf_.size());
-    if (n >= PhyDmt::kPreambleSamples + 2 * kDmtSymLen) {
-        bool ok = process_rx_adc(rx_adc_buf_.data(), n);
-        if (ok) {
-            if (!is_master) {
-                // Slave replies immediately in its synchronous TDD turn!
-                transmit_burst();
-            } else {
-                // Master received Slave's reply cleanly.
-                // Space out sounding bursts (~25 ms) so 32 sounding steps span ~1.5 s across many
-                // 50/60 Hz mains cycles & intermittent noise; keep 250 us turnaround in Showtime/verify.
-                awaiting_reply_ = false;
-                uint32_t pace_us = (mac_.phy_mode() == PhyMode::Dmt &&
-                                    mac_.link_state() == LinkState::Training &&
-                                    mac_.train_step() < MacTdd::kBitloadStep)
-                                       ? 25000u
-                                       : 250u;
-                next_master_tx_us_ = clock_hal_.now_us() + pace_us;
+    bool rx_ok = false;
+    if (want_digital) {
+        size_t dn = line_hal_.receive_digital(rx_dig_buf_.data(), rx_dig_buf_.size());
+        if (dn > 0) {
+            rx_ok = process_rx_digital(rx_dig_buf_.data(), dn);
+            if (rx_ok && !is_master) {
+                slave_probe_digital_ = true;
+                slave_probe_switch_us_ = now_us;
             }
+        }
+    } else {
+        // Drain any new ADC samples.
+        size_t n = line_hal_.receive_adc(rx_adc_buf_.data(), rx_adc_buf_.size());
+        if (n >= PhyDmt::kPreambleSamples + 2 * kDmtSymLen) {
+            rx_ok = process_rx_adc(rx_adc_buf_.data(), n);
+            if (rx_ok && !is_master) {
+                slave_probe_digital_ = false;
+                slave_probe_switch_us_ = now_us;
+            }
+        }
+    }
+
+    if (rx_ok) {
+        if (!is_master) {
+            // Slave replies immediately in its synchronous TDD turn!
+            transmit_burst();
+        } else {
+            // Master received Slave's reply cleanly.
+            // Space out sounding bursts (~25 ms) so 32 sounding steps span ~1.5 s across many
+            // 50/60 Hz mains cycles & intermittent noise; keep fast turnaround in Showtime/verify.
+            awaiting_reply_ = false;
+            uint32_t pace_us = 250u;
+            if (mac_.phy_mode() == PhyMode::Digital) {
+                pace_us = 100u;
+            } else if (mac_.phy_mode() == PhyMode::Dmt &&
+                       mac_.link_state() == LinkState::Training &&
+                       mac_.train_step() < MacTdd::kBitloadStep) {
+                pace_us = 25000u;
+            }
+            next_master_tx_us_ = clock_hal_.now_us() + pace_us;
         }
     }
 
@@ -460,6 +568,9 @@ void Modem::tick() {
             timeout_us = std::max<uint32_t>(200000, timeout_us);
         } else if (mac_.link_state() == LinkState::Training) {
             timeout_us = std::min<uint32_t>(120000, timeout_us);
+        } else if (mac_.phy_mode() == PhyMode::Digital) {
+            const uint32_t dyn = 3000u * mac_.rtt_ms() + 15000u;
+            timeout_us = std::min(timeout_us, std::clamp<uint32_t>(dyn, 30000u, 80000u));
         } else if (mac_.phy_mode() == PhyMode::Css) {
             const uint32_t dyn = 3000u * mac_.rtt_ms() + 25000u;
             timeout_us = std::max(timeout_us, std::clamp<uint32_t>(dyn, 80000u, 150000u));

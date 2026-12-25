@@ -1,0 +1,31 @@
+; Complementary differential 8N1 UART-framed PIO programs for direct digital PHY.
+; Both programs run at 8x oversampling (clkdiv = clk_sys / (baud * 8)).
+; At 625 kbps: 125 MHz / (625k * 8) = 25 exact (RP2040), 150 MHz / (625k * 8) = 30 exact (RP2350).
+
+.program digital_tx
+; Drives complementary TX+ (pin 0) and TX- (pin 1) at 8 PIO cycles per bit.
+; Each 32-bit word holds 10 bit-pairs (20 bits, LSB-first): start(0b10), 8 data bits, stop(0b01).
+.wrap_target
+    pull block
+    set x, 9
+bitloop:
+    out pins, 2 [6]
+    jmp x-- bitloop
+.wrap
+
+.program digital_rx
+; 8N1 UART RX on RX+ (GPIO26), 8x oversampled (clkdiv = clk_sys / (baud * 8)).
+.wrap_target
+start:
+    wait 0 pin 0
+    set x, 7    [10]
+bitloop:
+    in pins, 1
+    jmp x-- bitloop [6]
+    jmp pin good_stop
+    irq 4 rel
+    wait 1 pin 0
+    jmp start
+good_stop:
+    push noblock
+.wrap

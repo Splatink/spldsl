@@ -5,6 +5,7 @@ set(SPLDSL_CORE_SOURCES
     src/fec.cpp
     src/phy_dmt.cpp
     src/phy_css.cpp
+    src/phy_digital.cpp
     src/ble_protocol.cpp
     src/mac_tdd.cpp
     src/modem.cpp

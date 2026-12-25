@@ -320,29 +320,31 @@ int main() {
         CHECK(std::memcmp(s3.tx_bits_per_tone(), m3.rx_bits_per_tone(), kDmtNumTones) == 0);
     }
 
-    // Verify Auto PHY fallback from DMT to CSS after unanswered DMT Dial probes, plus 2-step CSS Training -> Showtime!
+    // Verify Master does NOT auto-switch PHY on unanswered Dial probes (stays DMT).
+    // Verify explicit Master CSS selection + Slave detection -> Showtime + ARQ text + compact Codec2-450.
     {
         ModemConfig mcfg, scfg;
         mcfg.role = NodeRole::Master;
-        mcfg.phy_policy = PhyPolicy::Auto;
+        mcfg.phy_mode = PhyMode::Dmt;
         scfg.role = NodeRole::Slave;
-        scfg.phy_policy = PhyPolicy::Auto;
         MacTdd m4(mcfg), s4(scfg);
         uint64_t t = 0;
         bool bl_m = false, bl_s = false;
 
-        // First kDialProbesPerMode Dial bursts are DMT.
-        for (uint8_t i = 0; i < MacTdd::kDialProbesPerMode; ++i) {
+        for (int i = 0; i < 12; ++i) {
             t += 200000;
             (void)m4.build_tx_frame(t, bl_m);
             CHECK(m4.phy_mode() == PhyMode::Dmt);
         }
-        // Next Dial burst must automatically switch to CSS!
+
+        // Explicitly switch Master to CSS.
+        mcfg.phy_mode = PhyMode::Css;
+        m4.set_config(mcfg);
         t += 200000;
         auto css_dial = m4.build_tx_frame(t, bl_m);
         CHECK(m4.phy_mode() == PhyMode::Css && !bl_m);
 
-        // Slave auto-detects CSS Dial, replies with CSS DialAck, then 2 CSS Train exchanges -> Showtime!
+        // Slave detects CSS Dial, replies with CSS DialAck, then 2 CSS Train exchanges -> Showtime!
         s4.set_phy_mode(PhyMode::Css);
         CHECK(s4.on_rx_frame(css_dial.data(), css_dial.size(), nullptr, t, {}, {}, {}));
         auto css_dack = s4.build_tx_frame(t, bl_s);
@@ -383,6 +385,44 @@ int main() {
         CHECK(rx_c2_len == 5);
         CHECK(m4.voice_tx_frames_total() == 1);
         CHECK(s4.voice_rx_frames_total() == 1);
+    }
+
+    // Verify explicit Master Digital PIO selection + Slave detection -> Showtime + full 1024B budget + Opus48!
+    {
+        ModemConfig mcfg, scfg;
+        mcfg.role = NodeRole::Master;
+        mcfg.phy_mode = PhyMode::Digital;
+        scfg.role = NodeRole::Slave;
+        MacTdd m4d(mcfg), s4d(scfg);
+        uint64_t t = 0;
+        bool bl_m = false, bl_s = false;
+
+        // Master stays locked to Digital even if set_phy_mode is called with something else.
+        m4d.set_phy_mode(PhyMode::Css);
+        CHECK(m4d.phy_mode() == PhyMode::Digital);
+
+        t += 100000;
+        auto dig_dial = m4d.build_tx_frame(t, bl_m);
+        CHECK(m4d.phy_mode() == PhyMode::Digital && !bl_m);
+        s4d.set_phy_mode(PhyMode::Digital);
+        CHECK(s4d.on_rx_frame(dig_dial.data(), dig_dial.size(), nullptr, t, {}, {}, {}));
+        auto dig_dack = s4d.build_tx_frame(t, bl_s);
+        CHECK(m4d.on_rx_frame(dig_dack.data(), dig_dack.size(), nullptr, t, {}, {}, {}));
+        for (int i = 0; i < MacTdd::kDigitalTrainingSteps; ++i) {
+            t += 20000;
+            auto mf = m4d.build_tx_frame(t, bl_m);
+            CHECK(!bl_m && s4d.on_rx_frame(mf.data(), mf.size(), nullptr, t, {}, {}, {}));
+            auto sf = s4d.build_tx_frame(t, bl_s);
+            CHECK(!bl_s && m4d.on_rx_frame(sf.data(), sf.size(), nullptr, t, {}, {}, {}));
+        }
+        CHECK(m4d.link_state() == LinkState::Showtime && m4d.phy_mode() == PhyMode::Digital);
+        CHECK(m4d.active_voice_codec() == VoiceCodec::Opus48);
+        m4d.start_speedtest(t);
+        auto stf = m4d.build_tx_frame(t, bl_m);
+        CHECK(!bl_m && stf.size() == kMaxFrameBytes);
+        CHECK(s4d.on_rx_frame(stf.data(), stf.size(), nullptr, t, {}, {}, {}));
+        CHECK(s4d.link_state() == LinkState::Showtime && s4d.phy_mode() == PhyMode::Digital);
+        CHECK(s4d.active_voice_codec() == VoiceCodec::Opus48);
     }
 
     // Verify Master-authoritative manual voice codec override propagates without retraining.

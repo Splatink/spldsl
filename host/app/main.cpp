@@ -218,7 +218,10 @@ void update_ui_state(AppState* st) {
     adw_action_row_set_subtitle(ADW_ACTION_ROW(st->line_state_row),
                                 st->connected && st->has_stats ? link_state_str(st->stats.link_state) : "Offline");
     adw_action_row_set_subtitle(ADW_ACTION_ROW(st->line_phy_row),
-                                st->has_stats ? (st->stats.phy_mode == PhyMode::Css ? "CSS-SF4" : "DMT / OFDM") : "--");
+                                st->has_stats ? (st->stats.phy_mode == PhyMode::Digital ? "Direct PIO Digital"
+                                                 : st->stats.phy_mode == PhyMode::Css   ? "CSS-SF4"
+                                                                                        : "DMT / OFDM")
+                                              : "--");
     if (st->has_stats && st->stats.link_state == LinkState::Showtime) {
         std::snprintf(buf, sizeof(buf), "%.1f / %.1f kbps",
                       st->stats.tx_bitrate_bps / 1000.0, st->stats.rx_bitrate_bps / 1000.0);

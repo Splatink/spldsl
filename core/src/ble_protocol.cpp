@@ -129,9 +129,11 @@ bool deserialize_stats(const uint8_t* data, size_t len, StatsSnapshot& out) {
     out.preamble_noise_mv = extended ? read_f32(data + off + 4) : 0;
     out.tx_duration_us = extended ? read_u32(data + off + 8) : 0;
     out.demod_us = extended ? read_u32(data + off + 12) : 0;
-    out.phy_mode = (len >= off + 17 && data[off + 16] == static_cast<uint8_t>(PhyMode::Css))
-                       ? PhyMode::Css
-                       : PhyMode::Dmt;
+    if (len >= off + 17 && data[off + 16] <= static_cast<uint8_t>(PhyMode::Digital)) {
+        out.phy_mode = static_cast<PhyMode>(data[off + 16]);
+    } else {
+        out.phy_mode = PhyMode::Dmt;
+    }
     if (len >= off + 19) {
         uint8_t ac = data[off + 17];
         uint8_t vp = data[off + 18];

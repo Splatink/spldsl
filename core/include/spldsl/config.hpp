@@ -60,15 +60,28 @@ enum class NodeRole : uint8_t {
 };
 
 enum class PhyMode : uint8_t {
-    Dmt = 0, // Primary TDD-DMT / OFDM PHY
-    Css = 1, // Chirp Spread Spectrum (extreme-condition fallback PHY)
+    Dmt = 0,     // Default: TDD-DMT / OFDM PHY
+    Css = 1,     // Chirp Spread Spectrum (extreme-condition PHY)
+    Digital = 2, // Direct PIO digital PHY (ultra-fast over clean link)
 };
 
-enum class PhyPolicy : uint8_t {
-    Auto = 0,    // DMT primary with automatic CSS fallback when DMT continues failing
-    DmtOnly = 1, // Force DMT only (disable CSS fallback)
-    CssOnly = 2, // Force Chirp Spread Spectrum (CSS)
-};
+inline const char* phy_mode_cli_name(PhyMode m) {
+    switch (m) {
+        case PhyMode::Dmt:     return "dmt";
+        case PhyMode::Css:     return "css";
+        case PhyMode::Digital: return "digital";
+        default:               return "dmt";
+    }
+}
+
+inline const char* phy_mode_display_name(PhyMode m) {
+    switch (m) {
+        case PhyMode::Dmt:     return "DMT";
+        case PhyMode::Css:     return "CSS (SF4)";
+        case PhyMode::Digital: return "Digital (PIO)";
+        default:               return "DMT";
+    }
+}
 
 enum class LogicalChannel : uint8_t {
     Control = 0,
@@ -146,7 +159,7 @@ struct ModemConfig {
     uint8_t max_mod_bits = 6;            // Max constellation order per tone (1, 2, 4, 6)
     bool sra_enabled = true;             // Showtime Seamless Rate Adaptation (bit-swapping)
     uint32_t tone_mask = kDefaultToneMask; // Allowed data tone bitmask (bits 2..29)
-    PhyPolicy phy_policy = PhyPolicy::Auto; // PHY selection policy (Auto: DMT + CSS fallback)
+    PhyMode phy_mode = PhyMode::Dmt;        // Master-selected PHY mode (default: DMT)
     VoiceCodecPolicy voice_codec_policy = VoiceCodecPolicy::Auto; // Master-authoritative voice codec
 };
 

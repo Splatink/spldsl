@@ -222,7 +222,7 @@ bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason)
     pkt[12] = static_cast<uint8_t>((tdd_ms >> 8) & 0xFFu);
     pkt[13] = static_cast<uint8_t>(st_ms & 0xFFu);
     pkt[14] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
-    pkt[15] = static_cast<uint8_t>(dsl_cfg_.phy_policy);
+    pkt[15] = static_cast<uint8_t>(dsl_cfg_.phy_mode);
     pkt[16] = static_cast<uint8_t>(dsl_cfg_.voice_codec_policy);
     bool ok = tx_fn_ ? tx_fn_(pkt, sizeof(pkt), user_) : false;
     if (ok && log_reason) {

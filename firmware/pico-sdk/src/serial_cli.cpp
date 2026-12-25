@@ -93,7 +93,7 @@ constexpr CmdHelp kConfigIfNoDslCmds[] = {
 
 constexpr CmdHelp kDslSubCmds[] = {
     {"max-modulation",    "Cap max constellation per tone (bpsk|qpsk|16qam|64qam)"},
-    {"phy",               "Set PHY policy (auto|dmt|css — auto falls back to CSS)"},
+    {"phy",               "Set PHY mode on Master (dmt|css|digital — default dmt)"},
     {"role",              "Set node role (master|slave)"},
     {"sra",               "Enable Showtime Seamless Rate Adaptation (bit-swap)"},
     {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
@@ -101,6 +101,12 @@ constexpr CmdHelp kDslSubCmds[] = {
     {"tdd-timeout",       "Set TDD retry timeout ceiling in ms (50-500)"},
     {"tone",              "Enable a tone or all tones (2-29|all)"},
     {"tone-range",        "Set active DMT tone band (<first 2-29> <last 2-29>)"},
+};
+
+constexpr CmdHelp kPhyOptCmds[] = {
+    {"css",     "Force Chirp Spread Spectrum (SF4)"},
+    {"digital", "Force direct PIO digital (625 kbps, clean link)"},
+    {"dmt",     "Use TDD-DMT / OFDM (default)"},
 };
 
 constexpr CmdHelp kShowSubCmds[] = {
@@ -253,19 +259,6 @@ const char* mod_cli_name(uint8_t max_bits) {
         case 6: return "64qam";
         default: return "64qam";
     }
-}
-
-const char* phy_policy_name(PhyPolicy p) {
-    switch (p) {
-        case PhyPolicy::Auto: return "auto";
-        case PhyPolicy::DmtOnly: return "dmt";
-        case PhyPolicy::CssOnly: return "css";
-        default: return "auto";
-    }
-}
-
-const char* phy_mode_name(PhyMode m) {
-    return (m == PhyMode::Css) ? "CSS (SF4)" : "DMT";
 }
 
 void fmt1(char* out, size_t n, float v) {
@@ -691,6 +684,8 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
     // ConfigIf
     if (pos == 1 && iprefix(toks[0], "dsl")) {
         set_list(kDslSubCmds, list, count);
+    } else if (pos == 2 && iprefix(toks[0], "dsl") && iprefix(toks[1], "phy")) {
+        set_list(kPhyOptCmds, list, count);
     } else if (pos == 1 && iprefix(toks[0], "voice")) {
         set_list(kVoiceSubCmds, list, count);
     } else if (pos == 2 && iprefix(toks[0], "voice") && iprefix(toks[1], "codec")) {
@@ -1282,21 +1277,26 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             return;
         }
         if (std::strcmp(sub, "phy") == 0) {
+            if (dsl_cfg_.role == NodeRole::Slave) {
+                write_str("% PHY mode is Master-authoritative; configure on Master.\r\n");
+                return;
+            }
             if (ntoks < 3) {
-                write_str("% Usage: dsl phy <auto|dmt|css>\r\n");
+                write_str("% Usage: dsl phy <dmt|css|digital>\r\n");
                 return;
             }
-            PhyPolicy pol = PhyPolicy::Auto;
-            if (iprefix(toks[2], "auto")) pol = PhyPolicy::Auto;
-            else if (iprefix(toks[2], "dmt")) pol = PhyPolicy::DmtOnly;
-            else if (iprefix(toks[2], "css")) pol = PhyPolicy::CssOnly;
-            else {
-                write_str("% Usage: dsl phy <auto|dmt|css>\r\n");
+            int pm = match_cmd(toks[2], kPhyOptCmds, sizeof(kPhyOptCmds) / sizeof(kPhyOptCmds[0]));
+            if (pm < 0) {
+                write_fmt("%% %s: \"%s\". Usage: dsl phy <dmt|css|digital>\r\n",
+                          pm == -2 ? "Ambiguous PHY mode" : "Invalid PHY mode", toks[2]);
                 return;
             }
-            dsl_cfg_.phy_policy = pol;
-            action_apply_config(now_us, "PHY policy updated");
-            write_fmt("DSL PHY policy set to %s (retraining).\r\n", phy_policy_name(pol));
+            PhyMode mode = PhyMode::Dmt;
+            if (std::strcmp(kPhyOptCmds[pm].name, "css") == 0) mode = PhyMode::Css;
+            else if (std::strcmp(kPhyOptCmds[pm].name, "digital") == 0) mode = PhyMode::Digital;
+            dsl_cfg_.phy_mode = mode;
+            action_apply_config(now_us, "PHY mode updated");
+            write_fmt("DSL PHY mode set to %s (retraining).\r\n", phy_mode_cli_name(mode));
             return;
         }
         if (std::strcmp(sub, "sra") == 0) {
@@ -1466,8 +1466,10 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             const char* admin_s = !dsl_cfg_.admin_up ? "admin-down" : (linked ? "up" : "down");
             const char* proto_s = !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle);
             const bool is_css = has_stats_ && raw_stats_.phy_mode == PhyMode::Css;
+            const bool is_digital = has_stats_ && raw_stats_.phy_mode == PhyMode::Digital;
             char tones_col[12];
-            if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
+            if (is_digital) std::snprintf(tones_col, sizeof(tones_col), "DIG");
+            else if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
             else std::snprintf(tones_col, sizeof(tones_col), "%2u/26", static_cast<unsigned>(raw_stats_.active_tones));
             write_str("Interface  Role    Status      Protocol  TX-Rate   RX-Rate   SNR     Atten   Mode\r\n");
             write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
@@ -1529,15 +1531,18 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         fmt2(pay_s, sizeof(pay_s), ptx + prx);
 
         const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
-        const bool is_css = has_stats_ && raw_stats_.phy_mode == PhyMode::Css;
+        const PhyMode active_phy = has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt;
+        const char* max_mod_s = (active_phy == PhyMode::Digital) ? "PIO-625k"
+                                : (active_phy == PhyMode::Css)   ? "CSS-SF4"
+                                                                 : modulation_name(raw_stats_.max_mod_bits);
         write_fmt("dsl 0 is %s, line protocol is %s (%s, PHY: %s)\r\n",
                   !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
                   !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
                   role_name(dsl_cfg_.role),
-                  phy_mode_name(has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt));
+                  phy_mode_display_name(active_phy));
         write_fmt("  Line profile%s: phy=%s margin=%udB max-mod=%s SRA=%s tones=%u/26 tdd=%lums\r\n",
                   dsl_cfg_.role == NodeRole::Slave ? " (from Master)" : "",
-                  phy_policy_name(dsl_cfg_.phy_policy),
+                  phy_mode_cli_name(dsl_cfg_.role == NodeRole::Slave ? active_phy : dsl_cfg_.phy_mode),
                   static_cast<unsigned>(eff.snr_margin_db),
                   modulation_name(eff.max_mod_bits),
                   dsl_cfg_.sra_enabled ? "on" : "off",
@@ -1554,8 +1559,8 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "    Active PHY       : %-12s  Max modulation : %s\r\n"
                   "    Data tones       : %-12u  Raw TX / RX    : %s / %s kbps\r\n"
                   "    TX duration      : %s ms        RX demod       : %s ms\r\n",
-                  phy_mode_name(has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt),
-                  is_css ? "CSS-SF4" : modulation_name(raw_stats_.max_mod_bits),
+                  phy_mode_display_name(active_phy),
+                  max_mod_s,
                   static_cast<unsigned>(raw_stats_.active_tones),
                   tx_k, rx_k, tx_d, dmu);
         write_fmt("  Transport:\r\n"
@@ -1796,7 +1801,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         write_fmt("Call state      : %s\r\n", call_state_name(call_state_));
         write_fmt("Link state      : %s (%s)\r\n",
                   has_stats_ ? link_state_name(raw_stats_.link_state) : "Offline",
-                  has_stats_ ? phy_mode_name(raw_stats_.phy_mode) : "DMT");
+                  has_stats_ ? phy_mode_display_name(raw_stats_.phy_mode) : "DMT");
         write_fmt("Codec policy    : %s%s\r\n",
                   voice_codec_policy_name(pol),
                   (dsl_cfg_.role == NodeRole::Slave) ? " (from Master)" : "");
@@ -1850,8 +1855,8 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
     if (!brief || cfg.sra_enabled != def.sra_enabled) {
         write_fmt(" %sdsl sra\r\n", cfg.sra_enabled ? "" : "no ");
     }
-    if (!brief || cfg.phy_policy != def.phy_policy) {
-        write_fmt(" dsl phy %s\r\n", phy_policy_name(cfg.phy_policy));
+    if (cfg.role != NodeRole::Slave && (!brief || cfg.phy_mode != def.phy_mode)) {
+        write_fmt(" dsl phy %s\r\n", phy_mode_cli_name(cfg.phy_mode));
     }
     if (cfg.role != NodeRole::Slave &&
         (!brief || cfg.voice_codec_policy != def.voice_codec_policy)) {
@@ -2092,8 +2097,12 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
             write_str("DMT Tone Qualification Test: FAIL (no telemetry received yet)\r\n");
             return;
         }
+        if (raw_stats_.phy_mode == PhyMode::Digital) {
+            write_str("DMT Tone Qualification Test: N/A (active PHY is Digital PIO; DMT tones not in use)\r\n");
+            return;
+        }
         if (raw_stats_.phy_mode == PhyMode::Css) {
-            write_str("DMT Tone Qualification Test: N/A (active PHY is CSS-SF4 fallback; DMT tones not in use)\r\n");
+            write_str("DMT Tone Qualification Test: N/A (active PHY is CSS-SF4; DMT tones not in use)\r\n");
             return;
         }
         const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;

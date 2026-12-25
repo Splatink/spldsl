@@ -9,7 +9,7 @@ namespace spldsl {
 
 struct PersistedConfig {
     static constexpr uint32_t kMagic = 0x53504C43u; // "SPLC"
-    static constexpr uint16_t kVersion = 1;
+    static constexpr uint16_t kVersion = 2;
     static constexpr size_t kHostnameBytes = 25;
 
     uint32_t magic = kMagic;
@@ -21,7 +21,7 @@ struct PersistedConfig {
     uint8_t snr_margin_db = 2;
     uint8_t max_mod_bits = 6;
     uint8_t sra_enabled = 1;
-    uint8_t phy_policy = static_cast<uint8_t>(PhyPolicy::Auto);
+    uint8_t phy_mode = static_cast<uint8_t>(PhyMode::Dmt);
     uint8_t voice_codec_policy = static_cast<uint8_t>(VoiceCodecPolicy::Auto);
     uint32_t tone_mask = kDefaultToneMask;
     uint32_t tdd_slot_us = 120000;
@@ -54,7 +54,7 @@ struct PersistedConfig {
         }
         if (snr_margin_db > 12) return false;
         if (max_mod_bits != 1 && max_mod_bits != 2 && max_mod_bits != 4 && max_mod_bits != 6) return false;
-        if (phy_policy > static_cast<uint8_t>(PhyPolicy::CssOnly)) return false;
+        if (phy_mode > static_cast<uint8_t>(PhyMode::Digital)) return false;
         if (voice_codec_policy > static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450)) return false;
         if (tdd_slot_us < 50000 || tdd_slot_us > 500000) return false;
         if (stats_interval_us < 100000 || stats_interval_us > 2000000) return false;
@@ -69,7 +69,7 @@ struct PersistedConfig {
         cfg.snr_margin_db = snr_margin_db;
         cfg.max_mod_bits = max_mod_bits;
         cfg.sra_enabled = (sra_enabled != 0);
-        cfg.phy_policy = static_cast<PhyPolicy>(phy_policy);
+        cfg.phy_mode = static_cast<PhyMode>(phy_mode);
         cfg.voice_codec_policy = static_cast<VoiceCodecPolicy>(voice_codec_policy);
         cfg.tone_mask = tone_mask & kDefaultToneMask;
         cfg.tdd_slot_us = tdd_slot_us;
@@ -88,7 +88,7 @@ struct PersistedConfig {
         out.snr_margin_db = cfg.snr_margin_db;
         out.max_mod_bits = cfg.max_mod_bits;
         out.sra_enabled = cfg.sra_enabled ? 1 : 0;
-        out.phy_policy = static_cast<uint8_t>(cfg.phy_policy);
+        out.phy_mode = static_cast<uint8_t>(cfg.phy_mode);
         out.voice_codec_policy = static_cast<uint8_t>(cfg.voice_codec_policy);
         out.tone_mask = cfg.tone_mask & kDefaultToneMask;
         out.tdd_slot_us = cfg.tdd_slot_us;

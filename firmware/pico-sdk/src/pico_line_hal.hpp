@@ -27,8 +27,14 @@ public:
     void set_line_high_z() override;
     size_t receive_adc(uint16_t* out_adc, size_t max_count) override;
 
+    bool transmit_digital(const uint8_t* bytes, size_t count) override;
+    size_t receive_digital(uint8_t* out_bytes, size_t max_count) override;
+    void set_digital_mode(bool enabled) override;
+
     size_t max_sync_offset() const override { return 144; }
-    bool capture_in_progress() const override { return dma_active_; }
+    bool capture_in_progress() const override {
+        return digital_mode_ ? (dma_active_ && dig_rx_last_count_ > 0) : dma_active_;
+    }
     void set_rx_window_samples(size_t samples) override;
     uint32_t tx_stall_count() const { return tx_stalls_; }
     uint32_t adc_over_count() const { return adc_overs_; }
@@ -45,6 +51,13 @@ private:
     PIO pio_ = pio1;
     uint sm_ = 0;
     uint pio_offset_ = 0;
+    uint dig_tx_sm_ = 0;
+    uint dig_rx_sm_ = 0;
+    uint dig_tx_offset_ = 0;
+    uint dig_rx_offset_ = 0;
+    bool digital_mode_ = false;
+    size_t dig_rx_last_count_ = 0;
+    uint64_t dig_rx_last_change_us_ = 0;
 
     int dma_chan_ = -1;
     int tx_dma_chan_ = -1;
@@ -59,8 +72,16 @@ private:
     uint32_t tx_pdm_buf_[2][kTxChunkWords] = {};
 
     static constexpr size_t kMaxDmaSamples = kMaxBurstSamples; // 10240 differential pairs @ 250 kHz = 40.96 ms
+    static constexpr size_t kDigTxWords = 1044;
+    static constexpr size_t kDigRxBufSize = 1048;
     size_t rx_window_samples_ = kMaxBurstSamples;
-    uint16_t dma_buf_[kMaxDmaSamples * 2] = {}; // Interleaved [RX+(ADC0), RX-(ADC1)] pairs
+    union {
+        uint16_t dma_buf_[kMaxDmaSamples * 2]; // Interleaved [RX+(ADC0), RX-(ADC1)] pairs
+        struct {
+            uint32_t dig_tx_words[kDigTxWords];
+            uint8_t dig_rx_buf[kDigRxBufSize];
+        };
+    };
 };
 
 class PicoClockHal : public IClockHal {
