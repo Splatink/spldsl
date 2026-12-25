@@ -1,7 +1,9 @@
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
+#include "hardware/irq.h"
 #include "hardware/pwm.h"
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
@@ -21,31 +23,62 @@ constexpr uint kStatusLedGpio = 15;
 constexpr uint kBuzzerGpio = 14;
 
 #if SPLDSL_IS_MASTER
+constexpr uint16_t kBuzzerPwmWrap = 255; // 8-bit amplitude resolution
+constexpr float kBuzzerPwmClkDiv = 20.0f; // 150 MHz / (20 * 256) = 29,296.875 Hz ultrasonic carrier
+
+uint8_t g_sine_lut[256]; // Lives in SRAM so ISR never touches QSPI Flash XIP
+uint g_buzzer_slice = 0;
+uint g_buzzer_chan = 0;
+float g_buzzer_fs_hz = 29296.875f;
+volatile uint32_t g_sine_phase = 0;
+volatile uint32_t g_sine_inc = 0;
+
+void __not_in_flash_func(buzzer_pwm_wrap_isr)() {
+    pwm_clear_irq(g_buzzer_slice);
+    uint32_t phase = g_sine_phase + g_sine_inc;
+    g_sine_phase = phase;
+    pwm_set_chan_level(g_buzzer_slice, g_buzzer_chan, g_sine_lut[phase >> 24]);
+}
+
 void init_buzzer_pwm() {
+    for (int i = 0; i < 256; ++i) {
+        double angle = (2.0 * 3.14159265358979323846 * static_cast<double>(i)) / 256.0;
+        int v = static_cast<int>(std::lround(128.0 + 127.0 * std::sin(angle)));
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        g_sine_lut[i] = static_cast<uint8_t>(v);
+    }
+
     gpio_set_function(kBuzzerGpio, GPIO_FUNC_PWM);
-    uint slice = pwm_gpio_to_slice_num(kBuzzerGpio);
-    uint chan = pwm_gpio_to_channel(kBuzzerGpio);
+    g_buzzer_slice = pwm_gpio_to_slice_num(kBuzzerGpio);
+    g_buzzer_chan = pwm_gpio_to_channel(kBuzzerGpio);
+    g_buzzer_fs_hz = static_cast<float>(clock_get_hz(clk_sys)) /
+                     (kBuzzerPwmClkDiv * static_cast<float>(kBuzzerPwmWrap + 1));
+
     pwm_config cfg = pwm_get_default_config();
-    // 1 MHz PWM tick gives exact 50% square waves from ~16 Hz to 20 kHz with 16-bit wrap.
-    float clkdiv = static_cast<float>(clock_get_hz(clk_sys)) / 1000000.0f;
-    pwm_config_set_clkdiv(&cfg, clkdiv);
-    pwm_config_set_wrap(&cfg, 999);
-    pwm_init(slice, &cfg, true);
-    pwm_set_chan_level(slice, chan, 0);
+    pwm_config_set_clkdiv(&cfg, kBuzzerPwmClkDiv);
+    pwm_config_set_wrap(&cfg, kBuzzerPwmWrap);
+    pwm_init(g_buzzer_slice, &cfg, true);
+    pwm_set_chan_level(g_buzzer_slice, g_buzzer_chan, 0);
+
+    pwm_clear_irq(g_buzzer_slice);
+    pwm_set_irq_enabled(g_buzzer_slice, false);
+    irq_set_exclusive_handler(PWM_IRQ_WRAP, buzzer_pwm_wrap_isr);
+    irq_set_enabled(PWM_IRQ_WRAP, true);
 }
 
 void buzzer_tone_cb(uint16_t freq_hz, void* /*user*/) {
-    uint slice = pwm_gpio_to_slice_num(kBuzzerGpio);
-    uint chan = pwm_gpio_to_channel(kBuzzerGpio);
-    if (freq_hz < 20 || freq_hz > 20000) {
-        pwm_set_chan_level(slice, chan, 0);
+    if (freq_hz < 20 || freq_hz > 10000) {
+        pwm_set_irq_enabled(g_buzzer_slice, false);
+        pwm_clear_irq(g_buzzer_slice);
+        g_sine_inc = 0;
+        pwm_set_chan_level(g_buzzer_slice, g_buzzer_chan, 0);
         return;
     }
-    uint32_t period_us = 1000000u / static_cast<uint32_t>(freq_hz);
-    if (period_us < 2) period_us = 2;
-    if (period_us > 65535) period_us = 65535;
-    pwm_set_wrap(slice, static_cast<uint16_t>(period_us - 1));
-    pwm_set_chan_level(slice, chan, static_cast<uint16_t>(period_us / 2));
+    double inc = static_cast<double>(freq_hz) * (4294967296.0 / static_cast<double>(g_buzzer_fs_hz));
+    g_sine_inc = static_cast<uint32_t>(std::llround(inc));
+    pwm_clear_irq(g_buzzer_slice);
+    pwm_set_irq_enabled(g_buzzer_slice, true);
 }
 #endif
 
