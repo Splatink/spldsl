@@ -8,6 +8,14 @@
 
 namespace spldsl::host {
 
+struct SerialPortInfo {
+    std::string path;
+    std::string label;
+};
+
+// Discover connected SPLDSL Data (CDC 1, *-if02) serial ports, falling back to /dev/ttyACM*.
+std::vector<SerialPortInfo> discover_data_ports();
+
 // General-purpose POSIX serial transport for CDC 1 ("SPLDSL Data").
 // Frames arbitrary typed packets using COBS + 0x00 delimiter so voice,
 // telemetry, ARQ text, and future image/file transfer tools share one link.
@@ -28,6 +36,7 @@ public:
 
     bool send_packet(const uint8_t* data, size_t len);
     bool send_call_control(uint8_t action);
+    bool send_text(uint16_t seq, const std::string& text);
 
     // Poll up to timeout_ms for incoming bytes and invoke cb for each decoded frame.
     // Returns false if the device disconnected or hit a fatal I/O error.

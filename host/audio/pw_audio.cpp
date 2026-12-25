@@ -186,6 +186,8 @@ void PipeWireAudio::stop_call() {
     tx_pcm_.clear();
     rx_pcm_.clear();
     rx_primed_ = false;
+    tx_level_.store(0.0f);
+    rx_level_.store(0.0f);
 }
 
 bool PipeWireAudio::pop_tx_pcm(size_t count, std::vector<int16_t>& out) {
@@ -217,6 +219,16 @@ void PipeWireAudio::on_capture_process() {
         const size_t offset = buf->datas[0].chunk->offset / sizeof(int16_t);
         const size_t count = buf->datas[0].chunk->size / sizeof(int16_t);
         if (count > 0) {
+            int16_t peak = 0;
+            for (size_t i = 0; i < count; ++i) {
+                int32_t v = samples[offset + i];
+                if (v < 0) v = -v;
+                if (v > peak) peak = static_cast<int16_t>(v);
+            }
+            float inst = static_cast<float>(peak) / 32768.0f;
+            float prev = tx_level_.load();
+            tx_level_.store(inst > prev ? inst : (prev * 0.85f + inst * 0.15f));
+
             std::lock_guard<std::mutex> lk(mu_);
             if (tx_pcm_.size() + count <= kMaxBufferSamples) {
                 tx_pcm_.insert(tx_pcm_.end(), samples + offset, samples + offset + count);
@@ -247,17 +259,25 @@ void PipeWireAudio::on_playback_process() {
             rx_primed_ = true;
         }
         if (rx_primed_) {
+            int16_t peak = 0;
             for (size_t i = 0; i < max_frames; ++i) {
                 if (!rx_pcm_.empty()) {
-                    dst[i] = rx_pcm_.front();
+                    int16_t s = rx_pcm_.front();
+                    dst[i] = s;
                     rx_pcm_.pop_front();
+                    int32_t v = (s < 0) ? -s : s;
+                    if (v > peak) peak = static_cast<int16_t>(v);
                 } else {
                     dst[i] = 0;
                     rx_primed_ = false;
                 }
             }
+            float inst = static_cast<float>(peak) / 32768.0f;
+            float prev = rx_level_.load();
+            rx_level_.store(inst > prev ? inst : (prev * 0.85f + inst * 0.15f));
         } else {
             std::memset(dst, 0, max_frames * sizeof(int16_t));
+            rx_level_.store(rx_level_.load() * 0.85f);
         }
     }
 

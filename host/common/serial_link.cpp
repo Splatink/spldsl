@@ -1,7 +1,9 @@
 #include "common/serial_link.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -12,6 +14,47 @@
 #include "spldsl/cobs.hpp"
 
 namespace spldsl::host {
+
+std::vector<SerialPortInfo> discover_data_ports() {
+    std::vector<SerialPortInfo> ports;
+    if (DIR* d = ::opendir("/dev/serial/by-id")) {
+        while (struct dirent* e = ::readdir(d)) {
+            std::string name = e->d_name;
+            if (name.size() > 5 && name.compare(name.size() - 5, 5, "-if02") == 0) {
+                std::string full = "/dev/serial/by-id/" + name;
+                std::string label = name;
+                char resolved[PATH_MAX];
+                if (::realpath(full.c_str(), resolved)) {
+                    std::string r = resolved;
+                    auto pos = r.find_last_of('/');
+                    std::string tty = (pos != std::string::npos) ? r.substr(pos + 1) : r;
+                    label = name + " (" + tty + ")";
+                }
+                if (label.find("SPLDSL") != std::string::npos) {
+                    ports.insert(ports.begin(), {full, label});
+                } else {
+                    ports.push_back({full, label});
+                }
+            }
+        }
+        ::closedir(d);
+    }
+    if (ports.empty()) {
+        if (DIR* d = ::opendir("/dev")) {
+            while (struct dirent* e = ::readdir(d)) {
+                std::string name = e->d_name;
+                if (name.rfind("ttyACM", 0) == 0) {
+                    std::string full = "/dev/" + name;
+                    ports.push_back({full, full});
+                }
+            }
+            ::closedir(d);
+        }
+        std::sort(ports.begin(), ports.end(),
+                  [](const SerialPortInfo& a, const SerialPortInfo& b) { return a.path < b.path; });
+    }
+    return ports;
+}
 
 SerialLink::~SerialLink() {
     close();
@@ -91,6 +134,15 @@ bool SerialLink::send_packet(const uint8_t* data, size_t len) {
 bool SerialLink::send_call_control(uint8_t action) {
     const uint8_t pkt[2] = {static_cast<uint8_t>(BleMsgType::CallControl), action};
     return send_packet(pkt, sizeof(pkt));
+}
+
+bool SerialLink::send_text(uint16_t seq, const std::string& text) {
+    if (text.empty()) return false;
+    size_t len = std::min(text.size(), kMaxTextPayload);
+    uint8_t pkt[3 + kMaxTextPayload];
+    size_t n = make_ble_text_packet(seq, reinterpret_cast<const uint8_t*>(text.data()),
+                                    len, pkt, sizeof(pkt));
+    return n > 0 && send_packet(pkt, n);
 }
 
 void SerialLink::feed_bytes(const uint8_t* data, size_t len, const PacketCallback& cb) {

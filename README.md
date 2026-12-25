@@ -70,13 +70,16 @@ Each Pico enumerates as a composite **dual-CDC USB device**:
 - **CDC 0 (`"SPLDSL CLI"`)**: Cisco IOS-like serial console (`screen`/`picocom` stays usable during active calls).
 - **CDC 1 (`"SPLDSL Data"`)**: General-purpose **COBS-framed** (`0x00`-delimited) binary packet channel where every packet starts with a 1-byte `BleMsgType` (or `0xA6` for `StatsSnapshot`), leaving `0x08..0x7F` open for future image, file, or custom datagram modules via the shared `host/common/serial_link.{hpp,cpp}` library (`spldsl_host_link`).
 
-`spldsl` is the unified host companion for CDC 1. Its voice module (`host/voice/`) handles host microphone/speaker I/O via native **PipeWire** (`libpipewire-0.3`, 48 kHz mono, streams connected only during active calls), jitter buffering with Opus PLC, and codec encode/decode (**Opus 48k → 24k → 12k → 6k** and optional **Codec2 2400 → 450 bps** when `codec2` is installed):
+`spldsl` is the native **GTK4 / libadwaita** host companion for CDC 1 (using native **PipeWire** `libpipewire-0.3` for 48 kHz mono audio, streams connected only during active calls). It organizes features into extensible tabs:
+- **Voice**: Auto-discovered CDC-1 port selector, Connect/Disconnect, Call / Answer / Hang Up buttons, incoming-call banner, active codec & policy display, and live PipeWire mic/speaker level meters.
+- **Messages**: Reliable ARQ text messaging with delivery status.
+- **Line**: Live DSL telemetry and per-tone SNR / bit-loading chart (`T02..T29`).
 
 ```bash
-# Built automatically with the root CMake project when libopus and libpipewire-0.3 are installed
-./build/host/spldsl --port /dev/ttyACM1   # CDC 1 ("SPLDSL Data") of your Pico
-# Optional PipeWire node targeting: --input-node <name> --output-node <name>
-# Interactive commands: call | answer | hangup | status | quit
+# Built automatically with the root CMake project when libopus, libpipewire-0.3, and libadwaita-1 are installed
+./build/host/spldsl
+# Optional auto-connect / PipeWire node targeting:
+./build/host/spldsl --port /dev/ttyACM1 --input-node <name> --output-node <name>
 ```
 
 > In `CSS-SF4` fallback mode (`PhyCss::kMaxPayloadBytes = 14`), `Codec2 450 bps` uses a compact 2-byte voice subheader (`[mode][seq]`, implicit 5-byte payload for two 18-bit / 40 ms frames = 80 ms) so full-duplex speech fits in `7 + 2 + 5 = 14` bytes.
