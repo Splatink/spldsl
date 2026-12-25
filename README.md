@@ -37,7 +37,7 @@ Both receivers track per-tone SNR. Every 48 received data frames they check for 
 The desktop simulator exercises baseband waveforms and clock drift. The separate transmitter test checks pulse density and error feedback across DMA chunk boundaries. Measure line SNR, TX stalls (`st`), demodulation time (`dmu`), and bidirectional TX/RX goodput on the boards.
 
 ## Bandwidth Test & Serial Cisco-like CLI
-- **Pico-to-Pico Wire Speedtest**: Connect to either Pico over USB Serial (`speedtest start` or `test bandwidth start`). Once in **Showtime**, the two Picos run a 12-second bidirectional wire test (6 s TX outbound followed by 6 s RX inbound) directly over the copper line and report both TX and RX goodput.
+- **Pico-to-Pico Wire Speedtest**: Connect to either Pico over USB Serial (`test bandwidth start`). Once in **Showtime**, the two Picos run a 12-second bidirectional wire test (6 s TX outbound followed by 6 s RX inbound) directly over the copper line and report both TX and RX goodput (`show bandwidth`).
 
 Connect to either Pico directly with any serial terminal (no host software required):
 
@@ -46,12 +46,12 @@ screen /dev/ttyACM0 115200
 # or: picocom -b 115200 /dev/ttyACM0
 ```
 
-Boards boot in binary **SLIP** mode so host tools like `serial_roundtrip.py` work unchanged. Pressing **Enter** (or any printable key) switches the USB CDC session directly to the **Cisco-like CLI** (`SPLDSL-PICO-A#`); receiving a valid SLIP TX frame (or typing `slip` / `exit`) returns to SLIP mode.
+Boards boot in binary **SLIP** mode so host tools like `serial_roundtrip.py` work unchanged. Pressing **Enter** (or any printable key) switches the USB CDC session directly to the **Cisco IOS-like CLI** (`SPLDSL-PICO-A#`); receiving a valid SLIP TX frame (or typing `exit`) returns to SLIP mode.
 
-- **EXEC & Configuration modes**: `SPLDSL-PICO-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int dsl 0`, `sh dsl t`, `conf t`), `?` context-sensitive help, `Tab` completion, arrow-key history, `show status|interface dsl 0|dsl tones|dsl scope|dsl spectrum|speedtest|messages|logging [csv]|counters|running-config|version`, `retrain`, `speedtest [start|stop]` (6 s TX + 6 s RX bidirectional wire test), `send <msg>`, `clear counters|logging|messages|dsl line`, `terminal monitor`, and `slip` to return to binary SLIP mode.
-  - **Diagnostic `test` suite**: `test line` (differential copper-line electrical/SNR qualification check), `test tones` (per-tone SNR margin & active-carrier check), `test ping [1-20]` (ARQ round-trip echo test over the copper line), `test retrain` (timed DMT channel-sounding retrain verification), and `test bandwidth [start|stop]`.
-  - **Cisco-style live `monitor`**: `monitor [interface|dsl|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
-  - **Live `interface dsl 0` line configuration** (Master-authoritative across the link): `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl sra` / `no dsl sra`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, and `default`.
+- **EXEC & Configuration modes**: `SPLDSL-PICO-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int br`, `sh dsl t br`, `conf t`), multi-level `?` context-sensitive help, `Tab` completion, arrow-key history, `!` comment lines (pasteable `show running-config`), `show interfaces [dsl 0] [brief|counters]`, `show dsl tones [brief] | scope [16|32|64] | spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]`, `show running-config [brief]`, `show version [brief]`, `ping [1-20]`, `send <msg>`, `clear counters|dsl|logging|messages`, `terminal [no] monitor`, and `exit` to return to binary SLIP mode.
+  - **Diagnostic `test` suite**: `test bandwidth [start|stop]` (12 s bidirectional wire bandwidth test), `test line` (differential copper-line electrical/SNR qualification check), `test retrain` (timed DMT channel-sounding retrain verification), and `test tones` (per-tone SNR margin & active-carrier check).
+  - **Cisco-style live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
+  - **Live `interface dsl 0` line configuration** (Master-authoritative across the link): `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl sra` / `no dsl sra`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, and `default` (plus `hostname <name>` / `no hostname` in global config).
 
 ### Reading the line measurements
 

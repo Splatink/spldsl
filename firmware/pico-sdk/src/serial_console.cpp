@@ -667,7 +667,7 @@ void SerialConsole::enter_cli(uint64_t now_us, bool show_banner) {
     write_str("\x1b[?25h");
     if (show_banner) {
         write_fmt("\r\n%sSPLDSL Mini-ADSL Console%s (%s, %s)\r\n"
-                  "Type '?' for help, 'configure terminal' for DSL line settings, 'slip' for binary SLIP.\r\n\r\n",
+                  "Type '?' for help, 'configure terminal' for DSL settings, 'exit' for binary SLIP.\r\n\r\n",
                   kAnsiBold, kAnsiReset, hostname_, role_name(dsl_cfg_.role));
     }
     cli_print_prompt();

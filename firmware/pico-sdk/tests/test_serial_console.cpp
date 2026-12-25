@@ -130,14 +130,18 @@ void test_cisco_cli() {
     assert(console.cli_mode() == SerialConsole::CliMode::Exec);
     assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
 
-    // '?' context help in EXEC
+    // '?' context help in EXEC (deduplicated Cisco IOS command set)
     h.clear_out();
     console.on_rx_byte('?', t += 1000);
     assert(h.out.find("configure") != std::string::npos);
     assert(h.out.find("show") != std::string::npos);
-    assert(h.out.find("slip") != std::string::npos);
+    assert(h.out.find("ping") != std::string::npos);
+    assert(h.out.find("exit") != std::string::npos);
+    assert(h.out.find("speedtest") == std::string::npos);
+    assert(h.out.find("slip") == std::string::npos);
+    assert(h.out.find("retrain") == std::string::npos);
 
-    // Show commands with abbreviations work immediately
+    // `show interfaces` full, `brief`, and `counters`
     h.clear_out();
     feed_str(console, "sh int dsl 0\r", t);
     assert(h.out.find("dsl 0 is up, line protocol is Showtime") != std::string::npos);
@@ -146,22 +150,42 @@ void test_cisco_cli() {
     assert(h.out.find("Signal-to-noise:") != std::string::npos);
 
     h.clear_out();
+    feed_str(console, "sh int br\r", t);
+    assert(h.out.find("Interface  Role    Status") != std::string::npos);
+    assert(h.out.find("dsl 0") != std::string::npos);
+    assert(h.out.find("412.0k") != std::string::npos);
+
+    h.clear_out();
+    feed_str(console, "sh int dsl 0 counters\r", t);
+    assert(h.out.find("dsl 0 MAC / PHY Counters:") != std::string::npos);
+
+    // `show dsl tones` full & `brief`, `spectrum brief`, `version brief`
+    h.clear_out();
     feed_str(console, "sh dsl t\r", t);
     assert(h.out.find("T8") != std::string::npos);
     assert(h.out.find("Pilot") != std::string::npos);
 
     h.clear_out();
+    feed_str(console, "sh dsl t br\r", t);
+    assert(h.out.find("T02-T29 [") != std::string::npos);
+    assert(h.out.find("loaded=26/26") != std::string::npos);
+
+    h.clear_out();
+    feed_str(console, "sh dsl sp br\r", t);
+    assert(h.out.find("Spectrum 0-125kHz [") != std::string::npos);
+
+    h.clear_out();
     feed_str(console, "sh dsl sc 32\r", t);
     assert(h.out.find("32 samples") != std::string::npos);
 
-    // Tab completion: "sh\t" -> "show "
+    // Tab completion: "sh\t" -> "show ", "ver\t" -> "version ", "br\t" -> "brief "
     h.clear_out();
-    feed_str(console, "sh\tver\r", t);
-    assert(h.out.find("SPLDSL Mini-ADSL") != std::string::npos);
+    feed_str(console, "sh\tver\tbr\r", t);
+    assert(h.out.find("SPLDSL Mini-ADSL |") != std::string::npos);
 
-    // Bidirectional TX + RX speedtest via CLI
+    // Bidirectional TX + RX bandwidth test via `test bandwidth start` & `show bandwidth`
     h.clear_tx();
-    feed_str(console, "speedtest start\r", t);
+    feed_str(console, "test bw start\r", t);
     assert(console.speedtest_running());
     assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::SpeedTest) &&
            h.tx_packets[0][1] == 1);
@@ -173,16 +197,21 @@ void test_cisco_cli() {
     assert(h.out.find("RX 78.0 kbps") != std::string::npos);
 
     h.clear_out();
-    feed_str(console, "sh speedtest\r", t);
+    feed_str(console, "sh bw\r", t);
     assert(h.out.find("TX Goodput") != std::string::npos);
     assert(h.out.find("80.0 kbps") != std::string::npos);
     assert(h.out.find("RX Goodput") != std::string::npos);
     assert(h.out.find("78.0 kbps") != std::string::npos);
 
-    // Configure terminal -> hostname -> interface dsl 0 -> real DSL line settings
+    // Configure terminal -> hostname -> `!` comment -> interface dsl 0 -> real DSL line settings
     h.clear_tx();
     feed_str(console, "conf t\r", t);
     assert(console.cli_mode() == SerialConsole::CliMode::Config);
+
+    // Cisco '!' comments are ignored
+    h.clear_out();
+    feed_str(console, "! comment line\r", t);
+    assert(h.out.find("Invalid") == std::string::npos);
 
     h.clear_out();
     feed_str(console, "hostname R1-DSL\r", t);
@@ -214,6 +243,7 @@ void test_cisco_cli() {
 
     h.clear_out();
     feed_str(console, "do sh run\r", t);
+    assert(h.out.find("Building configuration...") != std::string::npos);
     assert(h.out.find("hostname R1-DSL") != std::string::npos);
     assert(h.out.find("dsl target-snr-margin 6") != std::string::npos);
     assert(h.out.find("dsl max-modulation qpsk") != std::string::npos);
@@ -222,7 +252,7 @@ void test_cisco_cli() {
     assert(h.out.find("dsl tdd-timeout 200") != std::string::npos);
     assert(h.out.find(" shutdown\r\n") != std::string::npos);
 
-    // Restore defaults and bring back up
+    // Restore defaults and verify `show running-config brief` omits default lines
     feed_str(console, "default\r", t);
     assert(console.dsl_config().admin_up);
     assert(console.dsl_config().snr_margin_db == 2);
@@ -230,9 +260,24 @@ void test_cisco_cli() {
     assert(console.dsl_config().sra_enabled);
     assert(console.dsl_config().tone_mask == kDefaultToneMask);
 
+    h.clear_out();
+    feed_str(console, "do sh run br\r", t);
+    assert(h.out.find("hostname R1-DSL") != std::string::npos);
+    assert(h.out.find("dsl target-snr-margin") == std::string::npos);
+
+    // Exit to global config and test `no hostname`
+    feed_str(console, "exit\r", t);
+    assert(console.cli_mode() == SerialConsole::CliMode::Config);
+    feed_str(console, "no hostname\r", t);
+    assert(std::string(console.hostname()) == "SPLDSL-PICO-A");
+
     // Ctrl-Z returns straight to Exec
     console.on_rx_byte(0x1A, t += 1000);
     assert(console.cli_mode() == SerialConsole::CliMode::Exec);
+
+    // `terminal no monitor` & `terminal monitor` in EXEC
+    feed_str(console, "terminal no monitor\r", t);
+    feed_str(console, "terminal monitor\r", t);
 
     // Send ARQ message with spaces
     h.clear_tx();
@@ -243,10 +288,10 @@ void test_cisco_cli() {
     assert(sent_txt == "hello from cisco cli");
 
     // Exit CLI back to SLIP
-    feed_str(console, "slip\r", t);
+    feed_str(console, "exit\r", t);
     assert(console.mode() == SerialConsole::Mode::Slip);
 
-    std::printf("  [PASS] Cisco-like CLI (direct #, real DSL line config, TX+RX speedtest, show, slip)\n");
+    std::printf("  [PASS] Cisco-like CLI (brief views, deduplicated commands, real DSL config, exit)\n");
 }
 
 void test_cli_diagnostics_and_monitor() {
@@ -262,14 +307,14 @@ void test_cli_diagnostics_and_monitor() {
     console.on_rx_byte('\r', t += 1000);
     assert(console.mode() == SerialConsole::Mode::Cli);
 
-    // `test ?` lists expanded subcommands
+    // `test ?` lists deduplicated subcommands (no ping under test)
     h.clear_out();
     feed_str(console, "test ?", t);
     assert(h.out.find("line") != std::string::npos);
     assert(h.out.find("tones") != std::string::npos);
-    assert(h.out.find("ping") != std::string::npos);
     assert(h.out.find("retrain") != std::string::npos);
     assert(h.out.find("bandwidth") != std::string::npos);
+    assert(h.out.find("ping") == std::string::npos);
     console.on_rx_byte(0x15, t += 1000); // Ctrl-U clear line
 
     // `test line`
@@ -284,10 +329,10 @@ void test_cli_diagnostics_and_monitor() {
     assert(h.out.find("DMT Tone Qualification Test") != std::string::npos);
     assert(h.out.find("Result: PASS") != std::string::npos);
 
-    // `test ping 2` -> 2 ARQ probes with ACKs
+    // Top-level `ping 2` -> 2 ARQ probes with ACKs
     h.clear_out();
     h.clear_tx();
-    feed_str(console, "test ping 2\r", t);
+    feed_str(console, "ping 2\r", t);
     assert(console.ping_running());
     assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Text));
     uint16_t seq1 = static_cast<uint16_t>(h.tx_packets[0][1]) | (static_cast<uint16_t>(h.tx_packets[0][2]) << 8);
