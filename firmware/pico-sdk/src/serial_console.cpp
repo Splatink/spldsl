@@ -47,6 +47,15 @@ SerialConsole::SerialConsole(const char* default_node_name, NodeRole default_rol
     phy_.live_cfg = dsl_cfg_;
 }
 
+void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
+    if (!cfg.is_valid()) return;
+    if (cfg.hostname[0]) {
+        std::snprintf(hostname_, sizeof(hostname_), "%s", cfg.hostname);
+    }
+    dsl_cfg_ = cfg.to_modem_config();
+    phy_.live_cfg = dsl_cfg_;
+}
+
 void SerialConsole::write_raw(const uint8_t* data, size_t len) {
     if (output_fn_ && data && len > 0) {
         output_fn_(data, len, user_);

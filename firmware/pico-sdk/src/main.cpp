@@ -6,6 +6,7 @@
 #include "pico/stdio.h"
 #include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
+#include "flash_config.hpp"
 #include "pico_line_hal.hpp"
 #include "serial_console.hpp"
 #include "spldsl/ble_protocol.hpp"
@@ -98,6 +99,10 @@ volatile uint32_t g_fail_stages[7] = {};
 volatile uint32_t g_tx_stalls = 0;
 volatile uint32_t g_tx_dur_us = 0;
 volatile uint32_t g_demod_us = 0;
+volatile uint8_t g_active_snr_margin = 2;
+volatile uint8_t g_active_max_mod = 6;
+volatile uint32_t g_active_tone_mask = spldsl::kDefaultToneMask;
+spldsl::ModemConfig g_boot_modem_cfg = {};
 
 class Core1HostProxy : public spldsl::IBleHal {
 public:
@@ -117,17 +122,10 @@ Core1HostProxy g_core1_host_proxy;
 
 // Core 1: Dedicated real-time TDD-DMT / OFDM modem (PIO1 Sigma-Delta TX, ADC DMA RX, Q15 FFT, Equalizer, FEC).
 void core1_entry() {
+    multicore_lockout_victim_init();
     g_line_hal.init();
 
-    spldsl::ModemConfig cfg;
-#if SPLDSL_IS_MASTER
-    cfg.role = spldsl::NodeRole::Master;
-#else
-    cfg.role = spldsl::NodeRole::Slave;
-#endif
-    cfg.stats_interval_us = 250000;
-
-    static spldsl::Modem modem(g_line_hal, g_core1_host_proxy, g_clock_hal, cfg);
+    static spldsl::Modem modem(g_line_hal, g_core1_host_proxy, g_clock_hal, g_boot_modem_cfg);
 
     static uint8_t tx_buf[256];
     while (true) {
@@ -142,6 +140,9 @@ void core1_entry() {
         g_tx_stalls = g_line_hal.tx_stall_count();
         g_tx_dur_us = modem.last_tx_dur_us();
         g_demod_us = modem.last_demod_us();
+        g_active_snr_margin = modem.active_snr_margin_db();
+        g_active_max_mod = modem.active_max_mod_bits();
+        g_active_tone_mask = modem.active_tone_mask();
         tight_loop_contents();
     }
 }
@@ -176,6 +177,9 @@ spldsl::PhyCounters snapshot_phy_counters() {
     phy.tx_stalls = g_tx_stalls;
     phy.tx_dur_us = g_tx_dur_us;
     phy.demod_us = g_demod_us;
+    phy.live_cfg.snr_margin_db = g_active_snr_margin;
+    phy.live_cfg.max_mod_bits = g_active_max_mod;
+    phy.live_cfg.tone_mask = g_active_tone_mask;
     return phy;
 }
 
@@ -190,6 +194,20 @@ int main() {
     gpio_set_dir(kStatusLedGpio, GPIO_OUT);
     gpio_put(kStatusLedGpio, 0);
 
+    // Load startup-config from flash (if present) before launching Core 1.
+#if SPLDSL_IS_MASTER
+    g_boot_modem_cfg.role = spldsl::NodeRole::Master;
+#else
+    g_boot_modem_cfg.role = spldsl::NodeRole::Slave;
+#endif
+    g_boot_modem_cfg.stats_interval_us = 250000;
+
+    spldsl::PersistedConfig saved_cfg{};
+    bool has_saved_cfg = spldsl::pico::flash_config_load(saved_cfg);
+    if (has_saved_cfg) {
+        g_boot_modem_cfg = saved_cfg.to_modem_config();
+    }
+
     // Launch real-time DMT modem on Core 1 with explicit 24 KB static stack.
     multicore_launch_core1_with_stack(core1_entry, g_core1_stack, sizeof(g_core1_stack));
 
@@ -201,6 +219,10 @@ int main() {
         spldsl::NodeRole::Slave,
 #endif
         usb_output_cb, c0_to_c1_tx_cb, nullptr);
+    console.set_config_store(spldsl::pico::make_flash_config_ops());
+    if (has_saved_cfg) {
+        console.apply_persisted_config(saved_cfg);
+    }
 
     static uint8_t pkt_buf[256];
     static spldsl::StatsSnapshot latest_stats;

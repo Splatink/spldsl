@@ -20,6 +20,7 @@ struct CmdHelp {
 constexpr CmdHelp kExecCmds[] = {
     {"clear",     "Reset counters, logs, messages, or retrain dsl 0"},
     {"configure", "Enter global configuration mode (configure terminal)"},
+    {"erase",     "Erase saved startup-config from flash"},
     {"exit",      "Close the current console session"},
     {"help",      "Description of the interactive help system"},
     {"monitor",   "Live real-time ANSI monitor (interface|tones|scope|spectrum|counters)"},
@@ -29,6 +30,15 @@ constexpr CmdHelp kExecCmds[] = {
     {"show",      "Show running system and DSL interface information"},
     {"terminal",  "Set terminal line parameters (terminal [no] monitor)"},
     {"test",      "Run wire diagnostic tests (bandwidth|line|retrain|tones)"},
+    {"write",     "Save running-config to flash (write memory)"},
+};
+
+constexpr CmdHelp kWriteSubCmds[] = {
+    {"memory", "Save running-config to flash startup-config"},
+};
+
+constexpr CmdHelp kEraseSubCmds[] = {
+    {"startup-config", "Erase startup-config from flash"},
 };
 
 constexpr CmdHelp kConfigCmds[] = {
@@ -78,6 +88,7 @@ constexpr CmdHelp kShowSubCmds[] = {
     {"logging",        "Show session syslog buffer (brief|csv)"},
     {"messages",       "Show ARQ text message history (brief)"},
     {"running-config", "Show current operating configuration (brief)"},
+    {"startup-config", "Show saved flash configuration (brief)"},
     {"version",        "Show firmware and Mini-ADSL PHY information (brief)"},
 };
 
@@ -565,6 +576,7 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
                     set_list(kShowLogSubCmds, list, count);
                 } else if ((std::strcmp(sub, "messages") == 0 ||
                             std::strcmp(sub, "running-config") == 0 ||
+                            std::strcmp(sub, "startup-config") == 0 ||
                             std::strcmp(sub, "version") == 0) && pos == 2) {
                     set_list(kBriefOptCmds, list, count);
                 }
@@ -580,6 +592,10 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
             set_list(kConfigureSubCmds, list, count);
         } else if (std::strcmp(cmd, "terminal") == 0 && pos == 1) {
             set_list(kTerminalSubCmds, list, count);
+        } else if (std::strcmp(cmd, "write") == 0 && pos == 1) {
+            set_list(kWriteSubCmds, list, count);
+        } else if (std::strcmp(cmd, "erase") == 0 && pos == 1) {
+            set_list(kEraseSubCmds, list, count);
         }
         return;
     }
@@ -752,6 +768,43 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
     }
     if (std::strcmp(cmd, "show") == 0) {
         cli_execute_show(toks + 1, ntoks - 1, now_us);
+        return;
+    }
+    if (std::strcmp(cmd, "write") == 0) {
+        if (ntoks >= 2 && !iprefix(toks[1], "memory")) {
+            write_fmt("%% Invalid input detected at '%s'. Usage: write [memory]\r\n", toks[1]);
+            return;
+        }
+        if (!store_ops_.save) {
+            write_str("% Non-volatile flash storage is not available on this target.\r\n");
+            return;
+        }
+        write_str("Building configuration...\r\n");
+        PersistedConfig snap = PersistedConfig::from_state(hostname_, dsl_cfg_);
+        if (store_ops_.save(snap, store_ops_.user)) {
+            add_log(now_us, "Configuration saved to flash");
+            write_str("[OK]\r\n");
+        } else {
+            write_str("% Error writing startup-config to flash.\r\n");
+        }
+        return;
+    }
+    if (std::strcmp(cmd, "erase") == 0) {
+        if (ntoks < 2 || !iprefix(toks[1], "startup-config")) {
+            write_str("% Usage: erase startup-config\r\n");
+            return;
+        }
+        if (!store_ops_.erase) {
+            write_str("% Non-volatile flash storage is not available on this target.\r\n");
+            return;
+        }
+        write_str("Erasing startup-config from flash... ");
+        if (store_ops_.erase(store_ops_.user)) {
+            add_log(now_us, "Startup-config erased");
+            write_str("[OK]\r\n");
+        } else {
+            write_str("[FAILED]\r\n");
+        }
         return;
     }
     if (std::strcmp(cmd, "configure") == 0) {
@@ -951,6 +1004,10 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
                 return;
             }
             if (iprefix(toks[2], "tone") && ntoks >= 4) {
+                if (dsl_cfg_.role == NodeRole::Slave) {
+                    write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
+                    return;
+                }
                 int k = std::atoi(toks[3]);
                 if (k < static_cast<int>(kDmtFirstTone) || k > static_cast<int>(kDmtLastTone) ||
                     k == static_cast<int>(kDmtPilotToneA) || k == static_cast<int>(kDmtPilotToneB)) {
@@ -1004,6 +1061,10 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             return;
         }
         if (std::strcmp(sub, "target-snr-margin") == 0) {
+            if (dsl_cfg_.role == NodeRole::Slave) {
+                write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
+                return;
+            }
             if (ntoks < 3) {
                 write_str("% Usage: dsl target-snr-margin <0-12>\r\n");
                 return;
@@ -1019,6 +1080,10 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             return;
         }
         if (std::strcmp(sub, "max-modulation") == 0) {
+            if (dsl_cfg_.role == NodeRole::Slave) {
+                write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
+                return;
+            }
             if (ntoks < 3) {
                 write_str("% Usage: dsl max-modulation <bpsk|qpsk|16qam|64qam>\r\n");
                 return;
@@ -1048,6 +1113,10 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             return;
         }
         if (std::strcmp(sub, "tone") == 0) {
+            if (dsl_cfg_.role == NodeRole::Slave) {
+                write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
+                return;
+            }
             if (ntoks < 3) {
                 write_str("% Usage: dsl tone <2-29|all>\r\n");
                 return;
@@ -1071,6 +1140,10 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             return;
         }
         if (std::strcmp(sub, "tone-range") == 0) {
+            if (dsl_cfg_.role == NodeRole::Slave) {
+                write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
+                return;
+            }
             if (ntoks < 4) {
                 write_str("% Usage: dsl tone-range <first 2-29> <last 2-29>\r\n");
                 return;
@@ -1253,15 +1326,17 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         compute_throughput_kbps(now_us, ptx, prx);
         fmt2(pay_s, sizeof(pay_s), ptx + prx);
 
+        const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
         write_fmt("dsl 0 is %s, line protocol is %s (%s)\r\n",
                   !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
                   !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
                   role_name(dsl_cfg_.role));
-        write_fmt("  Line profile: margin=%udB max-mod=%s SRA=%s tones=%u/26 tdd=%lums\r\n",
-                  static_cast<unsigned>(dsl_cfg_.snr_margin_db),
-                  modulation_name(dsl_cfg_.max_mod_bits),
+        write_fmt("  Line profile%s: margin=%udB max-mod=%s SRA=%s tones=%u/26 tdd=%lums\r\n",
+                  dsl_cfg_.role == NodeRole::Slave ? " (from Master)" : "",
+                  static_cast<unsigned>(eff.snr_margin_db),
+                  modulation_name(eff.max_mod_bits),
                   dsl_cfg_.sra_enabled ? "on" : "off",
-                  static_cast<unsigned>(count_enabled_data_tones(dsl_cfg_.tone_mask)),
+                  static_cast<unsigned>(count_enabled_data_tones(eff.tone_mask)),
                   static_cast<unsigned long>(dsl_cfg_.tdd_slot_us / 1000u));
         write_fmt("  Physical layer:\r\n"
                   "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
@@ -1299,6 +1374,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         }
         const char* dsub = kShowDslSubCmds[dm].name;
         if (std::strcmp(dsub, "tones") == 0) {
+            const uint32_t eff_mask = has_stats_ ? phy_.live_cfg.tone_mask : dsl_cfg_.tone_mask;
             bool brief = (ntoks >= 3 && iprefix(toks[2], "brief"));
             if (brief) {
                 char bmap[kDmtLastTone - kDmtFirstTone + 2] = {};
@@ -1307,7 +1383,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 size_t allowed = 0;
                 for (size_t t = kDmtFirstTone; t <= kDmtLastTone; ++t) {
                     bool is_pilot = (t == kDmtPilotToneA || t == kDmtPilotToneB);
-                    bool masked = (!is_pilot && (((dsl_cfg_.tone_mask >> t) & 1u) == 0u));
+                    bool masked = (!is_pilot && (((eff_mask >> t) & 1u) == 0u));
                     uint8_t bits = raw_stats_.bits_per_tone[t];
                     char ch = is_pilot ? 'P' : (masked ? 'x' : (bits ? static_cast<char>('0' + bits) : '.'));
                     bmap[t - kDmtFirstTone] = ch;
@@ -1338,7 +1414,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 uint8_t bits = raw_stats_.bits_per_tone[t];
                 bool is_pilot = (t == kDmtPilotToneA || t == kDmtPilotToneB);
                 bool masked = (t >= kDmtFirstTone && t <= kDmtLastTone && !is_pilot &&
-                               (((dsl_cfg_.tone_mask >> t) & 1u) == 0u));
+                               (((eff_mask >> t) & 1u) == 0u));
                 char fs[12], ds[12];
                 fmt2(fs, sizeof(fs), freq);
                 fmt1(ds, sizeof(ds), db);
@@ -1500,40 +1576,63 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
 
     if (std::strcmp(sub, "running-config") == 0) {
         bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
-        const ModemConfig def{};
-        write_str("Building configuration...\r\n\r\n!\r\n");
-        if (!brief || std::strcmp(hostname_, default_node_name_) != 0) {
-            write_fmt("hostname %s\r\n!\r\n", hostname_);
+        write_str("Building configuration...\r\n\r\n");
+        cli_print_config_block(hostname_, dsl_cfg_, brief);
+        return;
+    }
+
+    if (std::strcmp(sub, "startup-config") == 0) {
+        if (!store_ops_.load) {
+            write_str("% Non-volatile flash storage is not available on this target.\r\n");
+            return;
         }
-        write_str("interface dsl 0\r\n");
-        write_fmt(" dsl role %s\r\n", dsl_cfg_.role == NodeRole::Slave ? "slave" : "master");
-        if (!brief || dsl_cfg_.snr_margin_db != def.snr_margin_db) {
-            write_fmt(" dsl target-snr-margin %u\r\n", static_cast<unsigned>(dsl_cfg_.snr_margin_db));
+        PersistedConfig saved{};
+        if (!store_ops_.load(saved, store_ops_.user)) {
+            write_str("startup-config is not present\r\n");
+            return;
         }
-        if (!brief || dsl_cfg_.max_mod_bits != def.max_mod_bits) {
-            write_fmt(" dsl max-modulation %s\r\n", mod_cli_name(dsl_cfg_.max_mod_bits));
+        bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
+        const char* host = saved.hostname[0] ? saved.hostname : default_node_name_;
+        cli_print_config_block(host, saved.to_modem_config(), brief);
+        return;
+    }
+}
+
+void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& cfg, bool brief) {
+    const ModemConfig def{};
+    write_str("!\r\n");
+    if (!brief || std::strcmp(host, default_node_name_) != 0) {
+        write_fmt("hostname %s\r\n!\r\n", host);
+    }
+    write_str("interface dsl 0\r\n");
+    write_fmt(" dsl role %s\r\n", cfg.role == NodeRole::Slave ? "slave" : "master");
+    if (cfg.role != NodeRole::Slave) {
+        if (!brief || cfg.snr_margin_db != def.snr_margin_db) {
+            write_fmt(" dsl target-snr-margin %u\r\n", static_cast<unsigned>(cfg.snr_margin_db));
         }
-        if (!brief || dsl_cfg_.sra_enabled != def.sra_enabled) {
-            write_fmt(" %sdsl sra\r\n", dsl_cfg_.sra_enabled ? "" : "no ");
-        }
-        if (!brief || dsl_cfg_.tdd_slot_us != def.tdd_slot_us) {
-            write_fmt(" dsl tdd-timeout %lu\r\n", static_cast<unsigned long>(dsl_cfg_.tdd_slot_us / 1000u));
-        }
-        if (!brief || dsl_cfg_.stats_interval_us != def.stats_interval_us) {
-            write_fmt(" dsl stats-interval %lu\r\n", static_cast<unsigned long>(dsl_cfg_.stats_interval_us / 1000u));
+        if (!brief || cfg.max_mod_bits != def.max_mod_bits) {
+            write_fmt(" dsl max-modulation %s\r\n", mod_cli_name(cfg.max_mod_bits));
         }
         for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
             if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
-            if (((dsl_cfg_.tone_mask >> k) & 1u) == 0u) {
+            if (((cfg.tone_mask >> k) & 1u) == 0u) {
                 write_fmt(" no dsl tone %u\r\n", static_cast<unsigned>(k));
             }
         }
-        if (!brief || !dsl_cfg_.admin_up) {
-            write_fmt(" %sshutdown\r\n", dsl_cfg_.admin_up ? "no " : "");
-        }
-        write_str("!\r\nend\r\n");
-        return;
     }
+    if (!brief || cfg.sra_enabled != def.sra_enabled) {
+        write_fmt(" %sdsl sra\r\n", cfg.sra_enabled ? "" : "no ");
+    }
+    if (!brief || cfg.tdd_slot_us != def.tdd_slot_us) {
+        write_fmt(" dsl tdd-timeout %lu\r\n", static_cast<unsigned long>(cfg.tdd_slot_us / 1000u));
+    }
+    if (!brief || cfg.stats_interval_us != def.stats_interval_us) {
+        write_fmt(" dsl stats-interval %lu\r\n", static_cast<unsigned long>(cfg.stats_interval_us / 1000u));
+    }
+    if (!brief || !cfg.admin_up) {
+        write_fmt(" %sshutdown\r\n", cfg.admin_up ? "no " : "");
+    }
+    write_str("!\r\nend\r\n");
 }
 
 void SerialConsole::cli_start_ping(uint8_t count, uint64_t now_us) {
@@ -1727,6 +1826,7 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
             write_str("DMT Tone Qualification Test: FAIL (no telemetry received yet)\r\n");
             return;
         }
+        const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
         size_t allowed = 0, loaded = 0, zero_bit = 0;
         float min_snr = 999.0f, max_snr = -999.0f, sum_snr = 0.0f;
         size_t min_tone = 0, max_tone = 0;
@@ -1734,7 +1834,7 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
 
         for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
             if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
-            if (((dsl_cfg_.tone_mask >> k) & 1u) == 0u) continue;
+            if (((eff.tone_mask >> k) & 1u) == 0u) continue;
             ++allowed;
             float db = static_cast<float>(s.snr_per_tone[k]) * 0.25f;
             uint8_t bits = raw_stats_.bits_per_tone[k];
@@ -1763,8 +1863,8 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
                   "  SNR min/avg/max  : %s dB (T%u) / %s dB / %s dB (T%u)\r\n"
                   "  Bits per symbol  : %lu bits (%s kbps nominal raw)\r\n"
                   "Result: %s\r\n",
-                  static_cast<unsigned>(dsl_cfg_.snr_margin_db),
-                  modulation_name(dsl_cfg_.max_mod_bits),
+                  static_cast<unsigned>(eff.snr_margin_db),
+                  modulation_name(eff.max_mod_bits),
                   static_cast<unsigned>(allowed), static_cast<unsigned>(loaded), static_cast<unsigned>(zero_bit),
                   min_s, static_cast<unsigned>(min_tone), avg_s, max_s, static_cast<unsigned>(max_tone),
                   static_cast<unsigned long>(total_bits), rate_s, verdict);

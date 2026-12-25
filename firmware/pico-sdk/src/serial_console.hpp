@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "config_store.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
 
@@ -62,6 +63,12 @@ public:
 
     // Periodic tick from Core 0 (handles ping/retrain timeouts and USB disconnect).
     void tick(uint64_t now_us, bool usb_connected);
+
+    // Attach optional non-volatile storage backend (e.g. Pico flash sector).
+    void set_config_store(ConfigStoreOps ops) { store_ops_ = ops; }
+
+    // Apply a previously loaded startup-config at boot (before CLI starts).
+    void apply_persisted_config(const PersistedConfig& cfg);
 
     // Explicit session control (also usable by tests).
     void start_session(uint64_t now_us, bool show_banner = true);
@@ -146,6 +153,7 @@ private:
     void cli_execute_line(const char* line, uint64_t now_us);
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, bool iface_mode);
+    void cli_print_config_block(const char* host, const ModemConfig& cfg, bool brief);
     void cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_monitor(const char* const* toks, size_t ntoks, uint64_t now_us);
@@ -178,6 +186,7 @@ private:
     OutputFn output_fn_ = nullptr;
     TxPacketFn tx_fn_ = nullptr;
     void* user_ = nullptr;
+    ConfigStoreOps store_ops_ = {};
     char default_node_name_[kMaxHostname + 1] = {};
     char hostname_[kMaxHostname + 1] = {};
     NodeRole default_role_ = NodeRole::Master;

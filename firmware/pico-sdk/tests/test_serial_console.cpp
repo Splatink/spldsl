@@ -395,6 +395,125 @@ void test_cli_diagnostics_and_monitor() {
     std::printf("  [PASS] Expanded test subcommands (line/tones/ping/retrain) & live monitor\n");
 }
 
+void test_slave_profile_honesty_and_flash_persistence() {
+    struct MockStore {
+        bool present = false;
+        PersistedConfig saved{};
+
+        static bool load(PersistedConfig& out, void* u) {
+            auto* m = static_cast<MockStore*>(u);
+            if (!m->present || !m->saved.is_valid()) return false;
+            out = m->saved;
+            return true;
+        }
+        static bool save(const PersistedConfig& cfg, void* u) {
+            auto* m = static_cast<MockStore*>(u);
+            m->saved = cfg;
+            m->present = true;
+            return true;
+        }
+        static bool erase(void* u) {
+            auto* m = static_cast<MockStore*>(u);
+            m->present = false;
+            m->saved = PersistedConfig{};
+            return true;
+        }
+    };
+
+    // 1. Slave rejects Master-authoritative profile overrides and displays Master's effective profile
+    Harness hs;
+    SerialConsole slave("SPLDSL-PICO-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
+    uint64_t t = 1000000;
+    auto snap = make_showtime_stats();
+    PhyCounters phy;
+    phy.live_cfg.snr_margin_db = 4;
+    phy.live_cfg.max_mod_bits = 2; // Master negotiated QPSK
+    phy.live_cfg.tone_mask = kDefaultToneMask;
+    slave.on_stats_update(snap, phy, t);
+
+    slave.on_rx_byte('\r', t += 1000);
+    hs.clear_out();
+    feed_str(slave, "sh int dsl 0\r", t);
+    assert(hs.out.find("Line profile (from Master): margin=4dB max-mod=QPSK") != std::string::npos);
+
+    feed_str(slave, "conf t\r", t);
+    feed_str(slave, "int dsl 0\r", t);
+    hs.clear_tx();
+    hs.clear_out();
+    feed_str(slave, "dsl max-modulation qpsk\r", t);
+    assert(hs.out.find("Master-authoritative") != std::string::npos);
+    assert(hs.tx_packets.empty()); // Must NOT trigger fake retrain!
+    assert(slave.dsl_config().max_mod_bits == 6);
+
+    hs.clear_out();
+    feed_str(slave, "dsl target-snr-margin 6\r", t);
+    assert(hs.out.find("Master-authoritative") != std::string::npos);
+    assert(hs.tx_packets.empty());
+
+    hs.clear_out();
+    feed_str(slave, "no dsl tone 29\r", t);
+    assert(hs.out.find("Master-authoritative") != std::string::npos);
+    assert(hs.tx_packets.empty());
+
+    hs.clear_out();
+    feed_str(slave, "do sh run\r", t);
+    assert(hs.out.find("dsl role slave") != std::string::npos);
+    assert(hs.out.find("dsl max-modulation") == std::string::npos);
+    assert(hs.out.find("dsl target-snr-margin") == std::string::npos);
+
+    // 2. Master persistence: write memory -> show startup-config -> reload -> erase startup-config
+    Harness hm;
+    MockStore store;
+    SerialConsole master("SPLDSL-PICO-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm);
+    master.set_config_store(ConfigStoreOps{MockStore::load, MockStore::save, MockStore::erase, &store});
+    master.on_stats_update(snap, phy, t);
+    master.on_rx_byte('\r', t += 1000);
+
+    hm.clear_out();
+    feed_str(master, "sh start\r", t);
+    assert(hm.out.find("startup-config is not present") != std::string::npos);
+
+    feed_str(master, "conf t\r", t);
+    feed_str(master, "hostname CO-DSL-1\r", t);
+    feed_str(master, "int dsl 0\r", t);
+    feed_str(master, "dsl max-mod qpsk\r", t);
+    feed_str(master, "dsl target-snr-margin 5\r", t);
+    feed_str(master, "end\r", t);
+
+    hm.clear_out();
+    feed_str(master, "wr mem\r", t);
+    assert(hm.out.find("[OK]") != std::string::npos);
+    assert(store.present);
+
+    hm.clear_out();
+    feed_str(master, "sh start\r", t);
+    assert(hm.out.find("hostname CO-DSL-1") != std::string::npos);
+    assert(hm.out.find("dsl max-modulation qpsk") != std::string::npos);
+    assert(hm.out.find("dsl target-snr-margin 5") != std::string::npos);
+
+    // Simulate reboot into fresh SerialConsole loading persisted config
+    Harness hm2;
+    SerialConsole rebooted("SPLDSL-PICO-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm2);
+    PersistedConfig loaded{};
+    assert(MockStore::load(loaded, &store));
+    rebooted.apply_persisted_config(loaded);
+    assert(std::string(rebooted.hostname()) == "CO-DSL-1");
+    assert(rebooted.dsl_config().max_mod_bits == 2);
+    assert(rebooted.dsl_config().snr_margin_db == 5);
+
+    // Erase startup-config
+    hm.clear_out();
+    feed_str(master, "erase start\r", t);
+    assert(hm.out.find("[OK]") != std::string::npos);
+    assert(!store.present);
+
+    hm.clear_out();
+    feed_str(master, "sh start\r", t);
+    assert(hm.out.find("startup-config is not present") != std::string::npos);
+
+    std::printf("  [PASS] Slave profile honesty & flash startup-config persistence\n");
+}
+
 } // namespace
 
 int main() {
@@ -402,6 +521,7 @@ int main() {
     test_console_session_lifecycle();
     test_cisco_cli();
     test_cli_diagnostics_and_monitor();
+    test_slave_profile_honesty_and_flash_persistence();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;
 }

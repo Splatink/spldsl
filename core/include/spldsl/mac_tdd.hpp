@@ -128,11 +128,6 @@ public:
     const uint8_t* tx_bits_per_tone() const { return tx_bits_; }
     const uint8_t* rx_bits_per_tone() const { return rx_bits_; }
 
-private:
-    void reset_to_dialing();
-    void accumulate_sounding(const float snr_per_tone_db[kDmtNumTones]);
-    void finalize_rx_bit_loading();
-    bool propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency);
     uint8_t active_snr_margin_db() const {
         return (cfg_.role == NodeRole::Slave) ? peer_snr_margin_db_ : cfg_.snr_margin_db;
     }
@@ -142,6 +137,12 @@ private:
     uint32_t active_tone_mask() const {
         return (cfg_.role == NodeRole::Slave) ? peer_tone_mask_ : cfg_.tone_mask;
     }
+
+private:
+    void reset_to_dialing();
+    void accumulate_sounding(const float snr_per_tone_db[kDmtNumTones]);
+    void finalize_rx_bit_loading();
+    bool propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency);
 
     ModemConfig cfg_;
     uint8_t peer_snr_margin_db_ = 2;

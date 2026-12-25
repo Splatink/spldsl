@@ -34,6 +34,9 @@ public:
     uint32_t last_tx_dur_us() const { return last_tx_dur_us_; }
     uint32_t last_demod_us() const { return last_demod_us_; }
     const ModemConfig& config() const { return mac_.config(); }
+    uint8_t active_snr_margin_db() const { return mac_.active_snr_margin_db(); }
+    uint8_t active_max_mod_bits() const { return mac_.active_max_mod_bits(); }
+    uint32_t active_tone_mask() const { return mac_.active_tone_mask(); }
     void set_config(const ModemConfig& cfg);
     void retrain();
 

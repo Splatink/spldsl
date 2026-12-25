@@ -35,6 +35,7 @@ target_link_libraries(spldsl_core PRIVATE pico_platform)
 
 add_executable(spldsl_pico
     src/main.cpp
+    src/flash_config.cpp
     src/pico_line_hal.cpp
     src/serial_console.cpp
     src/serial_cli.cpp
@@ -57,6 +58,7 @@ target_link_libraries(spldsl_pico
     pico_stdlib
     pico_multicore
     pico_sync
+    hardware_flash
     hardware_pio
     hardware_adc
     hardware_dma
