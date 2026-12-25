@@ -26,6 +26,7 @@ constexpr CmdHelp kExecCmds[] = {
     {"monitor",   "Live real-time ANSI monitor (interface|tones|scope|spectrum|counters)"},
     {"no",        "Negate a command (no terminal monitor)"},
     {"ping",      "Send ARQ echo probes over dsl 0 (ping [1-20])"},
+    {"reboot",    "Reboot the Pico hardware"},
     {"send",      "Send an ARQ text message over dsl 0"},
     {"show",      "Show running system and DSL interface information"},
     {"terminal",  "Set terminal line parameters (terminal [no] monitor)"},
@@ -805,6 +806,15 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         } else {
             write_str("[FAILED]\r\n");
         }
+        return;
+    }
+    if (std::strcmp(cmd, "reboot") == 0) {
+        if (!reboot_fn_) {
+            write_str("% Hardware reboot is not available on this target.\r\n");
+            return;
+        }
+        write_str("Rebooting system...\r\n");
+        reboot_fn_(reboot_user_);
         return;
     }
     if (std::strcmp(cmd, "configure") == 0) {

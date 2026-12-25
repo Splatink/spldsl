@@ -45,6 +45,7 @@ public:
 
     using OutputFn = void (*)(const uint8_t* data, size_t len, void* user);
     using TxPacketFn = bool (*)(const uint8_t* data, size_t len, void* user);
+    using RebootFn = void (*)(void* user);
 
     SerialConsole(const char* default_node_name, NodeRole default_role,
                   OutputFn output_fn, TxPacketFn tx_fn, void* user = nullptr);
@@ -66,6 +67,12 @@ public:
 
     // Attach optional non-volatile storage backend (e.g. Pico flash sector).
     void set_config_store(ConfigStoreOps ops) { store_ops_ = ops; }
+
+    // Attach optional hardware reboot callback (e.g. Pico watchdog_reboot).
+    void set_reboot_handler(RebootFn fn, void* user = nullptr) {
+        reboot_fn_ = fn;
+        reboot_user_ = user;
+    }
 
     // Apply a previously loaded startup-config at boot (before CLI starts).
     void apply_persisted_config(const PersistedConfig& cfg);
@@ -187,6 +194,8 @@ private:
     TxPacketFn tx_fn_ = nullptr;
     void* user_ = nullptr;
     ConfigStoreOps store_ops_ = {};
+    RebootFn reboot_fn_ = nullptr;
+    void* reboot_user_ = nullptr;
     char default_node_name_[kMaxHostname + 1] = {};
     char hostname_[kMaxHostname + 1] = {};
     NodeRole default_role_ = NodeRole::Master;

@@ -511,7 +511,15 @@ void test_slave_profile_honesty_and_flash_persistence() {
     feed_str(master, "sh start\r", t);
     assert(hm.out.find("startup-config is not present") != std::string::npos);
 
-    std::printf("  [PASS] Slave profile honesty & flash startup-config persistence\n");
+    // 3. Hardware reboot command invokes registered callback
+    bool rebooted_flag = false;
+    master.set_reboot_handler([](void* u) { *static_cast<bool*>(u) = true; }, &rebooted_flag);
+    hm.clear_out();
+    feed_str(master, "reboot\r", t);
+    assert(rebooted_flag);
+    assert(hm.out.find("Rebooting system...") != std::string::npos);
+
+    std::printf("  [PASS] Slave profile honesty, flash startup-config & reboot\n");
 }
 
 } // namespace

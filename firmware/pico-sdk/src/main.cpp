@@ -2,6 +2,7 @@
 #include <cstring>
 #include "hardware/gpio.h"
 #include "hardware/sync.h"
+#include "hardware/watchdog.h"
 #include "pico/multicore.h"
 #include "pico/stdio.h"
 #include "pico/stdio_usb.h"
@@ -171,6 +172,15 @@ bool c0_to_c1_tx_cb(const uint8_t* data, size_t len, void* /*user*/) {
     return g_c0_to_c1_tx.push(data, len);
 }
 
+void hardware_reboot_cb(void* /*user*/) {
+    stdio_flush();
+    sleep_ms(50);
+    watchdog_reboot(0, 0, 10);
+    while (true) {
+        tight_loop_contents();
+    }
+}
+
 spldsl::PhyCounters snapshot_phy_counters() {
     spldsl::PhyCounters phy;
     for (size_t i = 1; i < 7; ++i) phy.fail_stages[i] = g_fail_stages[i];
@@ -220,6 +230,7 @@ int main() {
 #endif
         usb_output_cb, c0_to_c1_tx_cb, nullptr);
     console.set_config_store(spldsl::pico::make_flash_config_ops());
+    console.set_reboot_handler(hardware_reboot_cb, nullptr);
     if (has_saved_cfg) {
         console.apply_persisted_config(saved_cfg);
     }

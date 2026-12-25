@@ -59,6 +59,7 @@ target_link_libraries(spldsl_pico
     pico_multicore
     pico_sync
     hardware_flash
+    hardware_watchdog
     hardware_pio
     hardware_adc
     hardware_dma
