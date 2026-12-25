@@ -45,4 +45,31 @@ int main() {
     }
     while (pos < words.size()) CHECK(__builtin_popcount(words[pos++]) == 16);
     CHECK(render({-32768, 32767, 0}, 4) == render({-32768, 32767, 0}, 512));
+
+    // Verify differential 2-pin complementary PDM expansion (every bit-pair is strictly 0b01 or 0b10,
+    // and TX+ matches kPdm32 bit-for-bit across DMA chunk boundaries).
+    size_t total = kWakeChirpSamples + kLeadInSamples + samples.size() + kTailSamples;
+    SigmaDeltaTxState diff_st{samples.data(), samples.size(), 0, total, 4096, 0, 0};
+    std::vector<uint32_t> diff_words(total * kDiffWordsPerSample);
+    size_t off = 0;
+    while (off < diff_words.size()) {
+        size_t n = fill_pdm_chunk_diff(diff_st, diff_words.data() + off, 1024);
+        CHECK(n && n <= 1024 && n % kDiffWordsPerSample == 0);
+        off += n;
+    }
+    CHECK(diff_st.pos == total && !diff_st.e1 && !diff_st.e2);
+    for (size_t i = 0; i < words.size(); ++i) {
+        uint32_t w0 = diff_words[i * 2];
+        uint32_t w1 = diff_words[i * 2 + 1];
+        uint32_t recon_pos = 0;
+        for (uint32_t b = 0; b < 16; ++b) {
+            uint32_t p0 = (w0 >> (2u * b)) & 3u;
+            uint32_t p1 = (w1 >> (2u * b)) & 3u;
+            CHECK(p0 == 1u || p0 == 2u);
+            CHECK(p1 == 1u || p1 == 2u);
+            if (p0 == 1u) recon_pos |= (1u << b);
+            if (p1 == 1u) recon_pos |= (1u << (16u + b));
+        }
+        CHECK(recon_pos == words[i]);
+    }
 }

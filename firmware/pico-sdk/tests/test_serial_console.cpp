@@ -249,12 +249,120 @@ void test_cisco_cli() {
     std::printf("  [PASS] Cisco-like CLI (direct #, real DSL line config, TX+RX speedtest, show, slip)\n");
 }
 
+void test_cli_diagnostics_and_monitor() {
+    Harness h;
+    SerialConsole console("SPLDSL-PICO-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
+    uint64_t t = 1000000;
+    auto snap = make_showtime_stats();
+    auto raw = serialize_stats(snap);
+    PhyCounters phy;
+    console.on_stats_update(snap, raw.data(), raw.size(), phy, t);
+
+    // Enter CLI
+    console.on_rx_byte('\r', t += 1000);
+    assert(console.mode() == SerialConsole::Mode::Cli);
+
+    // `test ?` lists expanded subcommands
+    h.clear_out();
+    feed_str(console, "test ?", t);
+    assert(h.out.find("line") != std::string::npos);
+    assert(h.out.find("tones") != std::string::npos);
+    assert(h.out.find("ping") != std::string::npos);
+    assert(h.out.find("retrain") != std::string::npos);
+    assert(h.out.find("bandwidth") != std::string::npos);
+    console.on_rx_byte(0x15, t += 1000); // Ctrl-U clear line
+
+    // `test line`
+    h.clear_out();
+    feed_str(console, "test line\r", t);
+    assert(h.out.find("Differential Copper Line Qualification Test") != std::string::npos);
+    assert(h.out.find("Result: PASS") != std::string::npos);
+
+    // `test tones`
+    h.clear_out();
+    feed_str(console, "test tones\r", t);
+    assert(h.out.find("DMT Tone Qualification Test") != std::string::npos);
+    assert(h.out.find("Result: PASS") != std::string::npos);
+
+    // `test ping 2` -> 2 ARQ probes with ACKs
+    h.clear_out();
+    h.clear_tx();
+    feed_str(console, "test ping 2\r", t);
+    assert(console.ping_running());
+    assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Text));
+    uint16_t seq1 = static_cast<uint16_t>(h.tx_packets[0][1]) | (static_cast<uint16_t>(h.tx_packets[0][2]) << 8);
+    uint8_t ack1[3] = {static_cast<uint8_t>(BleMsgType::TextAck), static_cast<uint8_t>(seq1 & 0xFF), static_cast<uint8_t>(seq1 >> 8)};
+    console.on_rx_packet(ack1, sizeof(ack1), t += 18000);
+    assert(console.ping_running());
+    assert(h.tx_packets.size() == 2);
+    uint16_t seq2 = static_cast<uint16_t>(h.tx_packets[1][1]) | (static_cast<uint16_t>(h.tx_packets[1][2]) << 8);
+    uint8_t ack2[3] = {static_cast<uint8_t>(BleMsgType::TextAck), static_cast<uint8_t>(seq2 & 0xFF), static_cast<uint8_t>(seq2 >> 8)};
+    console.on_rx_packet(ack2, sizeof(ack2), t += 22000);
+    assert(!console.ping_running());
+    assert(h.out.find("Success rate is 100 percent (2/2)") != std::string::npos);
+
+    // `test retrain` -> transitions Training -> Showtime -> PASS
+    h.clear_out();
+    h.clear_tx();
+    feed_str(console, "test retrain\r", t);
+    assert(console.retrain_test_running());
+    assert(!h.tx_packets.empty() && h.tx_packets.back()[0] == static_cast<uint8_t>(BleMsgType::Config));
+    auto training_snap = snap;
+    training_snap.link_state = LinkState::Training;
+    auto training_raw = serialize_stats(training_snap);
+    console.on_stats_update(training_snap, training_raw.data(), training_raw.size(), phy, t += 300000);
+    assert(console.retrain_test_running());
+    console.on_stats_update(snap, raw.data(), raw.size(), phy, t += 700000);
+    assert(!console.retrain_test_running());
+    assert(h.out.find("%TEST-6-RETRAIN: PASS") != std::string::npos);
+
+    // Live `monitor` command: enters live view, refreshes on stats, switches tabs 1..5, exits on 'q'
+    h.clear_out();
+    feed_str(console, "monitor\r", t);
+    assert(console.monitor_view() == SerialConsole::MonitorView::Interface);
+    assert(h.out.find("SPLDSL Live Monitor [interface]") != std::string::npos);
+    assert(h.out.find("dsl 0 is up") != std::string::npos);
+
+    // Switch to tones (2), scope (3), spectrum (4), counters (5)
+    h.clear_out();
+    console.on_rx_byte('2', t += 10000);
+    assert(console.monitor_view() == SerialConsole::MonitorView::Tones);
+    assert(h.out.find("SPLDSL Live Monitor [tones]") != std::string::npos);
+
+    h.clear_out();
+    console.on_rx_byte('5', t += 10000);
+    assert(console.monitor_view() == SerialConsole::MonitorView::Counters);
+    assert(h.out.find("MAC / PHY Counters:") != std::string::npos);
+
+    // Stats update triggers live refresh
+    h.clear_out();
+    console.on_stats_update(snap, raw.data(), raw.size(), phy, t += 250000);
+    assert(h.out.find("SPLDSL Live Monitor [counters]") != std::string::npos);
+
+    // Quit monitor with 'q'
+    h.clear_out();
+    console.on_rx_byte('q', t += 10000);
+    assert(console.monitor_view() == SerialConsole::MonitorView::None);
+    assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
+
+    // SLIP frame while in monitor cleanly exits monitor and returns to SLIP mode
+    feed_str(console, "monitor scope\r", t);
+    assert(console.monitor_view() == SerialConsole::MonitorView::Scope);
+    const uint8_t slip_tx[] = {0xC0, 0x03, 0x04, 0x01, 0x00, 0xC0};
+    for (uint8_t b : slip_tx) console.on_rx_byte(b, t += 1000);
+    assert(console.monitor_view() == SerialConsole::MonitorView::None);
+    assert(console.mode() == SerialConsole::Mode::Slip);
+
+    std::printf("  [PASS] Expanded test subcommands (line/tones/ping/retrain) & live monitor\n");
+}
+
 } // namespace
 
 int main() {
     std::printf("Running test_serial_console...\n");
     test_slip_coexistence();
     test_cisco_cli();
+    test_cli_diagnostics_and_monitor();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;
 }

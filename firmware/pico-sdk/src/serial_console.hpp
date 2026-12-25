@@ -38,6 +38,15 @@ public:
         ConfigIf = 2,   // hostname(config-if)#
     };
 
+    enum class MonitorView : uint8_t {
+        None = 0,
+        Interface = 1,
+        Tones = 2,
+        Scope = 3,
+        Spectrum = 4,
+        Counters = 5,
+    };
+
     using OutputFn = void (*)(const uint8_t* data, size_t len, void* user);
     using TxPacketFn = bool (*)(const uint8_t* data, size_t len, void* user);
 
@@ -67,6 +76,9 @@ public:
     // Inspection accessors.
     Mode mode() const { return mode_; }
     CliMode cli_mode() const { return cli_mode_; }
+    MonitorView monitor_view() const { return monitor_view_; }
+    bool ping_running() const { return ping_active_; }
+    bool retrain_test_running() const { return retrain_test_active_; }
     const ModemConfig& dsl_config() const { return dsl_cfg_; }
     const char* hostname() const { return hostname_; }
     bool speedtest_running() const { return st_running_; }
@@ -147,6 +159,15 @@ private:
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, bool iface_mode);
     void cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us);
+    void cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us);
+    void cli_execute_monitor(const char* const* toks, size_t ntoks, uint64_t now_us);
+    void cli_enter_monitor(MonitorView view, uint64_t now_us);
+    void cli_exit_monitor(bool print_prompt);
+    void cli_render_monitor(uint64_t now_us);
+    void cli_handle_monitor_key(int key, uint64_t now_us);
+    void cli_start_ping(uint8_t count, uint64_t now_us);
+    void cli_send_next_ping(uint64_t now_us);
+    void cli_finish_ping(uint64_t now_us, bool aborted);
     void cli_handle_question(uint64_t now_us);
     void cli_handle_tab();
     void cli_push_history(const char* line);
@@ -225,6 +246,7 @@ private:
 
     // CLI state
     CliMode cli_mode_ = CliMode::Exec;
+    MonitorView monitor_view_ = MonitorView::None;
     bool cli_term_monitor_ = true;
     char cli_line_[kMaxCliLine + 1] = {};
     size_t cli_len_ = 0;
@@ -233,6 +255,22 @@ private:
     size_t cli_hist_count_ = 0;
     size_t cli_hist_head_ = 0;
     int cli_hist_pos_ = -1;
+
+    // Active `test ping` state
+    bool ping_active_ = false;
+    uint8_t ping_total_ = 0;
+    uint8_t ping_sent_ = 0;
+    uint8_t ping_ok_ = 0;
+    uint16_t ping_seq_ = 0;
+    uint64_t ping_sent_us_ = 0;
+    uint32_t ping_rtt_min_ms_ = 0;
+    uint32_t ping_rtt_max_ms_ = 0;
+    uint32_t ping_rtt_sum_ms_ = 0;
+
+    // Active `test retrain` state
+    bool retrain_test_active_ = false;
+    bool retrain_saw_non_showtime_ = false;
+    uint64_t retrain_start_us_ = 0;
 };
 
 } // namespace spldsl

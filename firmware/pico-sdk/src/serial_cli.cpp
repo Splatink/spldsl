@@ -22,6 +22,7 @@ constexpr CmdHelp kExecCmds[] = {
     {"configure", "Enter global configuration mode (configure terminal)"},
     {"exit",      "Exit CLI and return to binary SLIP mode"},
     {"help",      "Description of the interactive help system"},
+    {"monitor",   "Live real-time ANSI monitor (interface|tones|scope|spectrum|counters)"},
     {"no",        "Negate a command (no terminal monitor)"},
     {"retrain",   "Force DMT channel sounding and bit-loading retrain"},
     {"send",      "Send an ARQ text message over the copper line"},
@@ -29,7 +30,7 @@ constexpr CmdHelp kExecCmds[] = {
     {"slip",      "Return to binary SLIP mode (Web Serial)"},
     {"speedtest", "Start or stop Pico-to-Pico wire bandwidth test"},
     {"terminal",  "Set terminal line parameters (terminal monitor)"},
-    {"test",      "Run wire diagnostic tests (test bandwidth)"},
+    {"test",      "Run wire diagnostic tests (line|tones|ping|retrain|bandwidth)"},
 };
 
 constexpr CmdHelp kConfigCmds[] = {
@@ -88,6 +89,23 @@ constexpr CmdHelp kClearSubCmds[] = {
     {"dsl",      "Retrain DSL line (clear dsl line)"},
     {"logging",  "Clear session event log"},
     {"messages", "Clear ARQ message history"},
+};
+
+constexpr CmdHelp kTestSubCmds[] = {
+    {"bandwidth", "Start or stop 12 s bidirectional wire bandwidth test"},
+    {"line",      "Run differential copper-line electrical & SNR qualification check"},
+    {"ping",      "Send ARQ echo probes over the copper line (test ping [1-20])"},
+    {"retrain",   "Trigger and time a full DMT channel-sounding retrain to Showtime"},
+    {"tones",     "Qualify per-tone SNR margin and active DMT carrier loading"},
+};
+
+constexpr CmdHelp kMonitorSubCmds[] = {
+    {"counters",  "Live MAC/PHY frame, CRC, FEC, stall and timing counters"},
+    {"dsl",       "Live DMT view (monitor dsl [tones|scope|spectrum])"},
+    {"interface", "Live interface dsl 0 physical, modulation & transport monitor"},
+    {"scope",     "Live wire voltage capture waveform (64 samples)"},
+    {"spectrum",  "Live 32-bin baseband frequency spectrum"},
+    {"tones",     "Live per-tone SNR (dB) and bit-loading bar chart"},
 };
 
 bool iequals(const char* a, const char* b) {
@@ -246,6 +264,11 @@ void SerialConsole::handle_cli_byte(uint8_t b, uint64_t now_us) {
 }
 
 void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
+    if (monitor_view_ != MonitorView::None) {
+        cli_handle_monitor_key(key, now_us);
+        return;
+    }
+
     if (key == '?') {
         bool in_send = iprefix("send ", cli_line_);
         if (!in_send) {
@@ -278,7 +301,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
             cli_push_history(s);
             cli_execute_line(s, now_us);
         }
-        if (mode_ == Mode::Cli) {
+        if (mode_ == Mode::Cli && monitor_view_ == MonitorView::None && !ping_active_) {
             cli_print_prompt();
         }
         return;
@@ -286,6 +309,13 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
 
     if (key == 0x03) { // Ctrl-C
         write_str("^C\r\n");
+        if (ping_active_) {
+            cli_finish_ping(now_us, true);
+        }
+        if (retrain_test_active_) {
+            retrain_test_active_ = false;
+            write_str("Retrain test aborted.\r\n");
+        }
         if (st_running_) {
             action_speedtest(false, now_us);
             write_str("Stopping active bandwidth test...\r\n");
@@ -468,6 +498,20 @@ void SerialConsole::cli_handle_question(uint64_t /*now_us*/) {
         list = kClearSubCmds;
         count = sizeof(kClearSubCmds) / sizeof(kClearSubCmds[0]);
         prefix = (n == 2 && !trailing_space) ? toks[1] : "";
+    } else if (cli_mode_ == CliMode::Exec && iprefix(toks[0], "test")) {
+        list = kTestSubCmds;
+        count = sizeof(kTestSubCmds) / sizeof(kTestSubCmds[0]);
+        prefix = (n == 2 && !trailing_space) ? toks[1] : "";
+    } else if (cli_mode_ == CliMode::Exec && iprefix(toks[0], "monitor")) {
+        if (n == 1 || (n == 2 && !trailing_space)) {
+            list = kMonitorSubCmds;
+            count = sizeof(kMonitorSubCmds) / sizeof(kMonitorSubCmds[0]);
+            prefix = (n == 2) ? toks[1] : "";
+        } else if (n >= 2 && iprefix(toks[1], "dsl")) {
+            list = kShowDslSubCmds;
+            count = sizeof(kShowDslSubCmds) / sizeof(kShowDslSubCmds[0]);
+            prefix = (!trailing_space && n >= 3) ? toks[2] : "";
+        }
     } else if (cli_mode_ == CliMode::ConfigIf && iprefix(toks[0], "dsl")) {
         list = kDslSubCmds;
         count = sizeof(kDslSubCmds) / sizeof(kDslSubCmds[0]);
@@ -518,6 +562,15 @@ void SerialConsole::cli_handle_tab() {
     } else if (n == 2 && cli_mode_ == CliMode::Exec && iprefix(toks[0], "clear")) {
         list = kClearSubCmds;
         count = sizeof(kClearSubCmds) / sizeof(kClearSubCmds[0]);
+    } else if (n == 2 && cli_mode_ == CliMode::Exec && iprefix(toks[0], "test")) {
+        list = kTestSubCmds;
+        count = sizeof(kTestSubCmds) / sizeof(kTestSubCmds[0]);
+    } else if (n == 2 && cli_mode_ == CliMode::Exec && iprefix(toks[0], "monitor")) {
+        list = kMonitorSubCmds;
+        count = sizeof(kMonitorSubCmds) / sizeof(kMonitorSubCmds[0]);
+    } else if (n == 3 && cli_mode_ == CliMode::Exec && iprefix(toks[0], "monitor") && iprefix(toks[1], "dsl")) {
+        list = kShowDslSubCmds;
+        count = sizeof(kShowDslSubCmds) / sizeof(kShowDslSubCmds[0]);
     } else if (n == 2 && cli_mode_ == CliMode::ConfigIf && iprefix(toks[0], "dsl")) {
         list = kDslSubCmds;
         count = sizeof(kDslSubCmds) / sizeof(kDslSubCmds[0]);
@@ -647,21 +700,13 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         }
         return;
     }
-    if (std::strcmp(cmd, "speedtest") == 0 || std::strcmp(cmd, "test") == 0) {
-        size_t arg_idx = 1;
-        if (std::strcmp(cmd, "test") == 0) {
-            if (ntoks < 2 || !iprefix(toks[1], "bandwidth")) {
-                write_str("% Usage: test bandwidth [start|stop]\r\n");
-                return;
-            }
-            arg_idx = 2;
-        }
+    if (std::strcmp(cmd, "speedtest") == 0) {
         bool start = !st_running_;
-        if (ntoks > arg_idx) {
-            if (iprefix(toks[arg_idx], "start")) start = true;
-            else if (iprefix(toks[arg_idx], "stop")) start = false;
+        if (ntoks > 1) {
+            if (iprefix(toks[1], "start")) start = true;
+            else if (iprefix(toks[1], "stop")) start = false;
             else {
-                write_fmt("%% Invalid argument '%s'. Use start or stop.\r\n", toks[arg_idx]);
+                write_fmt("%% Invalid argument '%s'. Use start or stop.\r\n", toks[1]);
                 return;
             }
         }
@@ -671,6 +716,14 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         } else {
             write_str("% Cannot start bandwidth test (link must be in Showtime).\r\n");
         }
+        return;
+    }
+    if (std::strcmp(cmd, "test") == 0) {
+        cli_execute_test(toks + 1, ntoks - 1, now_us);
+        return;
+    }
+    if (std::strcmp(cmd, "monitor") == 0) {
+        cli_execute_monitor(toks + 1, ntoks - 1, now_us);
         return;
     }
     if (std::strcmp(cmd, "clear") == 0) {
@@ -1326,6 +1379,401 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   cli_term_monitor_ ? "" : "no ");
         return;
     }
+}
+
+void SerialConsole::cli_start_ping(uint8_t count, uint64_t now_us) {
+    ping_active_ = true;
+    ping_total_ = count;
+    ping_sent_ = 0;
+    ping_ok_ = 0;
+    ping_rtt_min_ms_ = 0;
+    ping_rtt_max_ms_ = 0;
+    ping_rtt_sum_ms_ = 0;
+    write_fmt("Sending %u ARQ echo probes over dsl 0 (timeout 2000 ms, Ctrl-C to abort):\r\n",
+              static_cast<unsigned>(count));
+    cli_send_next_ping(now_us);
+}
+
+void SerialConsole::cli_send_next_ping(uint64_t now_us) {
+    ++ping_sent_;
+    uint16_t seq = next_text_seq_;
+    next_text_seq_ = static_cast<uint16_t>((next_text_seq_ + 1u) & kChatSeqMask);
+    ping_seq_ = seq;
+    ping_sent_us_ = now_us;
+
+    char payload[24];
+    int plen = std::snprintf(payload, sizeof(payload), "PING %u/%u",
+                             static_cast<unsigned>(ping_sent_),
+                             static_cast<unsigned>(ping_total_));
+    if (plen < 0) plen = 0;
+    uint8_t pkt[3 + 24];
+    pkt[0] = static_cast<uint8_t>(BleMsgType::Text);
+    pkt[1] = static_cast<uint8_t>(seq & 0xFFu);
+    pkt[2] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+    std::memcpy(pkt + 3, payload, static_cast<size_t>(plen));
+    if (!tx_fn_ || !tx_fn_(pkt, 3u + static_cast<size_t>(plen), user_)) {
+        write_fmt("  . seq=%u/%u tx-queue-full\r\n",
+                  static_cast<unsigned>(ping_sent_),
+                  static_cast<unsigned>(ping_total_));
+    }
+}
+
+void SerialConsole::cli_finish_ping(uint64_t now_us, bool aborted) {
+    ping_active_ = false;
+    uint8_t sent = ping_sent_ > 0 ? ping_sent_ : 1;
+    uint32_t pct = (static_cast<uint32_t>(ping_ok_) * 100u) / static_cast<uint32_t>(sent);
+    if (ping_ok_ > 0) {
+        uint32_t avg = ping_rtt_sum_ms_ / ping_ok_;
+        write_fmt("Success rate is %lu percent (%u/%u), round-trip min/avg/max = %lu/%lu/%lu ms%s\r\n",
+                  static_cast<unsigned long>(pct),
+                  static_cast<unsigned>(ping_ok_), static_cast<unsigned>(ping_sent_),
+                  static_cast<unsigned long>(ping_rtt_min_ms_),
+                  static_cast<unsigned long>(avg),
+                  static_cast<unsigned long>(ping_rtt_max_ms_),
+                  aborted ? " (aborted)" : "");
+        add_log(now_us, "Ping test %u/%u (avg %lu ms)",
+                static_cast<unsigned>(ping_ok_), static_cast<unsigned>(ping_sent_),
+                static_cast<unsigned long>(avg));
+    } else {
+        write_fmt("Success rate is 0 percent (0/%u)%s\r\n",
+                  static_cast<unsigned>(ping_sent_),
+                  aborted ? " (aborted)" : "");
+        add_log(now_us, "Ping test 0/%u (failed)", static_cast<unsigned>(ping_sent_));
+    }
+    if (!aborted && mode_ == Mode::Cli && monitor_view_ == MonitorView::None) {
+        cli_print_prompt();
+    }
+}
+
+void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us) {
+    if (ntoks == 0) {
+        write_str("% Incomplete command. Use 'test ?' (line | tones | ping | retrain | bandwidth).\r\n");
+        return;
+    }
+    int m = match_cmd(toks[0], kTestSubCmds, sizeof(kTestSubCmds) / sizeof(kTestSubCmds[0]));
+    if (m == -2) {
+        write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
+        return;
+    }
+    if (m < 0) {
+        write_fmt("%% Invalid input detected at '%s'. Use 'test ?'.\r\n", toks[0]);
+        return;
+    }
+
+    const char* sub = kTestSubCmds[m].name;
+    const bool linked = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
+    const StatsSnapshot& s = smooth_stats_;
+
+    if (std::strcmp(sub, "bandwidth") == 0) {
+        bool start = !st_running_;
+        if (ntoks >= 2) {
+            if (iprefix(toks[1], "start")) start = true;
+            else if (iprefix(toks[1], "stop")) start = false;
+            else {
+                write_fmt("%% Invalid argument '%s'. Use start or stop.\r\n", toks[1]);
+                return;
+            }
+        }
+        if (action_speedtest(start, now_us)) {
+            write_str(start ? "Bandwidth test started (6 s TX + 6 s RX; 'show speedtest' or Ctrl-C to stop).\r\n"
+                            : "Bandwidth test stop requested.\r\n");
+        } else {
+            write_str("% Cannot start bandwidth test (link must be in Showtime).\r\n");
+        }
+        return;
+    }
+
+    if (std::strcmp(sub, "ping") == 0) {
+        if (!linked || st_running_) {
+            write_str("% Cannot run ping test (link must be in Showtime and speedtest idle).\r\n");
+            return;
+        }
+        if (ping_active_) {
+            write_str("% Ping test already in progress (Ctrl-C to abort).\r\n");
+            return;
+        }
+        int count = 4;
+        if (ntoks >= 2) {
+            count = std::atoi(toks[1]);
+            if (count < 1 || count > 20) {
+                write_str("% Ping count must be between 1 and 20.\r\n");
+                return;
+            }
+        }
+        cli_start_ping(static_cast<uint8_t>(count), now_us);
+        return;
+    }
+
+    if (std::strcmp(sub, "retrain") == 0) {
+        if (!dsl_cfg_.admin_up) {
+            write_str("% Interface dsl 0 is administratively down.\r\n");
+            return;
+        }
+        if (st_running_) {
+            write_str("% Cannot run retrain test while bandwidth test is active.\r\n");
+            return;
+        }
+        if (action_retrain(now_us)) {
+            retrain_test_active_ = true;
+            retrain_saw_non_showtime_ = !linked;
+            retrain_start_us_ = now_us;
+            write_str("Retrain test started (waiting up to 15 s for Showtime; Ctrl-C to abort)...\r\n");
+        } else {
+            write_str("% Failed to initiate retrain.\r\n");
+        }
+        return;
+    }
+
+    if (std::strcmp(sub, "line") == 0) {
+        if (!has_stats_) {
+            write_str("Line Qualification Test: FAIL (no telemetry received yet)\r\n");
+            return;
+        }
+        int fails = 0;
+        int warns = 0;
+        auto check = [&](const char* name, const char* val, const char* st) {
+            if (std::strcmp(st, "FAIL") == 0) ++fails;
+            else if (std::strcmp(st, "WARN") == 0) ++warns;
+            write_fmt("  %-20s %-18s [%s]\r\n", name, val, st);
+        };
+
+        char v[32];
+        write_str("Differential Copper Line Qualification Test (dsl 0):\r\n");
+        check("Link state", link_state_name(raw_stats_.link_state), linked ? "PASS" : "FAIL");
+
+        char num[16];
+        fmt1(num, sizeof(num), s.signal_vpp_mv);
+        std::snprintf(v, sizeof(v), "%s mV", num);
+        check("Diff peak-to-peak", v,
+              s.signal_vpp_mv >= 600.0f ? "PASS" : (s.signal_vpp_mv >= 250.0f ? "WARN" : "FAIL"));
+
+        fmt1(num, sizeof(num), s.dc_offset_mv);
+        std::snprintf(v, sizeof(v), "%s mV", num);
+        float bias_err = std::fabs(s.dc_offset_mv - 1650.0f);
+        check("Diff DC balance", v, bias_err <= 150.0f ? "PASS" : (bias_err <= 350.0f ? "WARN" : "FAIL"));
+
+        fmt1(num, sizeof(num), s.snr_db);
+        std::snprintf(v, sizeof(v), "%s dB", num);
+        check("Line SNR", v, s.snr_db >= 14.0f ? "PASS" : (s.snr_db >= 8.0f ? "WARN" : "FAIL"));
+
+        fmt1(num, sizeof(num), s.attenuation_db);
+        std::snprintf(v, sizeof(v), "%s dB", num);
+        check("Est. attenuation", v, s.attenuation_db <= 18.0f ? "PASS" : (s.attenuation_db <= 28.0f ? "WARN" : "FAIL"));
+
+        fmt1(num, sizeof(num), s.noise_floor_db);
+        std::snprintf(v, sizeof(v), "%s dBFS", num);
+        check("Quiet noise floor", v, s.noise_floor_db <= -42.0f ? "PASS" : (s.noise_floor_db <= -32.0f ? "WARN" : "FAIL"));
+
+        fmt1(num, sizeof(num), s.clock_drift_ppm);
+        std::snprintf(v, sizeof(v), "%s ppm", num);
+        check("Clock drift", v, std::fabs(s.clock_drift_ppm) <= 40.0f ? "PASS" : (std::fabs(s.clock_drift_ppm) <= 100.0f ? "WARN" : "FAIL"));
+
+        std::snprintf(v, sizeof(v), "%u / 26", static_cast<unsigned>(raw_stats_.active_tones));
+        check("Active data tones", v, raw_stats_.active_tones >= 16 ? "PASS" : (raw_stats_.active_tones >= 8 ? "WARN" : "FAIL"));
+
+        uint32_t rx_f = raw_stats_.rx_frames_total - counter_base_rx_;
+        uint32_t crc_e = raw_stats_.crc_errors_total - counter_base_crc_;
+        uint32_t att = rx_f + crc_e;
+        float err_pct = att > 0 ? (100.0f * static_cast<float>(crc_e) / static_cast<float>(att)) : 0.0f;
+        fmt2(num, sizeof(num), err_pct);
+        std::snprintf(v, sizeof(v), "%s%% (%lu/%lu)", num, static_cast<unsigned long>(crc_e), static_cast<unsigned long>(att));
+        check("RX error rate", v, err_pct <= 1.0f ? "PASS" : (err_pct <= 5.0f ? "WARN" : "FAIL"));
+
+        std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.tx_stalls));
+        check("TX DMA stalls", v, phy_.tx_stalls == 0 ? "PASS" : "WARN");
+
+        const char* verdict = (fails > 0) ? "FAIL" : (warns > 0 ? "WARN" : "PASS");
+        write_fmt("Result: %s (%d fail, %d warn)\r\n", verdict, fails, warns);
+        add_log(now_us, "Line test: %s (%dF/%dW)", verdict, fails, warns);
+        return;
+    }
+
+    if (std::strcmp(sub, "tones") == 0) {
+        if (!has_stats_) {
+            write_str("DMT Tone Qualification Test: FAIL (no telemetry received yet)\r\n");
+            return;
+        }
+        size_t allowed = 0, loaded = 0, zero_bit = 0;
+        float min_snr = 999.0f, max_snr = -999.0f, sum_snr = 0.0f;
+        size_t min_tone = 0, max_tone = 0;
+        uint32_t total_bits = 0;
+
+        for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+            if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
+            if (((dsl_cfg_.tone_mask >> k) & 1u) == 0u) continue;
+            ++allowed;
+            float db = static_cast<float>(s.snr_per_tone[k]) * 0.25f;
+            uint8_t bits = raw_stats_.bits_per_tone[k];
+            sum_snr += db;
+            if (db < min_snr) { min_snr = db; min_tone = k; }
+            if (db > max_snr) { max_snr = db; max_tone = k; }
+            if (bits > 0) {
+                ++loaded;
+                total_bits += bits;
+            } else {
+                ++zero_bit;
+            }
+        }
+
+        float avg_snr = allowed > 0 ? (sum_snr / static_cast<float>(allowed)) : 0.0f;
+        char min_s[16], avg_s[16], max_s[16], rate_s[16];
+        fmt1(min_s, sizeof(min_s), allowed > 0 ? min_snr : 0.0f);
+        fmt1(avg_s, sizeof(avg_s), avg_snr);
+        fmt1(max_s, sizeof(max_s), allowed > 0 ? max_snr : 0.0f);
+        fmt1(rate_s, sizeof(rate_s), static_cast<float>(dmt_raw_bitrate(raw_stats_.bits_per_tone)) / 1000.0f);
+
+        const char* verdict = (!linked || loaded < 8) ? "FAIL"
+                            : (zero_bit > 4 || min_snr < 8.0f) ? "WARN" : "PASS";
+        write_fmt("DMT Tone Qualification Test (margin target %u dB, cap %s):\r\n"
+                  "  Allowed / Loaded : %u / %u data tones (%u unloaded)\r\n"
+                  "  SNR min/avg/max  : %s dB (T%u) / %s dB / %s dB (T%u)\r\n"
+                  "  Bits per symbol  : %lu bits (%s kbps nominal raw)\r\n"
+                  "Result: %s\r\n",
+                  static_cast<unsigned>(dsl_cfg_.snr_margin_db),
+                  modulation_name(dsl_cfg_.max_mod_bits),
+                  static_cast<unsigned>(allowed), static_cast<unsigned>(loaded), static_cast<unsigned>(zero_bit),
+                  min_s, static_cast<unsigned>(min_tone), avg_s, max_s, static_cast<unsigned>(max_tone),
+                  static_cast<unsigned long>(total_bits), rate_s, verdict);
+        add_log(now_us, "Tone test: %s (%u/%u loaded)", verdict,
+                static_cast<unsigned>(loaded), static_cast<unsigned>(allowed));
+        return;
+    }
+}
+
+void SerialConsole::cli_execute_monitor(const char* const* toks, size_t ntoks, uint64_t now_us) {
+    MonitorView view = MonitorView::Interface;
+    if (ntoks >= 1) {
+        int m = match_cmd(toks[0], kMonitorSubCmds, sizeof(kMonitorSubCmds) / sizeof(kMonitorSubCmds[0]));
+        if (m == -2) {
+            write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
+            return;
+        }
+        if (m < 0) {
+            write_fmt("%% Invalid input detected at '%s'. Use 'monitor ?'.\r\n", toks[0]);
+            return;
+        }
+        const char* sub = kMonitorSubCmds[m].name;
+        if (std::strcmp(sub, "interface") == 0) view = MonitorView::Interface;
+        else if (std::strcmp(sub, "tones") == 0) view = MonitorView::Tones;
+        else if (std::strcmp(sub, "scope") == 0) view = MonitorView::Scope;
+        else if (std::strcmp(sub, "spectrum") == 0) view = MonitorView::Spectrum;
+        else if (std::strcmp(sub, "counters") == 0) view = MonitorView::Counters;
+        else if (std::strcmp(sub, "dsl") == 0) {
+            view = MonitorView::Tones;
+            if (ntoks >= 2) {
+                int dm = match_cmd(toks[1], kShowDslSubCmds, sizeof(kShowDslSubCmds) / sizeof(kShowDslSubCmds[0]));
+                if (dm < 0) {
+                    write_fmt("%% %s: \"%s\"\r\n", dm == -2 ? "Ambiguous command" : "Invalid input", toks[1]);
+                    return;
+                }
+                const char* dsub = kShowDslSubCmds[dm].name;
+                if (std::strcmp(dsub, "tones") == 0) view = MonitorView::Tones;
+                else if (std::strcmp(dsub, "scope") == 0) view = MonitorView::Scope;
+                else if (std::strcmp(dsub, "spectrum") == 0) view = MonitorView::Spectrum;
+            }
+        }
+    }
+    cli_enter_monitor(view, now_us);
+}
+
+void SerialConsole::cli_enter_monitor(MonitorView view, uint64_t now_us) {
+    monitor_view_ = view;
+    write_str("\x1b[?25l\x1b[2J\x1b[H");
+    cli_render_monitor(now_us);
+}
+
+void SerialConsole::cli_exit_monitor(bool print_prompt) {
+    if (monitor_view_ == MonitorView::None) return;
+    monitor_view_ = MonitorView::None;
+    write_str("\x1b[?25h\r\n");
+    if (print_prompt && mode_ == Mode::Cli) {
+        cli_print_prompt();
+    }
+}
+
+void SerialConsole::cli_handle_monitor_key(int key, uint64_t now_us) {
+    switch (key) {
+        case 'q':
+        case 'Q':
+        case 0x03: // Ctrl-C
+        case kKeyEsc:
+            cli_exit_monitor(true);
+            return;
+        case '1':
+            monitor_view_ = MonitorView::Interface;
+            write_str("\x1b[2J");
+            cli_render_monitor(now_us);
+            return;
+        case '2':
+            monitor_view_ = MonitorView::Tones;
+            write_str("\x1b[2J");
+            cli_render_monitor(now_us);
+            return;
+        case '3':
+            monitor_view_ = MonitorView::Scope;
+            write_str("\x1b[2J");
+            cli_render_monitor(now_us);
+            return;
+        case '4':
+            monitor_view_ = MonitorView::Spectrum;
+            write_str("\x1b[2J");
+            cli_render_monitor(now_us);
+            return;
+        case '5':
+            monitor_view_ = MonitorView::Counters;
+            write_str("\x1b[2J");
+            cli_render_monitor(now_us);
+            return;
+        case 'r':
+        case 'R':
+            action_retrain(now_us);
+            cli_render_monitor(now_us);
+            return;
+        case 'c':
+        case 'C':
+            counter_base_tx_ = raw_stats_.tx_frames_total;
+            counter_base_rx_ = raw_stats_.rx_frames_total;
+            counter_base_crc_ = raw_stats_.crc_errors_total;
+            counter_base_fec_ = raw_stats_.fec_corrected_total;
+            add_log(now_us, "Counters cleared");
+            cli_render_monitor(now_us);
+            return;
+        default:
+            return;
+    }
+}
+
+void SerialConsole::cli_render_monitor(uint64_t now_us) {
+    const char* view_name = "interface";
+    switch (monitor_view_) {
+        case MonitorView::Interface: view_name = "interface"; break;
+        case MonitorView::Tones:     view_name = "tones"; break;
+        case MonitorView::Scope:     view_name = "scope"; break;
+        case MonitorView::Spectrum:  view_name = "spectrum"; break;
+        case MonitorView::Counters:  view_name = "counters"; break;
+        default: return;
+    }
+
+    char up[16];
+    format_uptime(static_cast<uint32_t>((now_us - boot_us_) / 1000000ULL), up, sizeof(up));
+    write_fmt("\x1b[H\x1b[1mSPLDSL Live Monitor [%s] — %s (%s)  Uptime %s\x1b[0m\x1b[K\r\n"
+              "------------------------------------------------------------------------\x1b[K\r\n",
+              view_name, hostname_, role_name(dsl_cfg_.role), up);
+
+    const char* show_args[2] = {};
+    size_t n_args = 1;
+    switch (monitor_view_) {
+        case MonitorView::Interface: show_args[0] = "interface"; break;
+        case MonitorView::Tones:     show_args[0] = "dsl"; show_args[1] = "tones"; n_args = 2; break;
+        case MonitorView::Scope:     show_args[0] = "dsl"; show_args[1] = "scope"; n_args = 2; break;
+        case MonitorView::Spectrum:  show_args[0] = "dsl"; show_args[1] = "spectrum"; n_args = 2; break;
+        case MonitorView::Counters:  show_args[0] = "counters"; break;
+        default: break;
+    }
+    cli_execute_show(show_args, n_args, now_us);
+
+    write_str("\x1b[K\r\n------------------------------------------------------------------------\x1b[K\r\n"
+              "[1:int 2:tones 3:scope 4:spec 5:cnt | r:retrain c:clear | q/Ctrl-C:quit]\x1b[K\x1b[J");
 }
 
 } // namespace spldsl

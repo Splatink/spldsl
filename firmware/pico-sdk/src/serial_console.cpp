@@ -354,6 +354,29 @@ void SerialConsole::on_rx_byte(uint8_t b, uint64_t now_us) {
         return;
     }
 
+    if (mode_ == Mode::Cli) {
+        if (ping_active_ && now_us >= ping_sent_us_ + 2000000ULL) {
+            if (monitor_view_ == MonitorView::None) {
+                write_fmt("  . seq=%u/%u timeout\r\n",
+                          static_cast<unsigned>(ping_sent_),
+                          static_cast<unsigned>(ping_total_));
+            }
+            if (ping_sent_ >= ping_total_) {
+                cli_finish_ping(now_us, false);
+            } else {
+                cli_send_next_ping(now_us);
+            }
+        }
+        if (retrain_test_active_ && now_us >= retrain_start_us_ + 15000000ULL) {
+            retrain_test_active_ = false;
+            add_log(now_us, "Retrain test FAIL (timeout)");
+            if (monitor_view_ == MonitorView::None) {
+                cli_async_notify("%%TEST-4-RETRAIN: FAIL (did not reach Showtime within 15 s; state=%s)",
+                                 link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle));
+            }
+        }
+    }
+
     if (mode_ == Mode::Slip) {
         // Auto-switch from SLIP to CLI on interactive terminal keypress (Enter, Ctrl-L, ESC, ?, printable ASCII).
         if (b == '\r' || b == '\n' || b == 0x0C || b == 0x1B || (b >= 0x20 && b <= 0x7E)) {
@@ -374,6 +397,9 @@ void SerialConsole::on_usb_disconnected() {
     slip_in_frame_ = false;
     slip_in_esc_ = false;
     esc_state_ = 0;
+    monitor_view_ = MonitorView::None;
+    ping_active_ = false;
+    retrain_test_active_ = false;
     mode_ = Mode::Slip;
 }
 
@@ -396,10 +422,33 @@ void SerialConsole::on_stats_update(const StatsSnapshot& snap, const uint8_t* ra
             st_latest_.state = SpeedTestState::LinkLost;
         }
         add_log(now_us, "Link -> %s", link_state_name(snap.link_state));
-        if (mode_ == Mode::Cli && cli_term_monitor_) {
+        if (mode_ == Mode::Cli && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
             cli_async_notify("%%DSL-5-LINK: Interface dsl 0 changed state to %s",
                              link_state_name(snap.link_state));
         }
+    }
+
+    if (retrain_test_active_) {
+        if (snap.link_state != LinkState::Showtime) {
+            retrain_saw_non_showtime_ = true;
+        } else if (retrain_saw_non_showtime_ || (now_us >= retrain_start_us_ + 500000ULL)) {
+            retrain_test_active_ = false;
+            uint32_t elapsed_ms = static_cast<uint32_t>((now_us - retrain_start_us_) / 1000ULL);
+            char tx_k[16], rx_k[16], snr_s[16];
+            format_fixed1(tx_k, sizeof(tx_k), static_cast<float>(snap.tx_bitrate_bps) / 1000.0f);
+            format_fixed1(rx_k, sizeof(rx_k), static_cast<float>(snap.rx_bitrate_bps) / 1000.0f);
+            format_fixed1(snr_s, sizeof(snr_s), snap.snr_db);
+            add_log(now_us, "Retrain test PASS (%lu ms)", static_cast<unsigned long>(elapsed_ms));
+            if (mode_ == Mode::Cli && monitor_view_ == MonitorView::None) {
+                cli_async_notify("%%TEST-6-RETRAIN: PASS in %lu ms (Showtime, %u tones, TX %s / RX %s kbps, SNR %s dB)",
+                                 static_cast<unsigned long>(elapsed_ms),
+                                 static_cast<unsigned>(snap.active_tones), tx_k, rx_k, snr_s);
+            }
+        }
+    }
+
+    if (mode_ == Mode::Cli && monitor_view_ != MonitorView::None) {
+        cli_render_monitor(now_us);
     }
 
     if (mode_ == Mode::Slip && raw && raw_len > 0) {
@@ -410,6 +459,29 @@ void SerialConsole::on_stats_update(const StatsSnapshot& snap, const uint8_t* ra
 void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_us) {
     if (boot_us_ == 0) boot_us_ = now_us;
     if (!data || len < 2) return;
+
+    if (mode_ == Mode::Cli) {
+        if (ping_active_ && now_us >= ping_sent_us_ + 2000000ULL) {
+            if (monitor_view_ == MonitorView::None) {
+                write_fmt("  . seq=%u/%u timeout\r\n",
+                          static_cast<unsigned>(ping_sent_),
+                          static_cast<unsigned>(ping_total_));
+            }
+            if (ping_sent_ >= ping_total_) {
+                cli_finish_ping(now_us, false);
+            } else {
+                cli_send_next_ping(now_us);
+            }
+        }
+        if (retrain_test_active_ && now_us >= retrain_start_us_ + 15000000ULL) {
+            retrain_test_active_ = false;
+            add_log(now_us, "Retrain test FAIL (timeout)");
+            if (monitor_view_ == MonitorView::None) {
+                cli_async_notify("%%TEST-4-RETRAIN: FAIL (did not reach Showtime within 15 s; state=%s)",
+                                 link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle));
+            }
+        }
+    }
 
     if (mode_ == Mode::Slip) {
         slip_send_frame(kChanRx, data, len);
@@ -448,7 +520,7 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
             bool linked = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
             add_log(now_us, "Bandwidth test %s (TX %s / RX %s kbps)",
                     speedtest_state_name(s.state, linked), tx_k, rx_k);
-            if (mode_ == Mode::Cli && cli_term_monitor_) {
+            if (mode_ == Mode::Cli && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
                 cli_async_notify("%%SPEEDTEST-6-DONE: %s, TX %s kbps (%lu B) / RX %s kbps (%lu B) in %u ms",
                                  speedtest_state_name(s.state, linked),
                                  tx_k, static_cast<unsigned long>(s.bytes_acked),
@@ -478,11 +550,30 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         if (msg_count_ < kMaxChatEntries) ++msg_count_;
 
         add_log(now_us, "Message received (#%u)", static_cast<unsigned>(e.seq));
-        if (mode_ == Mode::Cli && cli_term_monitor_) {
+        if (mode_ == Mode::Cli && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
             cli_async_notify("%%ARQ-6-RX: #%u \"%s\"", static_cast<unsigned>(e.seq), e.text);
         }
     } else if (type == BleMsgType::TextAck) {
         uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+        if (ping_active_ && seq == ping_seq_) {
+            uint32_t rtt_ms = static_cast<uint32_t>((now_us - ping_sent_us_) / 1000ULL);
+            if (ping_ok_ == 0 || rtt_ms < ping_rtt_min_ms_) ping_rtt_min_ms_ = rtt_ms;
+            if (rtt_ms > ping_rtt_max_ms_) ping_rtt_max_ms_ = rtt_ms;
+            ping_rtt_sum_ms_ += rtt_ms;
+            ++ping_ok_;
+            if (mode_ == Mode::Cli && monitor_view_ == MonitorView::None) {
+                write_fmt("  ! seq=%u/%u time=%lu ms\r\n",
+                          static_cast<unsigned>(ping_sent_),
+                          static_cast<unsigned>(ping_total_),
+                          static_cast<unsigned long>(rtt_ms));
+            }
+            if (ping_sent_ >= ping_total_) {
+                cli_finish_ping(now_us, false);
+            } else {
+                cli_send_next_ping(now_us);
+            }
+            return;
+        }
         for (size_t i = 0; i < msg_count_; ++i) {
             size_t idx = (msg_head_ + kMaxChatEntries - 1 - i) % kMaxChatEntries;
             ChatEntry& e = msgs_[idx];
@@ -491,7 +582,7 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
                 record_throughput(now_us, e.payload_len, true);
                 std::snprintf(chat_status_, sizeof(chat_status_), "Delivered #%u", static_cast<unsigned>(seq));
                 add_log(now_us, "Message acknowledged #%u", static_cast<unsigned>(seq));
-                if (mode_ == Mode::Cli && cli_term_monitor_) {
+                if (mode_ == Mode::Cli && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
                     cli_async_notify("%%ARQ-6-ACK: Message #%u delivered", static_cast<unsigned>(seq));
                 }
                 break;
@@ -507,6 +598,29 @@ void SerialConsole::tick(uint64_t now_us, bool usb_connected) {
     if (!usb_connected) {
         if (mode_ != Mode::Slip) on_usb_disconnected();
         return;
+    }
+
+    if (mode_ == Mode::Cli) {
+        if (ping_active_ && now_us >= ping_sent_us_ + 2000000ULL) {
+            if (monitor_view_ == MonitorView::None) {
+                write_fmt("  . seq=%u/%u timeout\r\n",
+                          static_cast<unsigned>(ping_sent_),
+                          static_cast<unsigned>(ping_total_));
+            }
+            if (ping_sent_ >= ping_total_) {
+                cli_finish_ping(now_us, false);
+            } else {
+                cli_send_next_ping(now_us);
+            }
+        }
+        if (retrain_test_active_ && now_us >= retrain_start_us_ + 15000000ULL) {
+            retrain_test_active_ = false;
+            add_log(now_us, "Retrain test FAIL (timeout)");
+            if (monitor_view_ == MonitorView::None) {
+                cli_async_notify("%%TEST-4-RETRAIN: FAIL (did not reach Showtime within 15 s; state=%s)",
+                                 link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle));
+            }
+        }
     }
 
     if (mode_ == Mode::Slip) {
@@ -560,6 +674,12 @@ void SerialConsole::enter_cli(uint64_t now_us, bool show_banner) {
 }
 
 void SerialConsole::enter_slip() {
+    if (monitor_view_ != MonitorView::None) {
+        monitor_view_ = MonitorView::None;
+        write_str("\x1b[?25h");
+    }
+    ping_active_ = false;
+    retrain_test_active_ = false;
     if (mode_ == Mode::Cli) {
         write_str("\r\nReturning to binary SLIP mode (Web Serial)...\r\n");
     }

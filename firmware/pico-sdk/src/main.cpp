@@ -98,7 +98,7 @@ private:
 static uint32_t g_core1_stack[6144]; // 24,576 bytes
 
 spldsl::pico::PicoClockHal g_clock_hal;
-spldsl::pico::PicoLineHal g_line_hal(27, 26); // TX=GPIO27 (PIO1 SD DAC), RX=GPIO26 (ADC0)
+spldsl::pico::PicoLineHal g_line_hal(20, 21, 26, 27); // TX+=GPIO20, TX-=GPIO21 (PIO1 diff SD DAC), RX+=GPIO26 (ADC0), RX-=GPIO27 (ADC1)
 
 SpscPacketRing<16, 256> g_c0_to_c1_tx;
 SpscPacketRing<16, 256> g_c1_to_c0_rx;

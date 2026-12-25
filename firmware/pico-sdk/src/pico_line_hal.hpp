@@ -8,13 +8,18 @@
 
 namespace spldsl::pico {
 
-// Dual-pin Copper Line HAL for Pico W (RP2040) & Pico 2 W (RP2350):
-// - TX: GPIO27 -> 10 kOhm -> Copper Line -> 22 pF -> GND
-//       Driven by 32.000 MHz DMA-fed PIO1 1-bit Sigma-Delta DAC (OSR=128 @ 250 kHz); switched to High-Z during RX.
-// - RX: GPIO26 (ADC0) directly on the Copper Line node, edge/energy-triggered non-blocking ADC DMA @ 250 kHz.
+// Differential TDD Copper Line HAL for Pico W (RP2040) & Pico 2 W (RP2350):
+// - TX+: GPIO20 -> 10 kOhm -> Line+ node -> 44 pF -> GND
+// - TX-: GPIO21 -> 10 kOhm -> Line- node -> 44 pF -> GND
+//        Driven in lockstep by 32.000 MHz DMA-fed PIO1 complementary 1-bit Sigma-Delta DAC (OSR=128 @ 250 kHz);
+//        both TX pins are switched to High-Z during RX.
+// - RX+: GPIO26 (ADC0) directly on Line+ node
+// - RX-: GPIO27 (ADC1) directly on Line- node
+//        Sampled in round-robin ADC DMA @ 500 kS/s (250 kS/s per wire) and combined differentially.
 class PicoLineHal : public ILineHal {
 public:
-    explicit PicoLineHal(uint tx_gpio = 27, uint rx_gpio = 26);
+    explicit PicoLineHal(uint tx_pos_gpio = 20, uint tx_neg_gpio = 21,
+                         uint rx_pos_gpio = 26, uint rx_neg_gpio = 27);
     bool init();
 
     bool transmit_analog(const int16_t* samples_q15, size_t count) override;
@@ -31,9 +36,12 @@ public:
 private:
     void start_adc_dma();
 
-    uint tx_gpio_;
-    uint rx_gpio_;
-    uint adc_input_;
+    uint tx_pos_gpio_;
+    uint tx_neg_gpio_;
+    uint rx_pos_gpio_;
+    uint rx_neg_gpio_;
+    uint adc_pos_input_;
+    uint adc_neg_input_;
     PIO pio_ = pio1;
     uint sm_ = 0;
     uint pio_offset_ = 0;
@@ -47,12 +55,12 @@ private:
     uint32_t tx_stalls_ = 0;
     uint32_t adc_overs_ = 0;
 
-    static constexpr size_t kTxChunkWords = 1024; // 256 baseband samples = 1.024 ms per ping-pong DMA chunk
+    static constexpr size_t kTxChunkWords = 1024; // 128 baseband samples (8 diff words/sample) = 0.512 ms per chunk
     uint32_t tx_pdm_buf_[2][kTxChunkWords] = {};
 
-    static constexpr size_t kMaxDmaSamples = kMaxBurstSamples; // 10240 samples @ 250 kHz = 40.96 ms
+    static constexpr size_t kMaxDmaSamples = kMaxBurstSamples; // 10240 differential pairs @ 250 kHz = 40.96 ms
     size_t rx_window_samples_ = kMaxBurstSamples;
-    uint16_t dma_buf_[kMaxDmaSamples] = {};
+    uint16_t dma_buf_[kMaxDmaSamples * 2] = {}; // Interleaved [RX+(ADC0), RX-(ADC1)] pairs
 };
 
 class PicoClockHal : public IClockHal {

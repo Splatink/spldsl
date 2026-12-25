@@ -2,12 +2,17 @@
 
 Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico W (RP2040, Master, `SPLDSL-PICO-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-PICO-B`)** (`firmware/pico-sdk/`), desktop channel simulator and unit tests (`sim/`), and **Web Serial (USB)** ADSL analyzer with live per-tone SNR, bit-loading, Pico-to-Pico wire speedtest, ARQ chat, and Opus audio/file streaming (`web/`).
 
-## Hardware Wiring (Both Boards)
-- **TX**: `GPIO27` → `10 kΩ` resistor → local **Copper Line** node → `2× 22 pF` capacitors (44 pF total per board) → `GND`
-  - Driven by a 32.000 MHz DMA-fed **PIO1 1-bit Sigma-Delta DAC** (OSR = 128 at 250 kHz baseband, 0 ppm on RP2040 & RP2350); switched to **High-Z** during RX.
-- **Signal Line**: `1× 10 kΩ` resistor on the copper signal line between the boards, plus shared `GND`.
-- **RX**: `GPIO26` (`ADC0`) connected directly to the local **Copper Line** node.
-- **Status LED (`GPIO15`)**:
+## Hardware Wiring (Both Boards — Differential TDD)
+- **TX+ / TX−**:
+  - `GPIO20` (Pin 26, `TX+`) → `10 kΩ` resistor → local **`Line+`** node → `2× 22 pF` (44 pF) → `GND`
+  - `GPIO21` (Pin 27, `TX-`) → `10 kΩ` resistor → local **`Line-`** node → `2× 22 pF` (44 pF) → `GND`
+  - Driven in exact lockstep by a 32.000 MHz DMA-fed **PIO1 complementary 1-bit Sigma-Delta DAC** (`out pins, 2`, OSR = 128 at 250 kHz baseband, 0 ppm on RP2040 & RP2350); both TX pins switch to **High-Z** during RX.
+- **RX+ / RX−**:
+  - `GPIO26` (Pin 31, `ADC0`) connected directly to the local **`Line+`** node.
+  - `GPIO27` (Pin 32, `ADC1`) connected directly to the local **`Line-`** node.
+  - Sampled in hardware round-robin ADC DMA at **500.000 kS/s** (`48 MHz / 96`, 250.000 kS/s per wire, 0 ppm) and combined differentially (`2048 + (ADC0 - ADC1) / 2`) with early silence stop.
+- **Twisted Pair & Ground**: Connect Pico A `Line+` ↔ Pico B `Line+`, Pico A `Line-` ↔ Pico B `Line-` (with optional matched inline series resistors on both wires to simulate cable loss), plus shared `GND`.
+- **Status LED (`GPIO15`, Pin 20)**:
   - **Offline** (`Idle`): off
   - **Dialing**: slow blink (1 Hz)
   - **Training**: fast blink (5 Hz)
@@ -15,7 +20,7 @@ Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for *
 
 ## Dual-Core & DMT/OFDM Architecture
 - **Core 0**: USB CDC host bridge (SLIP-framed **Web Serial** and **Cisco IOS-like CLI**) and `GPIO15` status LED.
-- **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 Sigma-Delta TX, 250 kHz ADC DMA RX (`48 MHz / 192`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
+- **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 differential Sigma-Delta TX, 500 kS/s round-robin (250 kS/s/wire) differential ADC DMA RX (`48 MHz / 96`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
 - **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
 - **ADSL Handshake**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, Master-authoritative line profile & per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged.
 
@@ -55,6 +60,8 @@ screen /dev/ttyACM0 115200
 Boards boot in binary **SLIP** mode so Web Serial and `serial_roundtrip.py` work unchanged. Pressing **Enter** (or any printable key) switches the USB CDC session directly to the **Cisco-like CLI** (`SPLDSL-PICO-A#`); receiving a valid SLIP TX frame (or typing `slip` / `exit`) returns to SLIP mode.
 
 - **EXEC & Configuration modes**: `SPLDSL-PICO-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int dsl 0`, `sh dsl t`, `conf t`), `?` context-sensitive help, `Tab` completion, arrow-key history, `show status|interface dsl 0|dsl tones|dsl scope|dsl spectrum|speedtest|messages|logging [csv]|counters|running-config|version`, `retrain`, `speedtest [start|stop]` (6 s TX + 6 s RX bidirectional wire test), `send <msg>`, `clear counters|logging|messages|dsl line`, `terminal monitor`, and `slip` to return to Web Serial.
+  - **Diagnostic `test` suite**: `test line` (differential copper-line electrical/SNR qualification check), `test tones` (per-tone SNR margin & active-carrier check), `test ping [1-20]` (ARQ round-trip echo test over the copper line), `test retrain` (timed DMT channel-sounding retrain verification), and `test bandwidth [start|stop]`.
+  - **Cisco-style live `monitor`**: `monitor [interface|dsl|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
   - **Live `interface dsl 0` line configuration** (Master-authoritative across the link): `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl sra` / `no dsl sra`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, and `default`.
 
 ### Reading the line measurements
