@@ -105,7 +105,7 @@ constexpr CmdHelp kDslSubCmds[] = {
 
 constexpr CmdHelp kPhyOptCmds[] = {
     {"css",     "Force Chirp Spread Spectrum (SF4)"},
-    {"digital", "Force direct PIO digital (125 kbps, clean link)"},
+    {"digital", "Force direct PIO digital (3.125 Mbps, clean link)"},
     {"dmt",     "Use TDD-DMT / OFDM (default)"},
 };
 
@@ -1431,8 +1431,8 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "  Node Role    : %s\r\n"
                   "  Uptime       : %s\r\n"
                   "  Default PHY  : DMT 250 kHz, 64-pt Q15 FFT, 12-sample CP, 26 data tones + 2 pilots\r\n"
-                  "  Optional PHYs: CSS-SF4 (31.25 kHz chirps), Direct PIO Digital (125 kbps, Master CLI)\r\n"
-                  "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM / CSS-SF4 / PIO-125k\r\n"
+                  "  Optional PHYs: CSS-SF4 (31.25 kHz chirps), Direct PIO Digital (3.125 Mbps, Master CLI)\r\n"
+                  "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM / CSS-SF4 / PIO-3.1M\r\n"
                   "  Console      : USB CDC (Cisco IOS-like CLI)\r\n",
                   hostname_, default_node_name_, role_name(dsl_cfg_.role), up);
         return;
@@ -1532,7 +1532,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
 
         const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
         const PhyMode active_phy = has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt;
-        const char* max_mod_s = (active_phy == PhyMode::Digital) ? "PIO-125k"
+        const char* max_mod_s = (active_phy == PhyMode::Digital) ? "PIO-3.1M"
                                 : (active_phy == PhyMode::Css)   ? "CSS-SF4"
                                                                  : modulation_name(raw_stats_.max_mod_bits);
         write_fmt("dsl 0 is %s, line protocol is %s (%s, PHY: %s)\r\n",

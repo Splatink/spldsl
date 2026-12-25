@@ -198,9 +198,11 @@ std::vector<uint8_t> ChannelModel::transmit_digital_through_wire(const uint8_t* 
     if (!wire_bytes || count == 0) return {};
 
     constexpr int kOsr = 8;
-    const float fs = static_cast<float>(PhyDigital::kBaudRate * kOsr); // 1.0 MHz
+    const float fs = static_cast<float>(PhyDigital::kBaudRate * kOsr); // 25.0 MHz
     const float dt = 1.0f / fs;
-    const float rc = 1.0f / (2.0f * kPi * std::max(params_.rc_cutoff_hz, 300.0f));
+    // Direct GPIO26/27 drive bypasses the 10 kOhm DAC resistors on clean bench links (~150 Ohm * 88 pF -> ~12 MHz).
+    const float eff_fc = (params_.rc_cutoff_hz >= 500000.0f) ? 12000000.0f : params_.rc_cutoff_hz;
+    const float rc = 1.0f / (2.0f * kPi * std::max(eff_fc, 300.0f));
     const float alpha = dt / (rc + dt);
 
     // Build 8x-oversampled ideal waveform (centered around 0V: -1.65V for 0, +1.65V for 1).

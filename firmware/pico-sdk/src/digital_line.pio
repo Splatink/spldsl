@@ -1,6 +1,6 @@
 ; Complementary differential 8N1 UART-framed PIO programs for direct digital PHY.
 ; Both programs run at 8x oversampling (clkdiv = clk_sys / (baud * 8)).
-; At 125 kbps: 125 MHz / (125k * 8) = 125 exact (RP2040), 150 MHz / (125k * 8) = 150 exact (RP2350).
+; At 3.125 Mbps: 125 MHz / (3.125M * 8) = 5 exact (RP2040), 150 MHz / (3.125M * 8) = 6 exact (RP2350).
 
 .program digital_tx
 ; Drives complementary TX+ (pin 0) and TX- (pin 1) at 8 PIO cycles per bit.

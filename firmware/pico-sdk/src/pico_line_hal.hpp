@@ -34,11 +34,7 @@ public:
 
     size_t max_sync_offset() const override { return 144; }
     bool capture_in_progress() const override {
-#if PICO_RP2350
-        return dma_active_;
-#else
         return digital_mode_ ? (dma_active_ && dig_rx_last_count_ > 0) : dma_active_;
-#endif
     }
     void set_rx_window_samples(size_t samples) override;
     uint32_t tx_stall_count() const { return tx_stalls_; }
@@ -79,17 +75,11 @@ private:
     uint32_t tx_pdm_buf_[2][kTxChunkWords] = {};
 
     static constexpr size_t kMaxDmaSamples = kMaxBurstSamples; // 10240 differential pairs @ 250 kHz = 40.96 ms
-#if PICO_RP2350
-    static constexpr size_t kDigAdcMaxSamples = 22000; // 44 ms @ 500 kS/s (covers full 1030B digital burst)
-    static constexpr size_t kDmaBufLen = kDigAdcMaxSamples;
-#else
-    static constexpr size_t kDmaBufLen = kMaxDmaSamples * 2;
-#endif
-    static constexpr size_t kDigTxWords = 1048;
+    static constexpr size_t kDigTxWords = 1044;
     static constexpr size_t kDigRxBufSize = 1048;
     size_t rx_window_samples_ = kMaxBurstSamples;
     union {
-        uint16_t dma_buf_[kDmaBufLen]; // Interleaved [RX+(ADC0), RX-(ADC1)] pairs (or ADC0 500 kS/s digital on RP2350)
+        uint16_t dma_buf_[kMaxDmaSamples * 2]; // Interleaved [RX+(ADC0), RX-(ADC1)] pairs
         struct {
             uint32_t dig_tx_words[kDigTxWords];
             uint8_t dig_rx_buf[kDigRxBufSize];
