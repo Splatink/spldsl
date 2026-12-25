@@ -3,9 +3,10 @@
 Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico W (RP2040, Master, `SPLDSL-PICO-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-PICO-B`)** (`firmware/pico-sdk/`), desktop channel simulator and unit tests (`sim/`), and **Web Serial (USB)** ADSL analyzer with live per-tone SNR, bit-loading, Pico-to-Pico wire speedtest, ARQ chat, and Opus audio/file streaming (`web/`).
 
 ## Hardware Wiring (Both Boards)
-- **TX**: `GPIO27` → `10 kΩ` resistor → shared **Copper Line** node → `22 pF` capacitor → `GND`
+- **TX**: `GPIO27` → `10 kΩ` resistor → local **Copper Line** node → `2× 22 pF` capacitors (44 pF total per board) → `GND`
   - Driven by a 32.000 MHz DMA-fed **PIO1 1-bit Sigma-Delta DAC** (OSR = 128 at 250 kHz baseband, 0 ppm on RP2040 & RP2350); switched to **High-Z** during RX.
-- **RX**: `GPIO26` (`ADC0`) connected directly to the shared **Copper Line** node, plus shared `GND` between both boards.
+- **Signal Line**: `1× 10 kΩ` resistor on the copper signal line between the boards, plus shared `GND`.
+- **RX**: `GPIO26` (`ADC0`) connected directly to the local **Copper Line** node.
 - **Status LED (`GPIO15`)**:
   - **Offline** (`Idle`): off
   - **Dialing**: slow blink (1 Hz)
@@ -14,9 +15,9 @@ Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for *
 
 ## Dual-Core & DMT/OFDM Architecture
 - **Core 0**: USB CDC host bridge (SLIP-framed **Web Serial** and **Cisco IOS-like CLI**) and `GPIO15` status LED.
-- **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, SRAM ping-pong DMA-fed 32 MHz PIO1 Sigma-Delta TX, 250 kHz ADC DMA RX (`48 MHz / 192`, 0 ppm) with early silence stop, 64-point rounded Q15 FFT/IFFT, 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
+- **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 Sigma-Delta TX, 250 kHz ADC DMA RX (`48 MHz / 192`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
 - **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
-- **ADSL Handshake**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged.
+- **ADSL Handshake**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, Master-authoritative line profile & per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged.
 
 ## Showtime timing and rate changes
 
@@ -24,14 +25,14 @@ Both boards need matching firmware. The transmitter interpolates each 250 kHz sa
 
 A 10,240-sample capture lasts 40.96 ms. The MAC reserves 400 samples for capture timing and fits a single frame to the remaining window using the current tone profile and FEC rate. A full 1024-byte frame can carry 1014 speed-test bytes. The Master waits for a reply after TX ends, using three times the measured RTT plus 25 ms, bounded to 65–100 ms by default. An active ADC capture defers retransmission.
 
-The base SNR thresholds for BPSK, QPSK, 16-QAM and 64-QAM are 4, 10, 17 and 24 dB respectively. Training adds 2 dB before any verification backoff. Showtime upgrades require another 2.5 dB of headroom and downgrades allow a 1.5 dB dip. A single burst’s average SNR can differ from the filtered SNR of individual tones.
+The base SNR thresholds for BPSK, QPSK, 16-QAM and 64-QAM are 4, 10, 17 and 24 dB respectively. Training adds the Master's configured target SNR margin (2 dB by default) before any verification backoff. The Master's target SNR margin, max modulation cap, and tone mask are propagated to the Slave during Training and Showtime SRA so link settings configured on the Master apply to both directions. Showtime upgrades require another 2.5 dB of headroom and downgrades allow a 1.5 dB dip. A single burst’s average SNR can differ from the filtered SNR of individual tones.
 
-Both receivers track per-tone SNR. Every 48 received data frames they check for changes with hysteresis. The Slave can request a change using two spare header bytes when there is no text ACK. The Master coordinates a robust BPSK exchange of both tables, also polling after three missing replies. A lost ACK causes the same exchange to repeat before data resumes. Voice stays best effort.
+Both receivers track per-tone SNR. Every 48 received data frames they check for changes with hysteresis. The Slave can request a change using two spare header bytes when there is no text ACK. The Master coordinates a robust BPSK exchange of both tables (when SRA is enabled), also polling after three missing replies. A lost ACK causes the same exchange to repeat before data resumes. Voice stays best effort.
 
-The desktop simulator exercises baseband waveforms and clock drift. The separate transmitter test checks pulse density and error feedback across DMA chunk boundaries. Measure line SNR, TX stalls (`st`), demodulation time (`dmu`), and acknowledged goodput on the boards.
+The desktop simulator exercises baseband waveforms and clock drift. The separate transmitter test checks pulse density and error feedback across DMA chunk boundaries. Measure line SNR, TX stalls (`st`), demodulation time (`dmu`), and bidirectional TX/RX goodput on the boards.
 
 ## Bandwidth Test & Audio Streaming
-- **Pico-to-Pico Wire Speedtest**: Connect to either Pico over USB Serial in the web app (`web/`). Once in **Showtime**, select **Run test** — the two Picos run a 12-second acknowledged transfer directly over the copper wire and report live wire goodput in the bandwidth graph.
+- **Pico-to-Pico Wire Speedtest**: Connect to either Pico over USB Serial in the web app (`web/`) or via the serial CLI (`speedtest start`). Once in **Showtime**, the two Picos run a 12-second bidirectional wire test (6 s TX outbound followed by 6 s RX inbound) directly over the copper line and report both TX and RX goodput.
 - **Audio & Voice**: Powered by WebCodecs **Opus** (`Auto`, `Opus 6k`, `Opus 12k`, `Opus 24k`, `Opus 48k`). Supports **Hold to talk**, **Open mic**, and **Pick audio file → Stream** to play any local `.mp3`/`.wav`/`.ogg`/`.m4a` file directly over the copper line.
 
 Auto selects 48 kbps stereo at 300 kbps raw TX and above, 24 kbps mono at 150 kbps and above, 12 kbps mono at 55 kbps and above, and 6 kbps mono below that. The 48 kbps stereo profile sends 120-byte constant-rate packets every 20 ms (up to two coalesced per MAC burst), while the 24 kbps profile sends one 180-byte constant-rate packet every 60 ms. Frames up to 256 bytes use rate-1/2 FEC for extra protection. Larger frames use the negotiated profile’s coding rate. Raw link speed alone cannot guarantee continuous delivery, especially with traffic in both directions.
@@ -64,7 +65,7 @@ The original 214-byte telemetry packet is still readable. New firmware appends 1
 
 ## Tests
 
-From the repository root, run the native C++ simulator tests and browser tests:
+From the repository root, run the native C++ test suites (`test_phy_tiers`, `test_e2e_modem`, `test_mac`, `test_sigma_delta`, `test_serial_console`) and browser tests:
 
 ```bash
 cmake -S . -B build
