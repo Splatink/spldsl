@@ -92,20 +92,13 @@ void ModemAudio::tick(uint64_t now_us) {
     }
 
     if (mode_ == Mode::OteRing) {
-        // Real Greece OTE / ETSI telephone ring cadence:
-        // 3 rings of 1.0 s ON / 4.0 s OFF (total ~11 s: 0..1s, 5..6s, 10..11s), then silent.
-        // Classic 25 Hz European bell warble (425 Hz / 500 Hz alternating every 20 ms).
+        // Real Greece OTE / ETSI ringing tone: pure 425 Hz, 1.0 s ON / 4.0 s OFF (3 rings, then silent).
         if (elapsed_ms >= 11000ULL) {
             stop();
             return;
         }
         uint64_t cycle_ms = elapsed_ms % 5000ULL;
-        if (cycle_ms < 1000ULL) {
-            bool hi = ((cycle_ms / 20ULL) & 1ULL) != 0;
-            emit_freq(hi ? 500 : kOteBaseToneHz);
-        } else {
-            emit_freq(0);
-        }
+        emit_freq(cycle_ms < 1000ULL ? kOteBaseToneHz : 0);
         return;
     }
 }

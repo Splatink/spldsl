@@ -607,7 +607,7 @@ void test_eu_greece_audio_and_dialer() {
     assert(pkt[0] == static_cast<uint8_t>(BleMsgType::Text));
     assert(std::string(reinterpret_cast<const char*>(pkt.data() + 3), pkt.size() - 3) == "/dial");
 
-    // 4. Delivering that exact `/dial` packet to Master rings the Master with OTE cadence (425/500 Hz, 1s ON / 4s OFF)
+    // 4. Delivering that exact `/dial` packet to Master rings the Master with OTE cadence (pure 425 Hz, 1s ON / 4s OFF)
     ah.clear();
     hm.clear_out();
     master.on_rx_packet(pkt.data(), pkt.size(), t += 10000);
@@ -618,7 +618,7 @@ void test_eu_greece_audio_and_dialer() {
         t += 10000;
         master.tick(t, true);
     }
-    assert(ah.saw(425) && ah.saw(500));
+    assert(ah.last_hz == 425);
     // During the 4 s OFF gap (e.g. at +1.5 s), speaker is silent
     t += 1500000;
     master.tick(t, true);

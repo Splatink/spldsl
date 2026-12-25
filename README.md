@@ -18,7 +18,7 @@ Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for *
   - **Training**: fast blink (5 Hz)
   - **Showtime**: solid on
 - **Passive Piezo Buzzer (`GPIO14`, Pin 19, Master board)**:
-  - Driven via hardware PWM (slice 7A) on Core 0. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE cadence (`1.0 s ON / 4.0 s OFF`, 425/500 Hz warble).
+  - Driven via hardware PWM (slice 7A) on Core 0. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE 425 Hz cadence (`1.0 s ON / 4.0 s OFF`).
 
 ## Dual-Core & DMT/OFDM Architecture
 - **Core 0**: USB CDC **Cisco IOS-like CLI** and `GPIO15` status LED.
