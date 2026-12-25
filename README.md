@@ -71,8 +71,9 @@ Each Pico enumerates as a composite **dual-CDC USB device**:
 - **CDC 1 (`"SPLDSL Data"`)**: General-purpose **COBS-framed** (`0x00`-delimited) binary packet channel where every packet starts with a 1-byte `BleMsgType` (or `0xA6` for `StatsSnapshot`), leaving `0x08..0x7F` open for future image, file, or custom datagram modules via the shared `host/common/serial_link.{hpp,cpp}` library (`spldsl_host_link`).
 
 `spldsl` is the native **GTK4 / libadwaita** host companion for CDC 1 (using native **PipeWire** `libpipewire-0.3` for 48 kHz mono audio, streams connected only during active calls). It organizes features into extensible tabs:
-- **Voice**: Auto-discovered CDC-1 port selector, Connect/Disconnect, Call / Answer / Hang Up buttons, incoming-call banner, active codec & policy display, and live PipeWire mic/speaker level meters.
+- **Voice**: Compact auto-discovered CDC-1 port selector (`SPLDSL …7938 (ttyACM3)`), Refresh, Connect/Disconnect, Call / Answer / Hang Up buttons, incoming-call banner, active codec & policy display, and live PipeWire mic/speaker level meters.
 - **Messages**: Reliable ARQ text messaging with delivery status.
+- **Files**: Reliable stop-and-wait file transfer over `BleMsgType::BulkData` / `BulkAck` (`0x08` / `0x09`) with native file picker, progress bar, speed readout, Cancel, CRC-32 verification, and automatic save to `~/Downloads/SPLDSL`.
 - **Line**: Live DSL telemetry and per-tone SNR / bit-loading chart (`T02..T29`).
 
 ```bash

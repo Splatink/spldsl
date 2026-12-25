@@ -7,6 +7,16 @@ add_library(spldsl_host_link STATIC
 target_include_directories(spldsl_host_link PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(spldsl_host_link PUBLIC spldsl_core)
 
+add_library(spldsl_file_transfer STATIC
+    files/file_transfer.cpp
+)
+target_include_directories(spldsl_file_transfer PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(spldsl_file_transfer PUBLIC spldsl_core)
+
+add_executable(test_file_transfer tests/test_file_transfer.cpp)
+target_link_libraries(test_file_transfer PRIVATE spldsl_file_transfer)
+add_test(NAME test_file_transfer COMMAND test_file_transfer)
+
 if(PkgConfig_FOUND)
     pkg_check_modules(OPUS opus)
     pkg_check_modules(PIPEWIRE libpipewire-0.3)
@@ -58,6 +68,7 @@ if(OPUS_FOUND)
         )
         target_link_libraries(spldsl PRIVATE
             spldsl_host_link
+            spldsl_file_transfer
             spldsl_voice_codec
             ${PIPEWIRE_LIBRARIES}
             ${ADWAITA_LIBRARIES}

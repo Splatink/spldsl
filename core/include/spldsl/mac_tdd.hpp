@@ -32,6 +32,19 @@ struct PendingText {
     bool deferred = false;
 };
 
+struct PendingBulk {
+    bool active = false;
+    uint16_t seq = 0;
+    uint8_t data[kMaxBulkPayload] = {};
+    uint8_t len = 0;
+    size_t offset = 0;
+    size_t last_chunk_len = 0;
+    uint8_t frag_idx = 0;
+    uint64_t last_sent_us = 0;
+    uint8_t retries = 0;
+    bool deferred = false;
+};
+
 struct VoicePacket {
     uint8_t codec_mode = 0;
     uint8_t seq = 0;
@@ -96,6 +109,7 @@ public:
     const ModemConfig& config() const { return cfg_; }
 
     void enqueue_text(uint16_t seq, const uint8_t* data, size_t len);
+    void enqueue_bulk(uint16_t seq, const uint8_t* data, size_t len);
     void enqueue_voice(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len);
 
     // Pico-to-Pico copper wire speedtest (zero BLE traffic in the data path).
@@ -113,7 +127,9 @@ public:
                      uint64_t now_us,
                      const std::function<void(uint16_t seq, const uint8_t*, size_t)>& on_text,
                      const std::function<void(uint16_t seq)>& on_text_ack,
-                     const std::function<void(uint8_t mode, uint8_t seq, const uint8_t*, size_t)>& on_voice);
+                     const std::function<void(uint8_t mode, uint8_t seq, const uint8_t*, size_t)>& on_voice,
+                     const std::function<void(uint16_t seq, const uint8_t*, size_t)>& on_bulk = {},
+                     const std::function<void(uint16_t seq)>& on_bulk_ack = {});
 
     void on_rx_failure(uint64_t now_us);
     void on_reply_timeout();
@@ -197,6 +213,12 @@ private:
     uint8_t rx_text_next_frag_ = 0;
     uint8_t rx_text_buf_[kMaxTextPayload] = {};
     size_t rx_text_len_ = 0;
+    PendingBulk bulk_tx_;
+    uint16_t last_rx_bulk_seq_ = 0xFFFF;
+    uint16_t rx_bulk_seq_ = 0xFFFF;
+    uint8_t rx_bulk_next_frag_ = 0;
+    uint8_t rx_bulk_buf_[kMaxBulkPayload] = {};
+    size_t rx_bulk_len_ = 0;
     bool has_pending_text_ack_ = false;
     uint16_t pending_text_ack_seq_ = 0;
 

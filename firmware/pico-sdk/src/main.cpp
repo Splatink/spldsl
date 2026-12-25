@@ -379,7 +379,7 @@ int main() {
                             }
                         } else if (t == spldsl::BleMsgType::CallControl) {
                             console.on_host_call_control(cdc1_decoded[1], now);
-                        } else if (t == spldsl::BleMsgType::Text) {
+                        } else if (t == spldsl::BleMsgType::Text || t == spldsl::BleMsgType::BulkData) {
                             g_c0_to_c1_tx.push(cdc1_decoded, dn);
                         }
                     }
@@ -400,7 +400,9 @@ int main() {
                 auto t = static_cast<spldsl::BleMsgType>(pkt_buf[0]);
                 if (t == spldsl::BleMsgType::Voice ||
                     t == spldsl::BleMsgType::Text ||
-                    t == spldsl::BleMsgType::TextAck) {
+                    t == spldsl::BleMsgType::TextAck ||
+                    t == spldsl::BleMsgType::BulkData ||
+                    t == spldsl::BleMsgType::BulkAck) {
                     send_cdc1_frame(pkt_buf, len);
                 }
             }

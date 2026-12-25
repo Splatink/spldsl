@@ -11,6 +11,7 @@
 
 #include "audio/pw_audio.hpp"
 #include "common/serial_link.hpp"
+#include "files/file_transfer.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
 #include "voice/voice_codec.hpp"
@@ -50,6 +51,20 @@ struct ChatItem {
     GtkWidget* status_label = nullptr;
 };
 
+uint64_t now_ms() {
+    return static_cast<uint64_t>(g_get_monotonic_time() / 1000);
+}
+
+void format_bytes(char* out, size_t n, uint32_t bytes) {
+    if (bytes < 1024u) {
+        std::snprintf(out, n, "%u B", static_cast<unsigned>(bytes));
+    } else if (bytes < 1024u * 1024u) {
+        std::snprintf(out, n, "%.1f KB", bytes / 1024.0);
+    } else {
+        std::snprintf(out, n, "%.2f MB", bytes / (1024.0 * 1024.0));
+    }
+}
+
 struct AppState {
     // Launch options
     std::string initial_port;
@@ -60,6 +75,7 @@ struct AppState {
     SerialLink link;
     PipeWireAudio audio;
     VoiceCodecEngine codec;
+    FileTransferManager files;
 
     // Protocol state
     std::vector<SerialPortInfo> ports;
@@ -107,6 +123,15 @@ struct AppState {
     GtkWidget* msg_scroll = nullptr;
     GtkWidget* msg_entry = nullptr;
     GtkWidget* msg_send_btn = nullptr;
+
+    // Files tab widgets
+    GtkWidget* file_send_btn = nullptr;
+    GtkWidget* file_cancel_btn = nullptr;
+    GtkWidget* file_name_row = nullptr;
+    GtkWidget* file_status_row = nullptr;
+    GtkWidget* file_progress = nullptr;
+    GtkWidget* file_history_list = nullptr;
+    GtkWidget* file_dir_row = nullptr;
 
     // Line tab widgets
     GtkWidget* line_state_row = nullptr;
@@ -161,6 +186,32 @@ void update_ui_state(AppState* st) {
 
     gtk_widget_set_sensitive(st->msg_entry, linked);
     gtk_widget_set_sensitive(st->msg_send_btn, linked);
+
+    // Files tab
+    auto fs = st->files.status(now_ms());
+    gtk_widget_set_sensitive(st->file_send_btn, linked && fs.state == TransferState::Idle);
+    gtk_widget_set_sensitive(st->file_cancel_btn, fs.state != TransferState::Idle);
+    if (fs.state == TransferState::Idle) {
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(st->file_name_row), "None");
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(st->file_status_row),
+                                    linked ? "Ready to send or receive" : "Waiting for Showtime");
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->file_progress), 0.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(st->file_progress), "");
+    } else {
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(st->file_name_row), fs.filename.c_str());
+        char done_s[24], tot_s[24], status_s[96];
+        format_bytes(done_s, sizeof(done_s), fs.bytes_done);
+        format_bytes(tot_s, sizeof(tot_s), fs.bytes_total);
+        double frac = (fs.bytes_total > 0) ? std::clamp(static_cast<double>(fs.bytes_done) / fs.bytes_total, 0.0, 1.0) : 1.0;
+        std::snprintf(status_s, sizeof(status_s), "%s — %s / %s (%.1f kbps)",
+                      fs.state == TransferState::Sending ? "Sending" : "Receiving",
+                      done_s, tot_s, fs.speed_bps / 1000.0);
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(st->file_status_row), status_s);
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->file_progress), frac);
+        char pct[16];
+        std::snprintf(pct, sizeof(pct), "%d%%", static_cast<int>(std::lround(frac * 100.0)));
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(st->file_progress), pct);
+    }
 
     // Line telemetry tab
     char buf[96];
@@ -234,6 +285,7 @@ void append_chat_row(AppState* st, uint16_t seq, bool mine, const std::string& t
     GtkWidget* msg = gtk_label_new(text.c_str());
     gtk_label_set_xalign(GTK_LABEL(msg), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(msg), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(msg), PANGO_WRAP_WORD_CHAR);
     gtk_widget_set_hexpand(msg, TRUE);
 
     GtkWidget* status = gtk_label_new(mine ? "Sending…" : "RX");
@@ -338,6 +390,65 @@ void on_send_clicked(GtkButton*, gpointer user) {
 
 void on_entry_activate(GtkEntry*, gpointer user) {
     send_chat_entry(static_cast<AppState*>(user));
+}
+
+void append_file_history_row(AppState* st, const TransferHistoryItem& item) {
+    if (!st->file_history_list) return;
+    GtkWidget* row = adw_action_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), item.filename.c_str());
+    char sz[24], sub[128];
+    format_bytes(sz, sizeof(sz), item.bytes);
+    std::snprintf(sub, sizeof(sub), "%s · %s · %s",
+                  item.sending ? "Sent" : "Received", sz, item.note.c_str());
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row), sub);
+    adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 1);
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    GtkWidget* icon = gtk_image_new_from_icon_name(
+        item.ok ? "emblem-ok-symbolic" : "dialog-warning-symbolic");
+    adw_action_row_add_prefix(ADW_ACTION_ROW(row), icon);
+    gtk_list_box_prepend(GTK_LIST_BOX(st->file_history_list), row);
+}
+
+void on_file_dialog_done(GObject* source, GAsyncResult* res, gpointer user) {
+    auto* st = static_cast<AppState*>(user);
+    GError* error = nullptr;
+    GFile* file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), res, &error);
+    if (!file) {
+        if (error) g_error_free(error);
+        return;
+    }
+    char* path = g_file_get_path(file);
+    g_object_unref(file);
+    if (!path) {
+        show_toast(st, "Selected file has no local path");
+        return;
+    }
+    std::string err;
+    if (!st->files.start_send(path, now_ms(), &err)) {
+        show_toast(st, err.c_str());
+    }
+    g_free(path);
+    update_ui_state(st);
+}
+
+void on_send_file_clicked(GtkButton*, gpointer user) {
+    auto* st = static_cast<AppState*>(user);
+    GtkFileDialog* dlg = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dlg, "Send File over SPLDSL");
+    gtk_file_dialog_open(dlg, GTK_WINDOW(st->window), nullptr, on_file_dialog_done, st);
+    g_object_unref(dlg);
+}
+
+void on_cancel_file_clicked(GtkButton*, gpointer user) {
+    auto* st = static_cast<AppState*>(user);
+    st->files.cancel(now_ms(), true);
+    update_ui_state(st);
+}
+
+void on_open_folder_clicked(GtkButton*, gpointer user) {
+    auto* st = static_cast<AppState*>(user);
+    std::string uri = "file://" + st->files.download_dir();
+    g_app_info_launch_default_for_uri(uri.c_str(), nullptr, nullptr);
 }
 
 void draw_tone_chart(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer user) {
@@ -461,8 +572,18 @@ gboolean on_poll_tick(gpointer user) {
                     break;
                 }
             }
+        } else if (type == BleMsgType::BulkData && len >= 4) {
+            uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+            st->files.on_bulk_data(seq, data + 3, len - 3, now_ms());
+            dirty = true;
+        } else if (type == BleMsgType::BulkAck && len >= 3) {
+            uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+            st->files.on_bulk_ack(seq, now_ms());
+            dirty = true;
         }
     });
+
+    st->files.tick(now_ms());
 
     if (!ok) {
         disconnect_link(st, "Serial link disconnected");
@@ -498,8 +619,10 @@ gboolean on_poll_tick(gpointer user) {
 
 GtkWidget* make_action_row(const char* title, const char* subtitle) {
     GtkWidget* row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
     adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+    adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 1);
     return row;
 }
 
@@ -513,11 +636,14 @@ GtkWidget* build_voice_page(AppState* st) {
     gtk_widget_set_margin_start(box, 16);
     gtk_widget_set_margin_end(box, 16);
 
-    // Connection group
+    // Connection group (full-width row prevents dropdown text overflow)
     GtkWidget* conn_group = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(conn_group), "Modem (CDC 1 — SPLDSL Data)");
-    GtkWidget* conn_row = adw_action_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(conn_row), "Serial Port");
+    GtkWidget* conn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_top(conn_box, 10);
+    gtk_widget_set_margin_bottom(conn_box, 10);
+    gtk_widget_set_margin_start(conn_box, 12);
+    gtk_widget_set_margin_end(conn_box, 12);
 
     st->port_model = gtk_string_list_new(nullptr);
     st->port_dropdown = gtk_drop_down_new(G_LIST_MODEL(st->port_model), nullptr);
@@ -534,12 +660,18 @@ GtkWidget* build_voice_page(AppState* st) {
     gtk_widget_add_css_class(st->connect_btn, "suggested-action");
     g_signal_connect(st->connect_btn, "clicked", G_CALLBACK(on_connect_clicked), st);
 
-    GtkWidget* suffix = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_box_append(GTK_BOX(suffix), st->port_dropdown);
-    gtk_box_append(GTK_BOX(suffix), refresh_btn);
-    gtk_box_append(GTK_BOX(suffix), st->connect_btn);
-    adw_action_row_add_suffix(ADW_ACTION_ROW(conn_row), suffix);
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(conn_group), conn_row);
+    gtk_box_append(GTK_BOX(conn_box), st->port_dropdown);
+    gtk_box_append(GTK_BOX(conn_box), refresh_btn);
+    gtk_box_append(GTK_BOX(conn_box), st->connect_btn);
+
+    GtkWidget* conn_list = gtk_list_box_new();
+    gtk_widget_add_css_class(conn_list, "boxed-list");
+    GtkWidget* conn_row = gtk_list_box_row_new();
+    gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(conn_row), FALSE);
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(conn_row), FALSE);
+    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(conn_row), conn_box);
+    gtk_list_box_append(GTK_LIST_BOX(conn_list), conn_row);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(conn_group), conn_list);
     gtk_box_append(GTK_BOX(box), conn_group);
 
     // Call status group
@@ -608,6 +740,7 @@ GtkWidget* build_voice_page(AppState* st) {
 
     adw_clamp_set_child(ADW_CLAMP(clamp), box);
     GtkWidget* scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
     return scroll;
 }
@@ -620,6 +753,7 @@ GtkWidget* build_messages_page(AppState* st) {
     gtk_widget_set_margin_end(box, 12);
 
     st->msg_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(st->msg_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_widget_set_vexpand(st->msg_scroll, TRUE);
     st->msg_list = gtk_list_box_new();
     gtk_widget_add_css_class(st->msg_list, "boxed-list");
@@ -641,6 +775,70 @@ GtkWidget* build_messages_page(AppState* st) {
     gtk_box_append(GTK_BOX(entry_box), st->msg_send_btn);
     gtk_box_append(GTK_BOX(box), entry_box);
     return box;
+}
+
+GtkWidget* build_files_page(AppState* st) {
+    GtkWidget* clamp = adw_clamp_new();
+    adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 560);
+
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
+    gtk_widget_set_margin_top(box, 16);
+    gtk_widget_set_margin_bottom(box, 16);
+    gtk_widget_set_margin_start(box, 16);
+    gtk_widget_set_margin_end(box, 16);
+
+    GtkWidget* xfer_group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(xfer_group), "File Transfer (ARQ BulkData)");
+
+    st->file_name_row = make_action_row("Active File", "None");
+    st->file_status_row = make_action_row("Status", "Waiting for Showtime");
+    st->file_dir_row = make_action_row("Save Folder", st->files.download_dir().c_str());
+
+    GtkWidget* open_btn = gtk_button_new_with_label("Open Folder");
+    gtk_widget_set_valign(open_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(open_btn, "clicked", G_CALLBACK(on_open_folder_clicked), st);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(st->file_dir_row), open_btn);
+
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(xfer_group), st->file_name_row);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(xfer_group), st->file_status_row);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(xfer_group), st->file_dir_row);
+    gtk_box_append(GTK_BOX(box), xfer_group);
+
+    st->file_progress = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(st->file_progress), TRUE);
+    gtk_box_append(GTK_BOX(box), st->file_progress);
+
+    GtkWidget* btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_set_halign(btn_box, GTK_ALIGN_CENTER);
+
+    st->file_send_btn = gtk_button_new_with_label("Send File…");
+    gtk_widget_add_css_class(st->file_send_btn, "suggested-action");
+    gtk_widget_add_css_class(st->file_send_btn, "pill");
+    gtk_widget_set_size_request(st->file_send_btn, 140, 42);
+    g_signal_connect(st->file_send_btn, "clicked", G_CALLBACK(on_send_file_clicked), st);
+
+    st->file_cancel_btn = gtk_button_new_with_label("Cancel");
+    gtk_widget_add_css_class(st->file_cancel_btn, "destructive-action");
+    gtk_widget_add_css_class(st->file_cancel_btn, "pill");
+    gtk_widget_set_size_request(st->file_cancel_btn, 110, 42);
+    g_signal_connect(st->file_cancel_btn, "clicked", G_CALLBACK(on_cancel_file_clicked), st);
+
+    gtk_box_append(GTK_BOX(btn_box), st->file_send_btn);
+    gtk_box_append(GTK_BOX(btn_box), st->file_cancel_btn);
+    gtk_box_append(GTK_BOX(box), btn_box);
+
+    GtkWidget* hist_group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(hist_group), "Recent Transfers");
+    st->file_history_list = gtk_list_box_new();
+    gtk_widget_add_css_class(st->file_history_list, "boxed-list");
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(hist_group), st->file_history_list);
+    gtk_box_append(GTK_BOX(box), hist_group);
+
+    adw_clamp_set_child(ADW_CLAMP(clamp), box);
+    GtkWidget* scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
+    return scroll;
 }
 
 GtkWidget* build_line_page(AppState* st) {
@@ -685,6 +883,7 @@ GtkWidget* build_line_page(AppState* st) {
 
     adw_clamp_set_child(ADW_CLAMP(clamp), box);
     GtkWidget* scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
     return scroll;
 }
@@ -696,10 +895,20 @@ void on_activate(GtkApplication* app, gpointer user) {
     if (!st->audio.init(st->input_node, st->output_node, &aerr)) {
         g_warning("PipeWire init failed: %s", aerr.c_str());
     }
+    st->files.set_callbacks(
+        [st](uint16_t seq, const uint8_t* data, size_t len) {
+            return st->connected && st->link.send_bulk(seq, data, len);
+        },
+        [st](const TransferHistoryItem& item) {
+            append_file_history_row(st, item);
+            std::string toast = item.filename + ": " + item.note;
+            show_toast(st, toast.c_str());
+            update_ui_state(st);
+        });
 
     st->window = adw_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(st->window), "SPLDSL");
-    gtk_window_set_default_size(GTK_WINDOW(st->window), 620, 660);
+    gtk_window_set_default_size(GTK_WINDOW(st->window), 680, 700);
 
     GtkWidget* toolbar = adw_toolbar_view_new();
     GtkWidget* header = adw_header_bar_new();
@@ -720,6 +929,8 @@ void on_activate(GtkApplication* app, gpointer user) {
     (void)p_voice;
     adw_view_stack_add_titled_with_icon(
         ADW_VIEW_STACK(stack), build_messages_page(st), "messages", "Messages", "mail-message-new-symbolic");
+    adw_view_stack_add_titled_with_icon(
+        ADW_VIEW_STACK(stack), build_files_page(st), "files", "Files", "folder-documents-symbolic");
     adw_view_stack_add_titled_with_icon(
         ADW_VIEW_STACK(stack), build_line_page(st), "line", "Line", "network-transmit-receive-symbolic");
 

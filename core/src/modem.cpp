@@ -60,6 +60,13 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
             }
             break;
         }
+        case BleMsgType::BulkData: {
+            if (len >= 4) {
+                uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+                mac_.enqueue_bulk(seq, data + 3, len - 3);
+            }
+            break;
+        }
         case BleMsgType::Voice: {
             if (len >= 4) {
                 uint8_t codec_mode = data[1];
@@ -382,6 +389,14 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
         },
         [this](uint8_t mode, uint8_t seq, const uint8_t* vdata, size_t vlen) {
             size_t n = make_ble_voice_packet(mode, seq, vdata, vlen, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        },
+        [this](uint16_t seq, const uint8_t* bdata, size_t blen) {
+            size_t n = make_ble_bulk_packet(seq, bdata, blen, host_pkt_buf_, sizeof(host_pkt_buf_));
+            if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
+        },
+        [this](uint16_t seq) {
+            size_t n = make_ble_bulk_ack_packet(seq, host_pkt_buf_, sizeof(host_pkt_buf_));
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         });
 

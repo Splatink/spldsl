@@ -23,14 +23,23 @@ std::vector<SerialPortInfo> discover_data_ports() {
             if (name.size() > 5 && name.compare(name.size() - 5, 5, "-if02") == 0) {
                 std::string full = "/dev/serial/by-id/" + name;
                 std::string label = name;
+                std::string tty;
                 char resolved[PATH_MAX];
                 if (::realpath(full.c_str(), resolved)) {
                     std::string r = resolved;
                     auto pos = r.find_last_of('/');
-                    std::string tty = (pos != std::string::npos) ? r.substr(pos + 1) : r;
-                    label = name + " (" + tty + ")";
+                    tty = (pos != std::string::npos) ? r.substr(pos + 1) : r;
                 }
-                if (label.find("SPLDSL") != std::string::npos) {
+                if (name.find("SPLDSL_Modem_") != std::string::npos) {
+                    auto u1 = name.find("SPLDSL_Modem_") + 13;
+                    auto dash = name.find("-if", u1);
+                    std::string serial_id = (dash != std::string::npos) ? name.substr(u1, dash - u1) : name.substr(u1);
+                    std::string tail = (serial_id.size() > 4) ? serial_id.substr(serial_id.size() - 4) : serial_id;
+                    label = "SPLDSL \xE2\x80\xA6" + tail + (tty.empty() ? "" : (" (" + tty + ")"));
+                } else if (!tty.empty()) {
+                    label = tty;
+                }
+                if (name.find("SPLDSL") != std::string::npos) {
                     ports.insert(ports.begin(), {full, label});
                 } else {
                     ports.push_back({full, label});
@@ -142,6 +151,13 @@ bool SerialLink::send_text(uint16_t seq, const std::string& text) {
     uint8_t pkt[3 + kMaxTextPayload];
     size_t n = make_ble_text_packet(seq, reinterpret_cast<const uint8_t*>(text.data()),
                                     len, pkt, sizeof(pkt));
+    return n > 0 && send_packet(pkt, n);
+}
+
+bool SerialLink::send_bulk(uint16_t seq, const uint8_t* data, size_t len) {
+    if (!data || len == 0 || len > kMaxBulkPayload) return false;
+    uint8_t pkt[3 + kMaxBulkPayload];
+    size_t n = make_ble_bulk_packet(seq, data, len, pkt, sizeof(pkt));
     return n > 0 && send_packet(pkt, n);
 }
 

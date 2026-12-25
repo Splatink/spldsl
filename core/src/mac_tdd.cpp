@@ -78,6 +78,10 @@ void MacTdd::reset_to_dialing(bool count_dmt_failure) {
     rx_text_seq_ = 0xFFFF;
     rx_text_next_frag_ = 0;
     rx_text_len_ = 0;
+    last_rx_bulk_seq_ = 0xFFFF;
+    rx_bulk_seq_ = 0xFFFF;
+    rx_bulk_next_frag_ = 0;
+    rx_bulk_len_ = 0;
     has_pending_text_ack_ = false;
     pending_st_ack_seq_ = 0;
     st_in_flight_seq_ = 0;
@@ -122,6 +126,12 @@ void MacTdd::reset_to_dialing(bool count_dmt_failure) {
         pt.deferred = false;
         pt.frag_idx = pt.retries = 0;
         pt.last_sent_us = 0;
+    }
+    if (bulk_tx_.active) {
+        bulk_tx_.offset = bulk_tx_.last_chunk_len = 0;
+        bulk_tx_.deferred = false;
+        bulk_tx_.frag_idx = bulk_tx_.retries = 0;
+        bulk_tx_.last_sent_us = 0;
     }
     if (cfg_.role != NodeRole::Slave) {
         ++session_id_;
@@ -171,9 +181,18 @@ void MacTdd::enqueue_text(uint16_t seq, const uint8_t* data, size_t len) {
 
     PendingText& pt = text_queue_.push_back_slot();
     pt = PendingText{};
-    pt.seq = seq;
+    pt.seq = seq & 0x01FFu;
     std::memcpy(pt.data, data, len);
     pt.len = static_cast<uint8_t>(len);
+}
+
+void MacTdd::enqueue_bulk(uint16_t seq, const uint8_t* data, size_t len) {
+    if (!data || !len || len > kMaxBulkPayload) return;
+    bulk_tx_ = PendingBulk{};
+    bulk_tx_.active = true;
+    bulk_tx_.seq = static_cast<uint16_t>(0x0200u | (seq & 0x01FFu));
+    std::memcpy(bulk_tx_.data, data, len);
+    bulk_tx_.len = static_cast<uint8_t>(len);
 }
 
 void MacTdd::enqueue_voice(uint8_t codec_mode, uint8_t seq, const uint8_t* data, size_t len) {
@@ -727,6 +746,7 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
         }
 
         // Priority 2: Reliable ARQ Text message (with automatic fragmentation).
+        bool sent_arq_slot = false;
         if (!text_queue_.empty()) {
             PendingText& pt = text_queue_.front();
             bool due = (pt.last_chunk_len == 0) || ((now_us - pt.last_sent_us) >= kArqRetryUs);
@@ -735,8 +755,6 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
             } else if (due) {
                 size_t avail = (max_payload > frame_len + 3) ? (max_payload - frame_len - 3) : 0;
                 size_t remaining = (pt.offset < pt.len) ? (pt.len - pt.offset) : 0;
-                // Keep non-final fragments small enough to retry even at the
-                // 8-bit/symbol floor. A lost final ACK is deduplicated by message ID.
                 size_t chunk_len = std::min(avail, remaining);
                 if (pt.last_chunk_len && pt.last_chunk_len < remaining) {
                     chunk_len = avail >= pt.last_chunk_len ? pt.last_chunk_len : 0;
@@ -746,7 +764,7 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
                 pt.deferred = chunk_len == 0;
                 if (chunk_len > 0) {
                     bool more_frags = (pt.offset + chunk_len) < pt.len;
-                    uint16_t wire_seq = static_cast<uint16_t>((pt.seq & 0x03FFu) |
+                    uint16_t wire_seq = static_cast<uint16_t>((pt.seq & 0x01FFu) |
                                                               ((static_cast<uint16_t>(pt.frag_idx) & 0x3Fu) << 10));
                     flags |= 0x20u;
                     if (more_frags) flags |= 0x40u;
@@ -757,6 +775,38 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
                     pt.last_chunk_len = chunk_len;
                     pt.last_sent_us = now_us;
                     ++pt.retries;
+                    sent_arq_slot = true;
+                }
+            }
+        }
+        // Priority 2b: Reliable ARQ BulkData (file/image transfers) shares the ARQ slot via msg_seq bit 9 (0x0200).
+        if (!sent_arq_slot && bulk_tx_.active) {
+            bool due = (bulk_tx_.last_chunk_len == 0) || ((now_us - bulk_tx_.last_sent_us) >= kArqRetryUs);
+            if (due && bulk_tx_.retries > 16) {
+                bulk_tx_.active = false;
+            } else if (due) {
+                size_t avail = (max_payload > frame_len + 3) ? (max_payload - frame_len - 3) : 0;
+                size_t remaining = (bulk_tx_.offset < bulk_tx_.len) ? (bulk_tx_.len - bulk_tx_.offset) : 0;
+                size_t chunk_len = std::min(avail, remaining);
+                if (bulk_tx_.last_chunk_len && bulk_tx_.last_chunk_len < remaining) {
+                    chunk_len = avail >= bulk_tx_.last_chunk_len ? bulk_tx_.last_chunk_len : 0;
+                } else if (chunk_len < remaining) {
+                    chunk_len = std::min<size_t>(chunk_len, 200);
+                }
+                bulk_tx_.deferred = chunk_len == 0;
+                if (chunk_len > 0) {
+                    bool more_frags = (bulk_tx_.offset + chunk_len) < bulk_tx_.len;
+                    uint16_t wire_seq = static_cast<uint16_t>((bulk_tx_.seq & 0x03FFu) |
+                                                              ((static_cast<uint16_t>(bulk_tx_.frag_idx) & 0x3Fu) << 10));
+                    flags |= 0x20u;
+                    if (more_frags) flags |= 0x40u;
+                    push_byte(static_cast<uint8_t>(wire_seq & 0xFFu));
+                    push_byte(static_cast<uint8_t>((wire_seq >> 8) & 0xFFu));
+                    push_byte(static_cast<uint8_t>(chunk_len));
+                    push_bytes(bulk_tx_.data + bulk_tx_.offset, chunk_len);
+                    bulk_tx_.last_chunk_len = chunk_len;
+                    bulk_tx_.last_sent_us = now_us;
+                    ++bulk_tx_.retries;
                 }
             }
         }
@@ -817,7 +867,9 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
                          uint64_t now_us,
                          const std::function<void(uint16_t seq, const uint8_t*, size_t)>& on_text,
                          const std::function<void(uint16_t seq)>& on_text_ack,
-                         const std::function<void(uint8_t mode, uint8_t seq, const uint8_t*, size_t)>& on_voice) {
+                         const std::function<void(uint8_t mode, uint8_t seq, const uint8_t*, size_t)>& on_voice,
+                         const std::function<void(uint16_t seq, const uint8_t*, size_t)>& on_bulk,
+                         const std::function<void(uint16_t seq)>& on_bulk_ack) {
     if (!frame || len < kMacHeaderBytes || len > kMaxFrameBytes) return false;
 
     const uint8_t flags = frame[0];
@@ -1074,9 +1126,26 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
 
     if (flags & 0x08u) {
         uint16_t ack_seq = static_cast<uint16_t>(frame[4]) | (static_cast<uint16_t>(frame[5]) << 8);
-        if (!text_queue_.empty()) {
+        if (ack_seq & 0x0200u) {
+            if (bulk_tx_.active) {
+                uint16_t expected_wire_seq = static_cast<uint16_t>((bulk_tx_.seq & 0x03FFu) |
+                                                                   ((static_cast<uint16_t>(bulk_tx_.frag_idx) & 0x3Fu) << 10));
+                if (ack_seq == expected_wire_seq && bulk_tx_.last_chunk_len > 0) {
+                    bulk_tx_.offset += bulk_tx_.last_chunk_len;
+                    bulk_tx_.last_chunk_len = 0;
+                    ++bulk_tx_.frag_idx;
+                    bulk_tx_.last_sent_us = 0;
+                    bulk_tx_.retries = 0;
+                    if (bulk_tx_.offset >= bulk_tx_.len) {
+                        uint16_t orig_seq = bulk_tx_.seq & 0x01FFu;
+                        bulk_tx_.active = false;
+                        if (on_bulk_ack) on_bulk_ack(orig_seq);
+                    }
+                }
+            }
+        } else if (!text_queue_.empty()) {
             PendingText& pt = text_queue_.front();
-            uint16_t expected_wire_seq = static_cast<uint16_t>((pt.seq & 0x03FFu) |
+            uint16_t expected_wire_seq = static_cast<uint16_t>((pt.seq & 0x01FFu) |
                                                                ((static_cast<uint16_t>(pt.frag_idx) & 0x3Fu) << 10));
             if (ack_seq == expected_wire_seq && pt.last_chunk_len > 0) {
                 pt.offset += pt.last_chunk_len;
@@ -1126,26 +1195,51 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             uint16_t msg_seq = wire_seq & 0x03FFu;
             uint8_t frag_idx = static_cast<uint8_t>((wire_seq >> 10) & 0x3Fu);
 
-            const bool completed = msg_seq == last_rx_text_seq_ && rx_text_len_ == 0;
-            const bool duplicate = msg_seq == rx_text_seq_ && frag_idx < rx_text_next_frag_;
-            if (!completed && !duplicate) {
-                if (frag_idx == 0) {
-                    rx_text_seq_ = msg_seq;
-                    rx_text_next_frag_ = 0;
-                    rx_text_len_ = 0;
+            if (msg_seq & 0x0200u) {
+                const bool completed = msg_seq == last_rx_bulk_seq_ && rx_bulk_len_ == 0;
+                const bool duplicate = msg_seq == rx_bulk_seq_ && frag_idx < rx_bulk_next_frag_;
+                if (!completed && !duplicate) {
+                    if (frag_idx == 0) {
+                        rx_bulk_seq_ = msg_seq;
+                        rx_bulk_next_frag_ = 0;
+                        rx_bulk_len_ = 0;
+                    }
+                    if (msg_seq != rx_bulk_seq_ || frag_idx != rx_bulk_next_frag_ ||
+                        rx_bulk_len_ + tlen + more_frags > kMaxBulkPayload) {
+                        return true;
+                    }
+                    std::memcpy(rx_bulk_buf_ + rx_bulk_len_, frame + pos, tlen);
+                    rx_bulk_len_ += tlen;
+                    ++rx_bulk_next_frag_;
+                    if (!more_frags) {
+                        last_rx_bulk_seq_ = msg_seq;
+                        if (on_bulk) on_bulk(msg_seq & 0x01FFu, rx_bulk_buf_, rx_bulk_len_);
+                        rx_bulk_len_ = 0;
+                        rx_bulk_next_frag_ = 0;
+                    }
                 }
-                if (msg_seq != rx_text_seq_ || frag_idx != rx_text_next_frag_ ||
-                    rx_text_len_ + tlen + more_frags > kMaxTextPayload) {
-                    return true;
-                }
-                std::memcpy(rx_text_buf_ + rx_text_len_, frame + pos, tlen);
-                rx_text_len_ += tlen;
-                ++rx_text_next_frag_;
-                if (!more_frags) {
-                    last_rx_text_seq_ = msg_seq;
-                    if (on_text) on_text(msg_seq, rx_text_buf_, rx_text_len_);
-                    rx_text_len_ = 0;
-                    rx_text_next_frag_ = 0;
+            } else {
+                const bool completed = msg_seq == last_rx_text_seq_ && rx_text_len_ == 0;
+                const bool duplicate = msg_seq == rx_text_seq_ && frag_idx < rx_text_next_frag_;
+                if (!completed && !duplicate) {
+                    if (frag_idx == 0) {
+                        rx_text_seq_ = msg_seq;
+                        rx_text_next_frag_ = 0;
+                        rx_text_len_ = 0;
+                    }
+                    if (msg_seq != rx_text_seq_ || frag_idx != rx_text_next_frag_ ||
+                        rx_text_len_ + tlen + more_frags > kMaxTextPayload) {
+                        return true;
+                    }
+                    std::memcpy(rx_text_buf_ + rx_text_len_, frame + pos, tlen);
+                    rx_text_len_ += tlen;
+                    ++rx_text_next_frag_;
+                    if (!more_frags) {
+                        last_rx_text_seq_ = msg_seq;
+                        if (on_text) on_text(msg_seq, rx_text_buf_, rx_text_len_);
+                        rx_text_len_ = 0;
+                        rx_text_next_frag_ = 0;
+                    }
                 }
             }
             has_pending_text_ack_ = true;

@@ -419,6 +419,30 @@ int main() {
         auto bsa = s5.build_tx_frame(t, bl_s);
         CHECK(m5.on_rx_frame(bsa.data(), bsa.size(), clean_snr, t, {}, {}, {}));
         CHECK(m5.link_state() == LinkState::Showtime);
+
+        // Verify BulkData (240 B) ARQ round-trip on the shared ARQ slot (msg_seq bit 9).
+        uint8_t bulk_tx[kMaxBulkPayload];
+        for (size_t i = 0; i < sizeof(bulk_tx); ++i) bulk_tx[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+        m5.enqueue_bulk(12, bulk_tx, sizeof(bulk_tx));
+        bool bulk_rx_ok = false;
+        bool bulk_ack_ok = false;
+        for (int i = 0; i < 6 && !(bulk_rx_ok && bulk_ack_ok); ++i) {
+            t += 70000;
+            auto mf = m5.build_tx_frame(t, bl_m);
+            CHECK(s5.on_rx_frame(mf.data(), mf.size(), clean_snr, t, {}, {}, {},
+                                 [&](uint16_t seq, const uint8_t* p, size_t n) {
+                                     if (seq == 12 && n == sizeof(bulk_tx) &&
+                                         std::memcmp(p, bulk_tx, sizeof(bulk_tx)) == 0) {
+                                         bulk_rx_ok = true;
+                                     }
+                                 }, {}));
+            auto sf = s5.build_tx_frame(t, bl_s);
+            CHECK(m5.on_rx_frame(sf.data(), sf.size(), clean_snr, t, {}, {}, {}, {},
+                                 [&](uint16_t seq) {
+                                     if (seq == 12) bulk_ack_ok = true;
+                                 }));
+        }
+        CHECK(bulk_rx_ok && bulk_ack_ok);
     }
 
     std::cout << "All MAC TDD-DMT unit tests passed!\n";

@@ -37,6 +37,7 @@ public:
     bool send_packet(const uint8_t* data, size_t len);
     bool send_call_control(uint8_t action);
     bool send_text(uint16_t seq, const std::string& text);
+    bool send_bulk(uint16_t seq, const uint8_t* data, size_t len);
 
     // Poll up to timeout_ms for incoming bytes and invoke cb for each decoded frame.
     // Returns false if the device disconnected or hit a fatal I/O error.

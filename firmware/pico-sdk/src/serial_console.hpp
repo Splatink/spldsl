@@ -126,7 +126,7 @@ private:
     static constexpr size_t kMaxChatEntries = 24;
     static constexpr size_t kMaxCliLine = 96;
     static constexpr size_t kMaxCliHistory = 16;
-    static constexpr uint16_t kChatSeqMask = 0x03FFu;
+    static constexpr uint16_t kChatSeqMask = 0x01FFu; // 0..511 reserved for Text; 512..1023 for BulkData
 
     enum class MsgStatus : uint8_t {
         Received = 0,

@@ -209,6 +209,26 @@ size_t make_ble_call_state_packet(CallState call_state, VoiceCodec active_codec,
     return kCallStatePacketBytes;
 }
 
+size_t make_ble_bulk_packet(uint16_t seq, const uint8_t* data, size_t len, uint8_t* out, size_t max_len) {
+    if (!out || len > kMaxBulkPayload || (!data && len) || max_len < 3 + len) return 0;
+    size_t off = 0;
+    out[off++] = static_cast<uint8_t>(BleMsgType::BulkData);
+    write_u16(out, off, seq);
+    if (len) {
+        std::memcpy(out + off, data, len);
+        off += len;
+    }
+    return off;
+}
+
+size_t make_ble_bulk_ack_packet(uint16_t seq, uint8_t* out, size_t max_len) {
+    if (!out || max_len < 3) return 0;
+    size_t off = 0;
+    out[off++] = static_cast<uint8_t>(BleMsgType::BulkAck);
+    write_u16(out, off, seq);
+    return off;
+}
+
 std::vector<uint8_t> make_ble_text_packet(uint16_t seq, const uint8_t* text, size_t len) {
     if (len > kMaxTextPayload || (!text && len)) return {};
     std::vector<uint8_t> out(3 + len);
