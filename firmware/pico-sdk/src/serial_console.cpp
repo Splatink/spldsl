@@ -108,7 +108,7 @@ void SerialConsole::write_str(const char* s) {
 }
 
 void SerialConsole::write_fmt(const char* fmt, ...) {
-    char buf[256];
+    char buf[512];
     va_list ap;
     va_start(ap, fmt);
     int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);

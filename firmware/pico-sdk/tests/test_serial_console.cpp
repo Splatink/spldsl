@@ -249,6 +249,7 @@ void test_cisco_cli() {
     feed_str(console, "sh int dsl 0\r", t);
     assert(h.out.find("dsl 0 is up, line protocol is Showtime") != std::string::npos);
     assert(h.out.find("Est. attenuation") != std::string::npos);
+    assert(h.out.find("Signal-to-noise:") != std::string::npos);
 
     h.clear_out();
     feed_str(console, "sh dsl t\r", t);
