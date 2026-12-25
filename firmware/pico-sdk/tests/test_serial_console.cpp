@@ -69,49 +69,47 @@ StatsSnapshot make_showtime_stats() {
     return s;
 }
 
-void test_slip_coexistence() {
+void test_console_session_lifecycle() {
     Harness h;
     SerialConsole console("SPLDSL-PICO-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
     uint64_t t = 1000000;
 
-    assert(console.mode() == SerialConsole::Mode::Slip);
+    assert(!console.session_active());
 
-    // Send a SLIP TX frame containing an escaped 0xC0 byte: [0xC0][0x03][0x01][0xDB 0xDC][0xC0]
-    const uint8_t frame[] = {0xC0, 0x03, 0x01, 0xDB, 0xDC, 0xC0};
-    for (uint8_t b : frame) console.on_rx_byte(b, t);
-    assert(console.mode() == SerialConsole::Mode::Slip);
-    assert(h.tx_packets.size() == 1);
-    assert(h.tx_packets[0].size() == 2);
-    assert(h.tx_packets[0][0] == 0x01 && h.tx_packets[0][1] == 0xC0);
-
-    // Stats update in SLIP mode emits SLIP frame on channel 0x02
+    // Stats update while idle emits no unsolicited binary frames
     h.clear_out();
     auto snap = make_showtime_stats();
-    auto raw = serialize_stats(snap);
     PhyCounters phy;
     phy.tx_dur_us = 14200;
     phy.demod_us = 9100;
-    console.on_stats_update(snap, raw.data(), raw.size(), phy, t);
-    assert(!h.out.empty());
-    assert(static_cast<uint8_t>(h.out.front()) == 0xC0);
-    assert(static_cast<uint8_t>(h.out[1]) == 0x02);
-    assert(static_cast<uint8_t>(h.out.back()) == 0xC0);
+    console.on_stats_update(snap, phy, t);
+    assert(h.out.empty());
 
-    // Pressing Enter switches directly from SLIP -> CLI
+    // Pressing Enter starts the Cisco IOS CLI session directly at '#'
     h.clear_out();
     console.on_rx_byte('\r', t += 10000);
-    assert(console.mode() == SerialConsole::Mode::Cli);
+    assert(console.session_active());
     assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
 
-    // Receiving a valid SLIP TX frame while in CLI auto-switches back to SLIP!
-    h.clear_tx();
-    const uint8_t retrain_slip[] = {0xC0, 0x03, 0x04, 0x01, 0x00, 0xC0};
-    for (uint8_t b : retrain_slip) console.on_rx_byte(b, t += 1000);
-    assert(console.mode() == SerialConsole::Mode::Slip);
-    assert(h.tx_packets.size() == 1);
-    assert(h.tx_packets[0].size() == 3 && h.tx_packets[0][0] == 0x04 && h.tx_packets[0][1] == 0x01);
+    // `exit` closes session cleanly; pressing Enter reconnects
+    h.clear_out();
+    feed_str(console, "exit\r", t);
+    assert(!console.session_active());
+    assert(h.out.find("Console session closed") != std::string::npos);
 
-    std::printf("  [PASS] SLIP coexistence & auto-switching\n");
+    h.clear_out();
+    console.on_rx_byte('\r', t += 10000);
+    assert(console.session_active());
+    assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
+
+    // USB disconnect closes session and resets mode
+    feed_str(console, "conf t\r", t);
+    assert(console.cli_mode() == SerialConsole::CliMode::Config);
+    console.tick(t += 10000, false);
+    assert(!console.session_active());
+    assert(console.cli_mode() == SerialConsole::CliMode::Exec);
+
+    std::printf("  [PASS] Console session lifecycle & USB disconnect reset\n");
 }
 
 void test_cisco_cli() {
@@ -119,14 +117,13 @@ void test_cisco_cli() {
     SerialConsole console("SPLDSL-PICO-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
     uint64_t t = 1000000;
     auto snap = make_showtime_stats();
-    auto raw = serialize_stats(snap);
     PhyCounters phy;
-    console.on_stats_update(snap, raw.data(), raw.size(), phy, t);
+    console.on_stats_update(snap, phy, t);
 
     // Pressing Enter enters CLI directly at '#'
     h.clear_out();
     console.on_rx_byte('\r', t += 1000);
-    assert(console.mode() == SerialConsole::Mode::Cli);
+    assert(console.session_active());
     assert(console.cli_mode() == SerialConsole::CliMode::Exec);
     assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
 
@@ -185,7 +182,7 @@ void test_cisco_cli() {
 
     // Bidirectional TX + RX bandwidth test via `test bandwidth start` & `show bandwidth`
     h.clear_tx();
-    feed_str(console, "test bw start\r", t);
+    feed_str(console, "test band start\r", t);
     assert(console.speedtest_running());
     assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::SpeedTest) &&
            h.tx_packets[0][1] == 1);
@@ -197,7 +194,7 @@ void test_cisco_cli() {
     assert(h.out.find("RX 78.0 kbps") != std::string::npos);
 
     h.clear_out();
-    feed_str(console, "sh bw\r", t);
+    feed_str(console, "sh band\r", t);
     assert(h.out.find("TX Goodput") != std::string::npos);
     assert(h.out.find("80.0 kbps") != std::string::npos);
     assert(h.out.find("RX Goodput") != std::string::npos);
@@ -287,9 +284,9 @@ void test_cisco_cli() {
     std::string sent_txt(reinterpret_cast<const char*>(h.tx_packets[0].data() + 3), h.tx_packets[0].size() - 3);
     assert(sent_txt == "hello from cisco cli");
 
-    // Exit CLI back to SLIP
+    // Close CLI session cleanly
     feed_str(console, "exit\r", t);
-    assert(console.mode() == SerialConsole::Mode::Slip);
+    assert(!console.session_active());
 
     std::printf("  [PASS] Cisco-like CLI (brief views, deduplicated commands, real DSL config, exit)\n");
 }
@@ -299,13 +296,12 @@ void test_cli_diagnostics_and_monitor() {
     SerialConsole console("SPLDSL-PICO-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
     uint64_t t = 1000000;
     auto snap = make_showtime_stats();
-    auto raw = serialize_stats(snap);
     PhyCounters phy;
-    console.on_stats_update(snap, raw.data(), raw.size(), phy, t);
+    console.on_stats_update(snap, phy, t);
 
     // Enter CLI
     console.on_rx_byte('\r', t += 1000);
-    assert(console.mode() == SerialConsole::Mode::Cli);
+    assert(console.session_active());
 
     // `test ?` lists deduplicated subcommands (no ping under test)
     h.clear_out();
@@ -354,10 +350,9 @@ void test_cli_diagnostics_and_monitor() {
     assert(!h.tx_packets.empty() && h.tx_packets.back()[0] == static_cast<uint8_t>(BleMsgType::Config));
     auto training_snap = snap;
     training_snap.link_state = LinkState::Training;
-    auto training_raw = serialize_stats(training_snap);
-    console.on_stats_update(training_snap, training_raw.data(), training_raw.size(), phy, t += 300000);
+    console.on_stats_update(training_snap, phy, t += 300000);
     assert(console.retrain_test_running());
-    console.on_stats_update(snap, raw.data(), raw.size(), phy, t += 700000);
+    console.on_stats_update(snap, phy, t += 700000);
     assert(!console.retrain_test_running());
     assert(h.out.find("%TEST-6-RETRAIN: PASS") != std::string::npos);
 
@@ -381,7 +376,7 @@ void test_cli_diagnostics_and_monitor() {
 
     // Stats update triggers live refresh
     h.clear_out();
-    console.on_stats_update(snap, raw.data(), raw.size(), phy, t += 250000);
+    console.on_stats_update(snap, phy, t += 250000);
     assert(h.out.find("SPLDSL Live Monitor [counters]") != std::string::npos);
 
     // Quit monitor with 'q'
@@ -390,13 +385,12 @@ void test_cli_diagnostics_and_monitor() {
     assert(console.monitor_view() == SerialConsole::MonitorView::None);
     assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
 
-    // SLIP frame while in monitor cleanly exits monitor and returns to SLIP mode
+    // USB disconnect while in monitor cleanly exits monitor and closes session
     feed_str(console, "monitor scope\r", t);
     assert(console.monitor_view() == SerialConsole::MonitorView::Scope);
-    const uint8_t slip_tx[] = {0xC0, 0x03, 0x04, 0x01, 0x00, 0xC0};
-    for (uint8_t b : slip_tx) console.on_rx_byte(b, t += 1000);
+    console.tick(t += 10000, false);
     assert(console.monitor_view() == SerialConsole::MonitorView::None);
-    assert(console.mode() == SerialConsole::Mode::Slip);
+    assert(!console.session_active());
 
     std::printf("  [PASS] Expanded test subcommands (line/tones/ping/retrain) & live monitor\n");
 }
@@ -405,7 +399,7 @@ void test_cli_diagnostics_and_monitor() {
 
 int main() {
     std::printf("Running test_serial_console...\n");
-    test_slip_coexistence();
+    test_console_session_lifecycle();
     test_cisco_cli();
     test_cli_diagnostics_and_monitor();
     std::printf("ALL test_serial_console PASSED!\n");

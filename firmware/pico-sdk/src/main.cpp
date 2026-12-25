@@ -15,7 +15,7 @@ namespace {
 
 constexpr uint kStatusLedGpio = 15;
 
-// SLIP framing and Cisco-like CLI are handled on Core 0 by SerialConsole.
+// Cisco IOS-like serial CLI is handled on Core 0 by SerialConsole.
 
 // Lock-free SPSC packet ring buffer for inter-core communication (Core 0 <-> Core 1).
 template <size_t Depth, size_t MaxBytes>
@@ -59,27 +59,19 @@ private:
 // Lock-free double-buffered latest-stats mailbox (producer = Core 1, consumer = Core 0).
 class StatsMailbox {
 public:
-    void publish(const uint8_t* data, size_t len, const spldsl::StatsSnapshot& snap) {
-        if (!data || len == 0 || len > 256) return;
+    void publish(const spldsl::StatsSnapshot& snap) {
         uint32_t next_idx = active_idx_ ^ 1u;
-        std::memcpy(buf_[next_idx], data, len);
-        len_[next_idx] = static_cast<uint16_t>(len);
         snap_[next_idx] = snap;
         __dmb();
         active_idx_ = next_idx;
         ++seq_;
     }
 
-    bool consume(uint8_t* out_data, size_t max_len, size_t& out_len,
-                 spldsl::StatsSnapshot& out_snap, uint32_t& last_seq) const {
+    bool consume(spldsl::StatsSnapshot& out_snap, uint32_t& last_seq) const {
         uint32_t s = seq_;
         if (s == last_seq) return false;
         __dmb();
         uint32_t idx = active_idx_;
-        uint16_t n = len_[idx];
-        if (n > max_len) n = static_cast<uint16_t>(max_len);
-        std::memcpy(out_data, buf_[idx], n);
-        out_len = n;
         out_snap = snap_[idx];
         __dmb();
         last_seq = s;
@@ -87,8 +79,6 @@ public:
     }
 
 private:
-    uint8_t buf_[2][256] = {};
-    uint16_t len_[2] = {};
     spldsl::StatsSnapshot snap_[2] = {};
     volatile uint32_t active_idx_ = 0;
     volatile uint32_t seq_ = 0;
@@ -118,7 +108,7 @@ public:
     bool send_stats_notification(const uint8_t* data, size_t len) override {
         spldsl::StatsSnapshot snap;
         spldsl::deserialize_stats(data, len, snap);
-        g_c1_to_c0_stats.publish(data, len, snap);
+        g_c1_to_c0_stats.publish(snap);
         return true;
     }
 };
@@ -191,7 +181,7 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 } // namespace
 
-// Core 0: USB CDC host bridge (binary SLIP + Cisco-like CLI) and GPIO15 status LED.
+// Core 0: USB CDC Cisco IOS-like CLI and GPIO15 status LED.
 int main() {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
@@ -213,7 +203,6 @@ int main() {
         usb_output_cb, c0_to_c1_tx_cb, nullptr);
 
     static uint8_t pkt_buf[256];
-    static uint8_t stats_raw[256];
     static spldsl::StatsSnapshot latest_stats;
     uint32_t last_stats_seq = 0;
 
@@ -221,7 +210,7 @@ int main() {
         bool did_work = false;
         uint64_t now = g_clock_hal.now_us();
 
-        // 1. Read incoming bytes from USB CDC (SLIP frames or CLI input).
+        // 1. Read incoming bytes from USB CDC CLI input.
         for (int n = 0; n < 64; ++n) {
             int ch = getchar_timeout_us(0);
             if (ch == PICO_ERROR_TIMEOUT) break;
@@ -229,7 +218,7 @@ int main() {
             console.on_rx_byte(static_cast<uint8_t>(ch), now);
         }
 
-        // 2. Forward Core 1 decoded RX packets -> SerialConsole (SLIP / CLI).
+        // 2. Forward Core 1 decoded RX packets -> SerialConsole.
         size_t len = 0;
         while (g_c1_to_c0_rx.pop(pkt_buf, sizeof(pkt_buf), len)) {
             did_work = true;
@@ -237,13 +226,12 @@ int main() {
         }
 
         // 3. Forward Core 1 telemetry snapshot -> SerialConsole.
-        size_t stats_len = 0;
-        if (g_c1_to_c0_stats.consume(stats_raw, sizeof(stats_raw), stats_len, latest_stats, last_stats_seq)) {
+        if (g_c1_to_c0_stats.consume(latest_stats, last_stats_seq)) {
             did_work = true;
-            console.on_stats_update(latest_stats, stats_raw, stats_len, snapshot_phy_counters(), now);
+            console.on_stats_update(latest_stats, snapshot_phy_counters(), now);
         }
 
-        // 4. Update GPIO15 status LED and periodic console tick (1 Hz SLIP log).
+        // 4. Update GPIO15 status LED and periodic console tick.
         now = g_clock_hal.now_us();
         update_status_led(static_cast<spldsl::LinkState>(g_live_link_state), now);
         console.tick(now, stdio_usb_connected());

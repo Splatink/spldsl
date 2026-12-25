@@ -27,11 +27,6 @@ struct SpeedTestSample {
 
 class SerialConsole {
 public:
-    enum class Mode : uint8_t {
-        Slip = 0,
-        Cli = 1,
-    };
-
     enum class CliMode : uint8_t {
         Exec = 0,       // hostname#
         Config = 1,     // hostname(config)#
@@ -56,25 +51,24 @@ public:
     // Feed a single incoming byte from USB CDC.
     void on_rx_byte(uint8_t b, uint64_t now_us);
 
-    // Notify console of USB disconnect (resets cleanly to SLIP mode for next session).
+    // Notify console of USB disconnect (closes active CLI session cleanly).
     void on_usb_disconnected();
 
-    // Feed incoming telemetry snapshot & raw bytes from Core 1.
-    void on_stats_update(const StatsSnapshot& snap, const uint8_t* raw, size_t raw_len,
-                         const PhyCounters& phy, uint64_t now_us);
+    // Feed incoming telemetry snapshot from Core 1.
+    void on_stats_update(const StatsSnapshot& snap, const PhyCounters& phy, uint64_t now_us);
 
     // Feed incoming RX packet from Core 1 (Text, TextAck, Voice, SpeedTest).
     void on_rx_packet(const uint8_t* data, size_t len, uint64_t now_us);
 
-    // Periodic tick from Core 0 (handles 1 Hz SLIP log emission).
+    // Periodic tick from Core 0 (handles ping/retrain timeouts and USB disconnect).
     void tick(uint64_t now_us, bool usb_connected);
 
-    // Explicit mode switches (also usable by tests).
-    void enter_cli(uint64_t now_us, bool show_banner = true);
-    void enter_slip();
+    // Explicit session control (also usable by tests).
+    void start_session(uint64_t now_us, bool show_banner = true);
+    void end_session();
 
     // Inspection accessors.
-    Mode mode() const { return mode_; }
+    bool session_active() const { return session_active_; }
     CliMode cli_mode() const { return cli_mode_; }
     MonitorView monitor_view() const { return monitor_view_; }
     bool ping_running() const { return ping_active_; }
@@ -87,7 +81,6 @@ public:
 
 private:
     static constexpr size_t kMaxHostname = 24;
-    static constexpr size_t kMaxSlipBuf = 280;
     static constexpr size_t kMaxLogEntries = 48;
     static constexpr size_t kMaxLogText = 64;
     static constexpr size_t kMaxChatEntries = 24;
@@ -127,8 +120,6 @@ private:
     void write_raw(const uint8_t* data, size_t len);
     void write_str(const char* s);
     void write_fmt(const char* fmt, ...);
-    void slip_send_byte(uint8_t b);
-    void slip_send_frame(uint8_t channel, const uint8_t* data, size_t len);
 
     // State & telemetry helpers
     void add_log(uint64_t now_us, const char* fmt, ...);
@@ -146,9 +137,6 @@ private:
     bool action_apply_config(uint64_t now_us, const char* log_reason);
     bool action_speedtest(bool start, uint64_t now_us);
     bool action_send_text(const char* text, uint64_t now_us, uint16_t* out_seq = nullptr);
-
-    // SLIP parser helper (shared across modes for seamless auto-switch back to SLIP)
-    bool feed_slip_byte(uint8_t b);
 
     // CLI methods (Cisco IOS-like)
     void handle_cli_byte(uint8_t b, uint64_t now_us);
@@ -195,16 +183,9 @@ private:
     NodeRole default_role_ = NodeRole::Master;
     ModemConfig dsl_cfg_ = {};
 
-    // Mode & timing
-    Mode mode_ = Mode::Slip;
+    // Session & timing
+    bool session_active_ = false;
     uint64_t boot_us_ = 0;
-    uint64_t last_slip_log_us_ = 0;
-
-    // SLIP receiver state
-    uint8_t slip_buf_[kMaxSlipBuf] = {};
-    size_t slip_len_ = 0;
-    bool slip_in_frame_ = false;
-    bool slip_in_esc_ = false;
 
     // ANSI escape sequence decoder state
     uint8_t esc_state_ = 0; // 0=none, 1=got ESC, 2=got CSI '['

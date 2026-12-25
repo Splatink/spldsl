@@ -34,7 +34,7 @@ constexpr size_t kDmtDataTones = (kDmtLastTone - kDmtFirstTone + 1) - 2; // 26 d
 constexpr size_t kMaxFrameBytes = 1024;
 constexpr size_t kMaxTextPayload = 64;
 // 252 bytes fits two coalesced 20 ms 48 kbps Opus frames (2 * 121 = 242 B)
-// while keeping the MAC frame <= 256 B (Rate-1/2 FEC) and USB/SLIP packet <= 255 B.
+// while keeping the MAC frame <= 256 B (Rate-1/2 FEC).
 constexpr size_t kMaxVoicePayload = 252;
 
 // Maximum TX / ADC RX burst buffer size in samples.

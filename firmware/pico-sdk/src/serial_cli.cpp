@@ -20,7 +20,7 @@ struct CmdHelp {
 constexpr CmdHelp kExecCmds[] = {
     {"clear",     "Reset counters, logs, messages, or retrain dsl 0"},
     {"configure", "Enter global configuration mode (configure terminal)"},
-    {"exit",      "Exit CLI and return to binary SLIP mode"},
+    {"exit",      "Close the current console session"},
     {"help",      "Description of the interactive help system"},
     {"monitor",   "Live real-time ANSI monitor (interface|tones|scope|spectrum|counters)"},
     {"no",        "Negate a command (no terminal monitor)"},
@@ -340,7 +340,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
             cli_push_history(s);
             cli_execute_line(s, now_us);
         }
-        if (mode_ == Mode::Cli && monitor_view_ == MonitorView::None && !ping_active_) {
+        if (session_active_ && monitor_view_ == MonitorView::None && !ping_active_) {
             cli_print_prompt();
         }
         return;
@@ -739,7 +739,7 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
 
     const char* cmd = kExecCmds[m].name;
     if (std::strcmp(cmd, "exit") == 0) {
-        enter_slip();
+        end_session();
         return;
     }
     if (std::strcmp(cmd, "help") == 0) {
@@ -747,7 +747,7 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
                   "  Type '?' at any prompt for context-sensitive command help.\r\n"
                   "  Use Tab for command completion and Up/Down for command history.\r\n"
                   "  Use 'configure terminal' -> 'interface dsl 0' to configure DSL line settings.\r\n"
-                  "  Use 'show interfaces brief' for a one-line status summary, 'exit' for binary SLIP.\r\n");
+                  "  Use 'show interfaces brief' for a one-line status summary, 'exit' to close session.\r\n");
         return;
     }
     if (std::strcmp(cmd, "show") == 0) {
@@ -1162,7 +1162,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "  Uptime       : %s\r\n"
                   "  Baseband PHY : 250 kHz, 64-pt Q15 FFT, 12-sample CP, 26 data tones + 2 pilots\r\n"
                   "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM, K=5 Soft Viterbi FEC\r\n"
-                  "  Console      : USB CDC (binary SLIP + Cisco IOS-like CLI)\r\n",
+                  "  Console      : USB CDC (Cisco IOS-like CLI)\r\n",
                   hostname_, default_node_name_, role_name(dsl_cfg_.role), up);
         return;
     }
@@ -1595,7 +1595,7 @@ void SerialConsole::cli_finish_ping(uint64_t now_us, bool aborted) {
                   aborted ? " (aborted)" : "");
         add_log(now_us, "Ping test 0/%u (failed)", static_cast<unsigned>(ping_sent_));
     }
-    if (!aborted && mode_ == Mode::Cli && monitor_view_ == MonitorView::None) {
+    if (!aborted && session_active_ && monitor_view_ == MonitorView::None) {
         cli_print_prompt();
     }
 }
@@ -1806,7 +1806,7 @@ void SerialConsole::cli_exit_monitor(bool print_prompt) {
     if (monitor_view_ == MonitorView::None) return;
     monitor_view_ = MonitorView::None;
     write_str("\x1b[?25h\r\n");
-    if (print_prompt && mode_ == Mode::Cli) {
+    if (print_prompt && session_active_) {
         cli_print_prompt();
     }
 }

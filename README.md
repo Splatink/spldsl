@@ -1,6 +1,6 @@
 # SPLDSL — Mini-ADSL (TDD-DMT / OFDM) Copper Wireline Modem
 
-Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico W (RP2040, Master, `SPLDSL-PICO-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-PICO-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI**, binary SLIP host interface, and desktop channel simulator and unit tests (`sim/`).
+Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico W (RP2040, Master, `SPLDSL-PICO-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-PICO-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
 
 ## Hardware Wiring (Both Boards — Differential TDD)
 - **TX+ / TX−**:
@@ -19,7 +19,7 @@ Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for *
   - **Showtime**: solid on
 
 ## Dual-Core & DMT/OFDM Architecture
-- **Core 0**: USB CDC host bridge (binary **SLIP** and **Cisco IOS-like CLI**) and `GPIO15` status LED.
+- **Core 0**: USB CDC **Cisco IOS-like CLI** and `GPIO15` status LED.
 - **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 differential Sigma-Delta TX, 500 kS/s round-robin (250 kS/s/wire) differential ADC DMA RX (`48 MHz / 96`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
 - **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
 - **ADSL Handshake**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, Master-authoritative line profile & per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged.
@@ -46,9 +46,9 @@ screen /dev/ttyACM0 115200
 # or: picocom -b 115200 /dev/ttyACM0
 ```
 
-Boards boot in binary **SLIP** mode so host tools like `serial_roundtrip.py` work unchanged. Pressing **Enter** (or any printable key) switches the USB CDC session directly to the **Cisco IOS-like CLI** (`SPLDSL-PICO-A#`); receiving a valid SLIP TX frame (or typing `exit`) returns to SLIP mode.
+Press **Enter** (or any printable key) to open the **Cisco IOS-like CLI** (`SPLDSL-PICO-A#`); type `exit` to close the console session.
 
-- **EXEC & Configuration modes**: `SPLDSL-PICO-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int br`, `sh dsl t br`, `conf t`), multi-level `?` context-sensitive help, `Tab` completion, arrow-key history, `!` comment lines (pasteable `show running-config`), `show interfaces [dsl 0] [brief|counters]`, `show dsl tones [brief] | scope [16|32|64] | spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]`, `show running-config [brief]`, `show version [brief]`, `ping [1-20]`, `send <msg>`, `clear counters|dsl|logging|messages`, `terminal [no] monitor`, and `exit` to return to binary SLIP mode.
+- **EXEC & Configuration modes**: `SPLDSL-PICO-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int br`, `sh dsl t br`, `conf t`), multi-level `?` context-sensitive help, `Tab` completion, arrow-key history, `!` comment lines (pasteable `show running-config`), `show interfaces [dsl 0] [brief|counters]`, `show dsl tones [brief] | scope [16|32|64] | spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]`, `show running-config [brief]`, `show version [brief]`, `ping [1-20]`, `send <msg>`, `clear counters|dsl|logging|messages`, `terminal [no] monitor`, and `exit`.
   - **Diagnostic `test` suite**: `test bandwidth [start|stop]` (12 s bidirectional wire bandwidth test), `test line` (differential copper-line electrical/SNR qualification check), `test retrain` (timed DMT channel-sounding retrain verification), and `test tones` (per-tone SNR margin & active-carrier check).
   - **Cisco-style live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
   - **Live `interface dsl 0` line configuration** (Master-authoritative across the link): `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl sra` / `no dsl sra`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, and `default` (plus `hostname <name>` / `no hostname` in global config).
@@ -74,7 +74,7 @@ For live hardware verification, connect both wired boards over USB, flash the fi
 ```bash
 python -m venv /tmp/spldsl-serial
 /tmp/spldsl-serial/bin/python -m pip install pyserial
-/tmp/spldsl-serial/bin/python firmware/pico-sdk/tests/serial_roundtrip.py --stream --bitrate 24
+/tmp/spldsl-serial/bin/python firmware/pico-sdk/tests/hw_cli_test.py
 ```
 
 ## Building & Flashing
