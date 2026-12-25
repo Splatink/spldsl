@@ -7,7 +7,7 @@ endif()
 
 # Node role: MASTER (Node A) or SLAVE (Node B).
 if(NOT DEFINED SPLDSL_NODE_ROLE)
-    if(PICO_BOARD STREQUAL "pico_w")
+    if(PICO_BOARD STREQUAL "pico2_w")
         set(SPLDSL_NODE_ROLE "MASTER")
     else()
         set(SPLDSL_NODE_ROLE "SLAVE")
