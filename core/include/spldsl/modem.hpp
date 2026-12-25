@@ -17,7 +17,7 @@ class Modem {
 public:
     Modem(ILineHal& line_hal, IBleHal& ble_hal, IClockHal& clock_hal, const ModemConfig& cfg = {});
 
-    // Handle an incoming write to BLE CHAR_TX from the Web Frontend.
+    // Handle an incoming write to host TX from the host bridge.
     void on_ble_tx_write(const uint8_t* data, size_t len);
 
     // Periodic tick called from Core 1 real-time loop or desktop simulator.

@@ -27,7 +27,7 @@ constexpr CmdHelp kExecCmds[] = {
     {"retrain",   "Force DMT channel sounding and bit-loading retrain"},
     {"send",      "Send an ARQ text message over the copper line"},
     {"show",      "Show running system and DSL line information"},
-    {"slip",      "Return to binary SLIP mode (Web Serial)"},
+    {"slip",      "Return to binary SLIP mode"},
     {"speedtest", "Start or stop Pico-to-Pico wire bandwidth test"},
     {"terminal",  "Set terminal line parameters (terminal monitor)"},
     {"test",      "Run wire diagnostic tests (line|tones|ping|retrain|bandwidth)"},
@@ -674,7 +674,7 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
                   "  Type '?' at any prompt for context-sensitive command help.\r\n"
                   "  Use Tab for command completion and Up/Down for command history.\r\n"
                   "  Use 'configure terminal' -> 'interface dsl 0' to configure real DSL line settings.\r\n"
-                  "  Type 'slip' or 'exit' to return to binary SLIP mode (Web Serial).\r\n");
+                  "  Type 'slip' or 'exit' to return to binary SLIP mode.\r\n");
         return;
     }
     if (std::strcmp(cmd, "show") == 0) {

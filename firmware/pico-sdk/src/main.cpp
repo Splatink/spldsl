@@ -191,7 +191,7 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 } // namespace
 
-// Core 0: USB CDC host bridge (SLIP Web Serial + Cisco-like CLI) and GPIO15 status LED.
+// Core 0: USB CDC host bridge (binary SLIP + Cisco-like CLI) and GPIO15 status LED.
 int main() {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);

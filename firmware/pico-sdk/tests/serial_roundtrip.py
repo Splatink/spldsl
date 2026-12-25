@@ -1,6 +1,6 @@
 """Run with two wired SPLDSL Mini-ADSL DMT boards connected over USB Serial.
 
-Requires pyserial. Disconnect browser Web Serial tabs before running.
+Requires pyserial. Close any open serial terminals on the boards before running.
 Verifies v2 DMT telemetry (0xA6) over SLIP USB CDC, retrain -> Showtime,
 bidirectional ARQ text & Opus voice, Pico-to-Pico wire speedtest, and
 (with --stream) Opus-sized packet delivery.

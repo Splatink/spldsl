@@ -48,7 +48,7 @@ public:
     virtual void set_rx_window_samples(size_t /*samples*/) {}
 };
 
-// Hardware Abstraction Layer for BLE GATT (BTstack / Virtual WebSocket).
+// Hardware Abstraction Layer for host transport (USB SLIP / Virtual Host).
 class IBleHal {
 public:
     virtual ~IBleHal() = default;

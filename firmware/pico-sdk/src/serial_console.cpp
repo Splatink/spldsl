@@ -667,7 +667,7 @@ void SerialConsole::enter_cli(uint64_t now_us, bool show_banner) {
     write_str("\x1b[?25h");
     if (show_banner) {
         write_fmt("\r\n%sSPLDSL Mini-ADSL Console%s (%s, %s)\r\n"
-                  "Type '?' for help, 'configure terminal' for DSL line settings, 'slip' for Web Serial.\r\n\r\n",
+                  "Type '?' for help, 'configure terminal' for DSL line settings, 'slip' for binary SLIP.\r\n\r\n",
                   kAnsiBold, kAnsiReset, hostname_, role_name(dsl_cfg_.role));
     }
     cli_print_prompt();
@@ -681,7 +681,7 @@ void SerialConsole::enter_slip() {
     ping_active_ = false;
     retrain_test_active_ = false;
     if (mode_ == Mode::Cli) {
-        write_str("\r\nReturning to binary SLIP mode (Web Serial)...\r\n");
+        write_str("\r\nReturning to binary SLIP mode...\r\n");
     }
     mode_ = Mode::Slip;
     esc_state_ = 0;

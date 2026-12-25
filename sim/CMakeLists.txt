@@ -12,9 +12,6 @@ add_executable(test_e2e_modem tests/test_e2e_modem.cpp)
 target_link_libraries(test_e2e_modem PRIVATE spldsl_sim)
 add_test(NAME test_e2e_modem COMMAND test_e2e_modem)
 
-add_executable(spldsl_sim_server sim_server.cpp)
-target_link_libraries(spldsl_sim_server PRIVATE spldsl_sim pthread)
-
 add_executable(test_mac tests/test_mac.cpp)
 target_link_libraries(test_mac PRIVATE spldsl_core)
 add_test(NAME test_mac COMMAND test_mac)
