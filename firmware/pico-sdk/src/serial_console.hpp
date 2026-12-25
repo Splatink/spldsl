@@ -82,7 +82,6 @@ public:
 
     ModemAudio& audio() { return audio_; }
     const ModemAudio& audio() const { return audio_; }
-    AudioProfile audio_profile() const { return audio_.profile(); }
 
     // Apply a previously loaded startup-config at boot (before CLI starts).
     void apply_persisted_config(const PersistedConfig& cfg);
@@ -170,8 +169,7 @@ private:
     void cli_execute_line(const char* line, uint64_t now_us);
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, bool iface_mode);
-    void cli_print_config_block(const char* host, const ModemConfig& cfg, AudioProfile audio_prof, bool brief);
-    void cli_execute_audio(const char* const* toks, size_t ntoks, uint64_t now_us);
+    void cli_print_config_block(const char* host, const ModemConfig& cfg, bool brief);
     void cli_execute_dial(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us);
@@ -283,9 +281,8 @@ private:
     bool retrain_saw_non_showtime_ = false;
     uint64_t retrain_start_us_ = 0;
 
-    // EU/Greece passive-piezo audio engine (Core 0)
+    // Master GPIO14 passive-piezo audio driver (Core 0)
     ModemAudio audio_;
-    uint32_t last_tx_bitrate_bps_ = 0;
 };
 
 } // namespace spldsl

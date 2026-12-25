@@ -538,135 +538,98 @@ void test_eu_greece_audio_and_dialer() {
         }
     };
 
-    Harness h;
+    Harness hm, hs;
     AudioHarness ah;
-    SerialConsole console("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
-    console.set_audio_output(AudioHarness::on_tone, &ah);
-    uint64_t t = 1000000;
+    SerialConsole master("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm);
+    SerialConsole slave("SPLDSL-RP2040-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
+    master.set_audio_output(AudioHarness::on_tone, &ah);
 
+    uint64_t t = 1000000;
     auto snap = make_showtime_stats();
     PhyCounters phy;
-    console.on_stats_update(snap, phy, t);
-    console.on_rx_byte('\r', t += 1000);
 
-    // 1. `dial` takes no fake number arguments, triggers a real DSL retrain, and plays EU/Greece 425 Hz dial tone
-    ah.clear();
-    h.clear_out();
-    h.clear_tx();
-    feed_str(console, "dial 210\r", t);
-    assert(h.out.find("takes no arguments") != std::string::npos);
-    assert(h.tx_packets.empty());
-
-    ah.clear();
-    h.clear_out();
-    h.clear_tx();
-    feed_str(console, "dial\r", t);
-    assert(h.out.find("Dialing interface dsl 0") != std::string::npos);
-    assert(!h.tx_packets.empty());
-    assert(h.tx_packets.back()[0] == static_cast<uint8_t>(BleMsgType::Config));
-    assert(h.tx_packets.back()[1] == 1); // Real retrain command
-    assert(ah.last_hz == 425);           // EU/Greece 425 Hz dial tone
-
-    // 2. `audio play sit` plays ETSI 950 -> 1400 -> 1800 Hz
-    ah.clear();
-    feed_str(console, "audio play sit\r", t);
-    for (int i = 0; i < 130; ++i) {
-        t += 10000;
-        console.tick(t, true);
-    }
-    assert(ah.saw(950) && ah.saw(1400) && ah.saw(1800));
-    assert(ah.last_hz == 0);
-
-    // 3. `audio tone 1000 100`, `audio morse E`, `audio play spectrum`, `audio stop`
-    ah.clear();
-    feed_str(console, "audio tone 1000 100\r", t);
-    assert(ah.last_hz == 1000);
-    t += 120000;
-    console.tick(t, true);
-    assert(ah.last_hz == 0);
-
-    ah.clear();
-    feed_str(console, "audio morse E\r", t);
-    assert(ah.saw(650));
-    feed_str(console, "audio stop\r", t);
-    assert(ah.last_hz == 0);
-
-    ah.clear();
-    feed_str(console, "audio play spectrum\r", t);
-    assert(ah.last_hz > 0);
-    feed_str(console, "audio stop\r", t);
-
-    // 4. Live SNR monitor (`audio snr on`) produces pitch proportional to SNR
-    ah.clear();
-    feed_str(console, "audio snr on\r", t);
-    assert(console.audio().snr_monitor_active());
-    console.tick(t += 20000, true);
-    assert(ah.last_hz > 1000); // 26.5 dB SNR -> ~1870 Hz
-    feed_str(console, "audio snr off\r", t);
-    assert(!console.audio().snr_monitor_active());
-    assert(ah.last_hz == 0);
-
-    // 5. Automatic link state transitions (Showtime -> Idle -> Dialing -> Training -> Showtime)
-    ah.clear();
-    auto s_idle = snap;
-    s_idle.link_state = LinkState::Idle;
-    console.on_stats_update(s_idle, phy, t += 10000);
-    assert(ah.last_hz == 425); // Greece congestion pulses on carrier loss
+    // 1. Handshake audio plays during Dialing & Training, then goes silent on Showtime (and replays on retrain)
+    auto s_dial = snap;
+    s_dial.link_state = LinkState::Dialing;
+    master.on_stats_update(s_dial, phy, t);
+    assert(ah.last_hz == 425); // ETSI/OTE 425 Hz during Dialing
 
     ah.clear();
     auto s_train = snap;
     s_train.link_state = LinkState::Training;
-    console.on_stats_update(s_train, phy, t += 10000);
-    assert(ah.last_hz == 2100); // V.25 2100 Hz answer tone
+    master.on_stats_update(s_train, phy, t += 200000);
+    assert(ah.last_hz == 2100); // V.25 2100 Hz answer tone at start of Training
+    // Advance into DMT/V.34 warble phase (>920 ms into Training)
+    for (int i = 0; i < 110; ++i) {
+        t += 10000;
+        master.tick(t, false);
+    }
+    assert(ah.last_hz > 0 && ah.last_hz != 2100);
 
-    // 6. Remote `/ring` over ARQ text triggers EU ringer
-    ah.clear();
-    const char* ring_msg = "/ring";
-    uint8_t rx_pkt[3 + 5] = {static_cast<uint8_t>(BleMsgType::Text), 7, 0, '/', 'r', 'i', 'n', 'g'};
-    (void)ring_msg;
-    console.on_rx_packet(rx_pkt, sizeof(rx_pkt), t += 10000);
-    assert(ah.saw(425));
-
-    // 7. Config mode `no audio` mutes and persists via `write memory`
-    struct MockStore2 {
-        bool present = false;
-        PersistedConfig saved{};
-        static bool load(PersistedConfig& out, void* u) {
-            auto* m = static_cast<MockStore2*>(u);
-            if (!m->present || !m->saved.is_valid()) return false;
-            out = m->saved;
-            return true;
-        }
-        static bool save(const PersistedConfig& cfg, void* u) {
-            auto* m = static_cast<MockStore2*>(u);
-            if (!cfg.is_valid()) return false;
-            m->saved = cfg;
-            m->present = true;
-            return true;
-        }
-        static bool erase(void* u) {
-            auto* m = static_cast<MockStore2*>(u);
-            m->present = false;
-            return true;
-        }
-    } store;
-    console.set_config_store(ConfigStoreOps{MockStore2::load, MockStore2::save, MockStore2::erase, &store});
-    feed_str(console, "conf t\r", t);
-    feed_str(console, "no audio\r", t);
-    feed_str(console, "end\r", t);
-    assert(console.audio_profile() == AudioProfile::Off);
+    // Reaching Showtime immediately silences the speaker
+    master.on_stats_update(snap, phy, t += 10000);
     assert(ah.last_hz == 0);
-    feed_str(console, "wr mem\r", t);
-    assert(store.present);
+    assert(!master.audio().is_playing());
 
-    Harness h2;
-    SerialConsole reloaded("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h2);
-    PersistedConfig loaded{};
-    assert(MockStore2::load(loaded, &store));
-    reloaded.apply_persisted_config(loaded);
-    assert(reloaded.audio_profile() == AudioProfile::Off);
+    // Retrain brings the handshake sound back, then silent again at Showtime
+    master.on_stats_update(s_train, phy, t += 10000);
+    assert(ah.last_hz == 2100);
+    master.on_stats_update(snap, phy, t += 10000);
+    assert(ah.last_hz == 0);
 
-    std::printf("  [PASS] EU/Greece 425 Hz buzzer, live dial retrain, SNR monitor & audio persistence\n");
+    // 2. `audio` command does not exist; Master rejects `dial`
+    master.on_rx_byte('\r', t += 1000);
+    hm.clear_out();
+    feed_str(master, "audio\r", t);
+    assert(hm.out.find("Invalid input") != std::string::npos);
+
+    hm.clear_out();
+    hm.clear_tx();
+    feed_str(master, "dial\r", t);
+    assert(hm.out.find("only available on the Slave") != std::string::npos);
+    assert(hm.tx_packets.empty());
+
+    // 3. Slave `dial` rejects fake arguments and phones Master with real ARQ `/dial`
+    slave.on_stats_update(snap, phy, t);
+    slave.on_rx_byte('\r', t += 1000);
+    hs.clear_out();
+    hs.clear_tx();
+    feed_str(slave, "dial 210\r", t);
+    assert(hs.out.find("takes no arguments") != std::string::npos);
+    assert(hs.tx_packets.empty());
+
+    hs.clear_out();
+    hs.clear_tx();
+    feed_str(slave, "dial\r", t);
+    assert(hs.out.find("Calling Master over dsl 0") != std::string::npos);
+    assert(hs.tx_packets.size() == 1);
+    const auto& pkt = hs.tx_packets[0];
+    assert(pkt[0] == static_cast<uint8_t>(BleMsgType::Text));
+    assert(std::string(reinterpret_cast<const char*>(pkt.data() + 3), pkt.size() - 3) == "/dial");
+
+    // 4. Delivering that exact `/dial` packet to Master rings the Master with OTE cadence (425/500 Hz, 1s ON / 4s OFF)
+    ah.clear();
+    hm.clear_out();
+    master.on_rx_packet(pkt.data(), pkt.size(), t += 10000);
+    assert(hm.out.find("Incoming call from Slave") != std::string::npos);
+    assert(master.audio().is_playing());
+    // Sample first 100 ms of the OTE ring burst
+    for (int i = 0; i < 10; ++i) {
+        t += 10000;
+        master.tick(t, true);
+    }
+    assert(ah.saw(425) && ah.saw(500));
+    // During the 4 s OFF gap (e.g. at +1.5 s), speaker is silent
+    t += 1500000;
+    master.tick(t, true);
+    assert(ah.last_hz == 0);
+    // After 3 rings (>11 s), ring finishes and stays silent
+    t += 10000000;
+    master.tick(t, true);
+    assert(!master.audio().is_playing());
+    assert(ah.last_hz == 0);
+
+    std::printf("  [PASS] Master handshake audio & Slave-to-Master OTE dial ring\n");
 }
 
 } // namespace

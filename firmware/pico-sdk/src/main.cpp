@@ -272,9 +272,6 @@ int main() {
     if (has_saved_cfg) {
         console.apply_persisted_config(saved_cfg);
     }
-#if SPLDSL_IS_MASTER
-    console.audio().play_boot_chime(g_clock_hal.now_us());
-#endif
 
     static uint8_t pkt_buf[256];
     static spldsl::StatsSnapshot latest_stats;
