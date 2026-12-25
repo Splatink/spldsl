@@ -41,9 +41,13 @@ void __not_in_flash_func(buzzer_pwm_wrap_isr)() {
 }
 
 void init_buzzer_pwm() {
+    // Soft-clipped warm sine LUT (tanh saturation): rolls off harsh high harmonics
+    // while keeping enough 3rd/5th/7th harmonic energy (~1.3-3 kHz) to drive a passive piezo audibly at 425 Hz.
+    const double norm = std::tanh(4.0);
     for (int i = 0; i < 256; ++i) {
         double angle = (2.0 * 3.14159265358979323846 * static_cast<double>(i)) / 256.0;
-        int v = static_cast<int>(std::lround(128.0 + 127.0 * std::sin(angle)));
+        double shaped = std::tanh(4.0 * std::sin(angle)) / norm;
+        int v = static_cast<int>(std::lround(128.0 + 127.0 * shaped));
         if (v < 0) v = 0;
         if (v > 255) v = 255;
         g_sine_lut[i] = static_cast<uint8_t>(v);
