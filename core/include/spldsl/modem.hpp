@@ -37,6 +37,11 @@ public:
     uint8_t active_snr_margin_db() const { return mac_.active_snr_margin_db(); }
     uint8_t active_max_mod_bits() const { return mac_.active_max_mod_bits(); }
     uint32_t active_tone_mask() const { return mac_.active_tone_mask(); }
+    VoiceCodec active_voice_codec() const { return mac_.active_voice_codec(); }
+    VoiceCodecPolicy active_voice_codec_policy() const { return mac_.active_voice_codec_policy(); }
+    uint32_t voice_tx_frames_total() const { return mac_.voice_tx_frames_total(); }
+    uint32_t voice_rx_frames_total() const { return mac_.voice_rx_frames_total(); }
+    uint32_t voice_drops_total() const { return mac_.voice_drops_total(); }
     void set_config(const ModemConfig& cfg);
     void retrain();
 

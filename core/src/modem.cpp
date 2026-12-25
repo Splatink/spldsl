@@ -96,6 +96,9 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
                     if (len >= 16 && data[15] <= static_cast<uint8_t>(PhyPolicy::CssOnly)) {
                         cfg.phy_policy = static_cast<PhyPolicy>(data[15]);
                     }
+                    if (len >= 17 && data[16] <= static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450)) {
+                        cfg.voice_codec_policy = static_cast<VoiceCodecPolicy>(data[16]);
+                    }
                     set_config(cfg);
                 } else {
                     if (data[2] == 1 || data[2] == 2) {
@@ -139,6 +142,8 @@ void Modem::sync_stats_from_mac() {
     stats_.rx_frames_total = mac_.rx_frames_total();
     stats_.crc_errors_total = mac_.crc_errors_total();
     stats_.rtt_ms = mac_.rtt_ms();
+    stats_.active_voice_codec = mac_.active_voice_codec();
+    stats_.voice_codec_policy = mac_.active_voice_codec_policy();
 
     if (stats_.link_state == LinkState::Idle) {
         stats_.tx_bitrate_bps = 0;

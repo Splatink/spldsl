@@ -128,6 +128,14 @@ public:
     uint32_t tx_frames_total() const { return tx_frames_total_; }
     uint32_t rx_frames_total() const { return rx_frames_total_; }
     uint32_t crc_errors_total() const { return crc_errors_total_; }
+    uint32_t voice_tx_frames_total() const { return voice_tx_frames_total_; }
+    uint32_t voice_rx_frames_total() const { return voice_rx_frames_total_; }
+    uint32_t voice_drops_total() const { return voice_drops_total_; }
+
+    VoiceCodec active_voice_codec() const { return active_voice_codec_; }
+    VoiceCodecPolicy active_voice_codec_policy() const {
+        return (cfg_.role == NodeRole::Slave) ? peer_voice_policy_ : cfg_.voice_codec_policy;
+    }
 
     const uint8_t* tx_bits_per_tone() const { return tx_bits_; }
     const uint8_t* rx_bits_per_tone() const { return rx_bits_; }
@@ -147,11 +155,17 @@ private:
     void accumulate_sounding(const float snr_per_tone_db[kDmtNumTones]);
     void finalize_rx_bit_loading();
     bool propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency);
+    VoiceCodec select_auto_voice_codec(uint64_t now_us, bool crc_stress) const;
+    bool update_active_voice_codec(uint64_t now_us, bool crc_stress);
 
     ModemConfig cfg_;
     uint8_t peer_snr_margin_db_ = 2;
     uint8_t peer_max_mod_bits_ = 6;
     uint32_t peer_tone_mask_ = kDefaultToneMask;
+    VoiceCodec active_voice_codec_ = VoiceCodec::None;
+    VoiceCodec peer_voice_codec_ = VoiceCodec::None;
+    VoiceCodecPolicy peer_voice_policy_ = VoiceCodecPolicy::Auto;
+    uint64_t last_codec_change_us_ = 0;
     LinkState link_state_ = LinkState::Idle;
     PhyMode phy_mode_ = PhyMode::Dmt;
     uint8_t dmt_fail_cycles_ = 0;
@@ -195,6 +209,9 @@ private:
     uint32_t tx_frames_total_ = 0;
     uint32_t rx_frames_total_ = 0;
     uint32_t crc_errors_total_ = 0;
+    uint32_t voice_tx_frames_total_ = 0;
+    uint32_t voice_rx_frames_total_ = 0;
+    uint32_t voice_drops_total_ = 0;
 
     // Pico-to-Pico bidirectional wire speedtest state (Phase 1: TX, Phase 2: RX).
     SpeedTestState st_state_ = SpeedTestState::Idle;

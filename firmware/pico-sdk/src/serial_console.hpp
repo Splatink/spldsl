@@ -14,6 +14,9 @@ struct PhyCounters {
     uint32_t tx_stalls = 0;
     uint32_t tx_dur_us = 0;
     uint32_t demod_us = 0;
+    uint32_t voice_tx_frames = 0;
+    uint32_t voice_rx_frames = 0;
+    uint32_t voice_drops = 0;
     ModemConfig live_cfg = {};
 };
 
@@ -47,6 +50,8 @@ public:
     using OutputFn = void (*)(const uint8_t* data, size_t len, void* user);
     using TxPacketFn = bool (*)(const uint8_t* data, size_t len, void* user);
     using RebootFn = void (*)(void* user);
+    using CallStateFn = void (*)(CallState state, VoiceCodec active_codec,
+                                 VoiceCodecPolicy policy, void* user);
 
     SerialConsole(const char* default_node_name, NodeRole default_role,
                   OutputFn output_fn, TxPacketFn tx_fn, void* user = nullptr);
@@ -75,6 +80,15 @@ public:
         reboot_user_ = user;
     }
 
+    // Attach optional call/codec state change callback (used to notify CDC 1 host client).
+    void set_call_state_handler(CallStateFn fn, void* user = nullptr) {
+        call_state_fn_ = fn;
+        call_state_user_ = user;
+    }
+
+    // Handle a CallControl action from the host data client (0=hangup, 1=call, 2=answer, 3=query).
+    void on_host_call_control(uint8_t action, uint64_t now_us);
+
     // Attach optional tone output callback (e.g. GPIO14 passive piezo PWM on Master).
     void set_audio_output(ModemAudio::ToneOutputFn fn, void* user = nullptr) {
         audio_.set_output(fn, user);
@@ -96,6 +110,8 @@ public:
     MonitorView monitor_view() const { return monitor_view_; }
     bool ping_running() const { return ping_active_; }
     bool dial_running() const { return dial_active_; }
+    CallState call_state() const { return call_state_; }
+    VoiceCodec active_voice_codec() const { return has_stats_ ? raw_stats_.active_voice_codec : VoiceCodec::None; }
     bool retrain_test_running() const { return retrain_test_active_; }
     const ModemConfig& dsl_config() const { return dsl_cfg_; }
     const char* hostname() const { return hostname_; }
@@ -161,6 +177,11 @@ private:
     bool action_apply_config(uint64_t now_us, const char* log_reason);
     bool action_speedtest(bool start, uint64_t now_us);
     bool action_send_text(const char* text, uint64_t now_us, uint16_t* out_seq = nullptr);
+    void set_call_state(CallState next, uint64_t now_us);
+    void notify_call_state();
+    bool action_call_start(uint64_t now_us);
+    bool action_call_answer(uint64_t now_us);
+    bool action_call_hangup(uint64_t now_us);
 
     // CLI methods (Cisco IOS-like)
     void handle_cli_byte(uint8_t b, uint64_t now_us);
@@ -208,6 +229,11 @@ private:
     ConfigStoreOps store_ops_ = {};
     RebootFn reboot_fn_ = nullptr;
     void* reboot_user_ = nullptr;
+    CallStateFn call_state_fn_ = nullptr;
+    void* call_state_user_ = nullptr;
+    CallState call_state_ = CallState::Idle;
+    VoiceCodec last_reported_voice_codec_ = VoiceCodec::None;
+    VoiceCodecPolicy last_reported_voice_policy_ = VoiceCodecPolicy::Auto;
     char default_node_name_[kMaxHostname + 1] = {};
     char hostname_[kMaxHostname + 1] = {};
     NodeRole default_role_ = NodeRole::Master;

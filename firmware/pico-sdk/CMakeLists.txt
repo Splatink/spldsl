@@ -47,6 +47,7 @@ add_executable(spldsl_pico
     src/pico_line_hal.cpp
     src/serial_console.cpp
     src/serial_cli.cpp
+    src/usb_descriptors.c
 )
 
 pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio")
@@ -54,9 +55,12 @@ pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio"
 target_compile_definitions(spldsl_pico PRIVATE
     SPLDSL_IS_MASTER=${SPLDSL_IS_MASTER}
     SPLDSL_NODE_NAME="${SPLDSL_NODE_NAME}"
+    PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS=0
+    PICO_USB_RESET_INTERFACE_SUPPORT_MS_OS_20_DESCRIPTOR=0
+    PICO_ENABLE_USB_RESET_VIA_VENDOR_INTERFACE=0
 )
 
-target_include_directories(spldsl_pico PRIVATE
+target_include_directories(spldsl_pico BEFORE PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}"
     "${CMAKE_CURRENT_LIST_DIR}/src"
 )
@@ -72,6 +76,7 @@ target_link_libraries(spldsl_pico
     hardware_pwm
     hardware_adc
     hardware_dma
+    tinyusb_device
 )
 
 pico_enable_stdio_usb(spldsl_pico 1)

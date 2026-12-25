@@ -680,8 +680,9 @@ void test_eu_greece_audio_and_dialer() {
     ah.clear();
     hm.clear_out();
     master.on_rx_packet(pkt.data(), pkt.size(), t += 10000);
-    assert(hm.out.find("Incoming call from Slave") != std::string::npos);
+    assert(hm.out.find("Incoming call (#") != std::string::npos);
     assert(master.audio().is_playing());
+    assert(master.call_state() == CallState::IncomingRing);
     // Acknowledge `/dial` back to Slave and verify blocking `......` completes after 6 s
     uint8_t dial_ack[3] = {static_cast<uint8_t>(BleMsgType::TextAck), pkt[1], pkt[2]};
     slave.on_rx_packet(dial_ack, sizeof(dial_ack), t += 15000);
@@ -711,6 +712,85 @@ void test_eu_greece_audio_and_dialer() {
     std::printf("  [PASS] Master handshake audio & Slave-to-Master OTE dial ring\n");
 }
 
+void test_voice_call_and_codec_cli() {
+    Harness hm, hs;
+    SerialConsole master("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm);
+    SerialConsole slave("SPLDSL-RP2040-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
+    uint64_t t = 1000000;
+    auto snap = make_showtime_stats();
+    snap.active_voice_codec = VoiceCodec::Opus48;
+    PhyCounters phy;
+    master.on_stats_update(snap, phy, t);
+    slave.on_stats_update(snap, phy, t);
+    master.on_rx_byte('\r', t += 1000);
+    slave.on_rx_byte('\r', t += 1000);
+
+    // Master-authoritative `voice codec`
+    hm.clear_tx();
+    hm.clear_out();
+    feed_str(master, "conf t\r", t);
+    feed_str(master, "int dsl 0\r", t);
+    feed_str(master, "voice codec opus12\r", t);
+    assert(master.dsl_config().voice_codec_policy == VoiceCodecPolicy::Opus12);
+    assert(hm.out.find("Voice codec policy set to opus12") != std::string::npos);
+    assert(!hm.tx_packets.empty() && hm.tx_packets.back().size() == 17);
+    assert(hm.tx_packets.back()[16] == static_cast<uint8_t>(VoiceCodecPolicy::Opus12));
+
+    hm.clear_out();
+    feed_str(master, "do show running-config brief\r", t);
+    assert(hm.out.find("voice codec opus12") != std::string::npos);
+
+    feed_str(master, "end\r", t);
+    hm.clear_out();
+    feed_str(master, "show voice\r", t);
+    assert(hm.out.find("Call state      : Idle") != std::string::npos);
+    assert(hm.out.find("Codec policy    : opus12") != std::string::npos);
+    assert(hm.out.find("Active codec    : opus48") != std::string::npos);
+
+    // Slave rejects `voice codec`
+    hs.clear_tx();
+    hs.clear_out();
+    feed_str(slave, "conf t\r", t);
+    feed_str(slave, "int dsl 0\r", t);
+    feed_str(slave, "voice codec opus6\r", t);
+    assert(hs.out.find("Master-authoritative") != std::string::npos);
+    assert(hs.tx_packets.empty());
+    feed_str(slave, "end\r", t);
+
+    // Call -> Ring -> Answer -> Active -> Hangup -> Idle
+    hs.clear_tx();
+    hs.clear_out();
+    feed_str(slave, "call\r", t);
+    assert(slave.call_state() == CallState::OutgoingRing);
+    assert(!hs.tx_packets.empty());
+    master.on_rx_packet(hs.tx_packets.back().data(), hs.tx_packets.back().size(), t += 10000);
+    assert(master.call_state() == CallState::IncomingRing);
+    assert(master.audio().is_playing());
+
+    hm.clear_tx();
+    feed_str(master, "answer\r", t += 10000);
+    assert(master.call_state() == CallState::Active);
+    assert(!master.audio().is_playing());
+    slave.on_rx_packet(hm.tx_packets.back().data(), hm.tx_packets.back().size(), t += 10000);
+    assert(slave.call_state() == CallState::Active);
+
+    hs.clear_tx();
+    feed_str(slave, "hangup\r", t += 10000);
+    assert(slave.call_state() == CallState::Idle);
+    master.on_rx_packet(hs.tx_packets.back().data(), hs.tx_packets.back().size(), t += 10000);
+    assert(master.call_state() == CallState::Idle);
+
+    // Link loss drops an active call cleanly
+    feed_str(master, "call\r", t += 10000);
+    assert(master.call_state() == CallState::OutgoingRing);
+    auto offline = snap;
+    offline.link_state = LinkState::Idle;
+    master.on_stats_update(offline, phy, t += 10000);
+    assert(master.call_state() == CallState::Idle);
+
+    std::printf("  [PASS] Voice call state machine & Master-authoritative codec CLI\n");
+}
+
 } // namespace
 
 int main() {
@@ -720,6 +800,7 @@ int main() {
     test_cli_diagnostics_and_monitor();
     test_slave_profile_honesty_and_flash_persistence();
     test_eu_greece_audio_and_dialer();
+    test_voice_call_and_codec_cli();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;
 }

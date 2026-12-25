@@ -11,10 +11,12 @@
 #include "pico/stdio.h"
 #include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
+#include "tusb.h"
 #include "flash_config.hpp"
 #include "pico_line_hal.hpp"
 #include "serial_console.hpp"
 #include "spldsl/ble_protocol.hpp"
+#include "spldsl/cobs.hpp"
 #include "spldsl/modem.hpp"
 
 namespace {
@@ -169,6 +171,9 @@ volatile uint32_t g_fail_stages[7] = {};
 volatile uint32_t g_tx_stalls = 0;
 volatile uint32_t g_tx_dur_us = 0;
 volatile uint32_t g_demod_us = 0;
+volatile uint32_t g_voice_tx_frames = 0;
+volatile uint32_t g_voice_rx_frames = 0;
+volatile uint32_t g_voice_drops = 0;
 volatile uint8_t g_active_snr_margin = 2;
 volatile uint8_t g_active_max_mod = 6;
 volatile uint32_t g_active_tone_mask = spldsl::kDefaultToneMask;
@@ -210,6 +215,9 @@ void core1_entry() {
         g_tx_stalls = g_line_hal.tx_stall_count();
         g_tx_dur_us = modem.last_tx_dur_us();
         g_demod_us = modem.last_demod_us();
+        g_voice_tx_frames = modem.voice_tx_frames_total();
+        g_voice_rx_frames = modem.voice_rx_frames_total();
+        g_voice_drops = modem.voice_drops_total();
         g_active_snr_margin = modem.active_snr_margin_db();
         g_active_max_mod = modem.active_max_mod_bits();
         g_active_tone_mask = modem.active_tone_mask();
@@ -250,12 +258,33 @@ void hardware_reboot_cb(void* /*user*/) {
     }
 }
 
+void send_cdc1_frame(const uint8_t* pkt, size_t len) {
+    if (!tud_cdc_n_connected(1) || !pkt || len == 0 || len > 256) return;
+    static uint8_t enc[264];
+    size_t n = spldsl::cobs_encode(pkt, len, enc, sizeof(enc) - 1);
+    if (n == 0) return;
+    enc[n++] = 0x00;
+    if (tud_cdc_n_write_available(1) < n) return;
+    tud_cdc_n_write(1, enc, n);
+    tud_cdc_n_write_flush(1);
+}
+
+void call_state_cdc1_cb(spldsl::CallState state, spldsl::VoiceCodec active_codec,
+                        spldsl::VoiceCodecPolicy policy, void* /*user*/) {
+    uint8_t pkt[spldsl::kCallStatePacketBytes];
+    size_t n = spldsl::make_ble_call_state_packet(state, active_codec, policy, pkt, sizeof(pkt));
+    if (n > 0) send_cdc1_frame(pkt, n);
+}
+
 spldsl::PhyCounters snapshot_phy_counters() {
     spldsl::PhyCounters phy;
     for (size_t i = 1; i < 7; ++i) phy.fail_stages[i] = g_fail_stages[i];
     phy.tx_stalls = g_tx_stalls;
     phy.tx_dur_us = g_tx_dur_us;
     phy.demod_us = g_demod_us;
+    phy.voice_tx_frames = g_voice_tx_frames;
+    phy.voice_rx_frames = g_voice_rx_frames;
+    phy.voice_drops = g_voice_drops;
     phy.live_cfg.snr_margin_db = g_active_snr_margin;
     phy.live_cfg.max_mod_bits = g_active_max_mod;
     phy.live_cfg.tone_mask = g_active_tone_mask;
@@ -303,6 +332,7 @@ int main() {
         usb_output_cb, c0_to_c1_tx_cb, nullptr);
     console.set_config_store(spldsl::pico::make_flash_config_ops());
     console.set_reboot_handler(hardware_reboot_cb, nullptr);
+    console.set_call_state_handler(call_state_cdc1_cb, nullptr);
 #if SPLDSL_IS_MASTER
     console.set_audio_output(buzzer_tone_cb, nullptr);
 #endif
@@ -311,6 +341,9 @@ int main() {
     }
 
     static uint8_t pkt_buf[256];
+    static uint8_t cdc1_rx_raw[264];
+    static size_t cdc1_rx_len = 0;
+    static uint8_t cdc1_decoded[256];
     static spldsl::StatsSnapshot latest_stats;
     uint32_t last_stats_seq = 0;
 
@@ -318,7 +351,7 @@ int main() {
         bool did_work = false;
         uint64_t now = g_clock_hal.now_us();
 
-        // 1. Read incoming bytes from USB CDC CLI input.
+        // 1. Read incoming bytes from USB CDC 0 (CLI console).
         for (int n = 0; n < 64; ++n) {
             int ch = getchar_timeout_us(0);
             if (ch == PICO_ERROR_TIMEOUT) break;
@@ -326,17 +359,59 @@ int main() {
             console.on_rx_byte(static_cast<uint8_t>(ch), now);
         }
 
-        // 2. Forward Core 1 decoded RX packets -> SerialConsole.
+        // 1b. Read COBS-framed binary packets from USB CDC 1 ("SPLDSL Data").
+        while (tud_cdc_n_available(1)) {
+            uint8_t b = 0;
+            if (tud_cdc_n_read(1, &b, 1) != 1) break;
+            did_work = true;
+            if (b == 0x00) {
+                if (cdc1_rx_len > 0) {
+                    size_t dn = spldsl::cobs_decode(cdc1_rx_raw, cdc1_rx_len,
+                                                    cdc1_decoded, sizeof(cdc1_decoded));
+                    cdc1_rx_len = 0;
+                    if (dn >= 2) {
+                        auto t = static_cast<spldsl::BleMsgType>(cdc1_decoded[0]);
+                        if (t == spldsl::BleMsgType::Voice) {
+                            if (console.call_state() == spldsl::CallState::Active) {
+                                g_c0_to_c1_tx.push(cdc1_decoded, dn);
+                            }
+                        } else if (t == spldsl::BleMsgType::CallControl) {
+                            console.on_host_call_control(cdc1_decoded[1], now);
+                        } else if (t == spldsl::BleMsgType::Text) {
+                            g_c0_to_c1_tx.push(cdc1_decoded, dn);
+                        }
+                    }
+                }
+            } else if (cdc1_rx_len < sizeof(cdc1_rx_raw)) {
+                cdc1_rx_raw[cdc1_rx_len++] = b;
+            } else {
+                cdc1_rx_len = 0; // Overflow: resync on next 0x00 delimiter
+            }
+        }
+
+        // 2. Forward Core 1 decoded RX packets -> SerialConsole and CDC 1 ("SPLDSL Data").
         size_t len = 0;
         while (g_c1_to_c0_rx.pop(pkt_buf, sizeof(pkt_buf), len)) {
             did_work = true;
             console.on_rx_packet(pkt_buf, len, now);
+            if (len >= 1) {
+                auto t = static_cast<spldsl::BleMsgType>(pkt_buf[0]);
+                if (t == spldsl::BleMsgType::Voice ||
+                    t == spldsl::BleMsgType::Text ||
+                    t == spldsl::BleMsgType::TextAck) {
+                    send_cdc1_frame(pkt_buf, len);
+                }
+            }
         }
 
-        // 3. Forward Core 1 telemetry snapshot -> SerialConsole.
+        // 3. Forward Core 1 telemetry snapshot -> SerialConsole and CDC 1 ("SPLDSL Data").
         if (g_c1_to_c0_stats.consume(latest_stats, last_stats_seq)) {
             did_work = true;
             console.on_stats_update(latest_stats, snapshot_phy_counters(), now);
+            if (tud_cdc_n_connected(1)) {
+                size_t sn = spldsl::serialize_stats(latest_stats, pkt_buf, sizeof(pkt_buf));
+                if (sn > 0) send_cdc1_frame(pkt_buf, sn);
+            }
         }
 
         // 4. Update GPIO15 status LED and periodic console tick.

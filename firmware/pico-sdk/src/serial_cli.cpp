@@ -18,11 +18,14 @@ struct CmdHelp {
 };
 
 constexpr CmdHelp kExecCmds[] = {
+    {"answer",    "Answer an incoming voice call over dsl 0"},
+    {"call",      "Place a voice call to the peer over dsl 0"},
     {"clear",     "Reset counters, logs, messages, or retrain dsl 0"},
     {"configure", "Enter global configuration mode (configure terminal)"},
     {"dial",      "Phone the Master over dsl 0 with OTE ring (Slave only)"},
     {"erase",     "Erase saved startup-config from flash"},
     {"exit",      "Close the current console session"},
+    {"hangup",    "End the active or ringing voice call"},
     {"help",      "Description of the interactive help system"},
     {"monitor",   "Live real-time ANSI monitor (interface|tones|scope|spectrum|counters)"},
     {"no",        "Negate a command (no terminal monitor)"},
@@ -58,13 +61,29 @@ constexpr CmdHelp kConfigIfCmds[] = {
     {"dsl",      "Configure ADSL/DMT line parameters (role, margin, mod, sra, tones...)"},
     {"end",      "Exit configuration mode to EXEC"},
     {"exit",     "Exit interface configuration mode"},
-    {"no",       "Negate a setting (no shutdown, no dsl sra, no dsl tone <k>)"},
+    {"no",       "Negate a setting (no shutdown, no dsl sra, no dsl tone <k>, no voice codec)"},
     {"shutdown", "Administratively shut down interface dsl 0 (High-Z)"},
+    {"voice",    "Configure voice codec policy (voice codec <auto|opus48|...|codec2-450>)"},
 };
 
 constexpr CmdHelp kConfigIfNoCmds[] = {
     {"dsl",      "Negate a DSL parameter (no dsl sra | no dsl tone <2-29>)"},
     {"shutdown", "Administratively bring up interface dsl 0"},
+    {"voice",    "Reset voice codec policy to auto (no voice codec)"},
+};
+
+constexpr CmdHelp kVoiceSubCmds[] = {
+    {"codec", "Set Master-authoritative voice codec policy"},
+};
+
+constexpr CmdHelp kVoiceCodecOptCmds[] = {
+    {"auto",        "Auto-negotiate codec from line quality with hysteresis"},
+    {"codec2-2400", "Force Codec2 2400 bps (low-SNR DMT)"},
+    {"codec2-450",  "Force Codec2 450 bps (CSS-SF4 / extreme lines)"},
+    {"opus12",      "Force Opus 12 kbps (60 ms)"},
+    {"opus24",      "Force Opus 24 kbps (40 ms)"},
+    {"opus48",      "Force Opus 48 kbps (20 ms)"},
+    {"opus6",       "Force Opus 6 kbps (60 ms)"},
 };
 
 constexpr CmdHelp kConfigIfNoDslCmds[] = {
@@ -93,6 +112,7 @@ constexpr CmdHelp kShowSubCmds[] = {
     {"running-config", "Show current operating configuration (brief)"},
     {"startup-config", "Show saved flash configuration (brief)"},
     {"version",        "Show firmware and Mini-ADSL PHY information (brief)"},
+    {"voice",          "Show voice call state, active codec, policy, and counters"},
 };
 
 constexpr CmdHelp kShowIfSubCmds[] = {
@@ -671,10 +691,16 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
     // ConfigIf
     if (pos == 1 && iprefix(toks[0], "dsl")) {
         set_list(kDslSubCmds, list, count);
+    } else if (pos == 1 && iprefix(toks[0], "voice")) {
+        set_list(kVoiceSubCmds, list, count);
+    } else if (pos == 2 && iprefix(toks[0], "voice") && iprefix(toks[1], "codec")) {
+        set_list(kVoiceCodecOptCmds, list, count);
     } else if (pos == 1 && iprefix(toks[0], "no")) {
         set_list(kConfigIfNoCmds, list, count);
     } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "dsl")) {
         set_list(kConfigIfNoDslCmds, list, count);
+    } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "voice")) {
+        set_list(kVoiceSubCmds, list, count);
     }
 }
 
@@ -829,6 +855,44 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
     }
     if (std::strcmp(cmd, "dial") == 0) {
         cli_execute_dial(toks + 1, ntoks - 1, now_us);
+        return;
+    }
+    if (std::strcmp(cmd, "call") == 0) {
+        if (!has_stats_ || raw_stats_.link_state != LinkState::Showtime) {
+            write_str("% Cannot place call: dsl 0 is not in Showtime.\r\n");
+            return;
+        }
+        if (call_state_ != CallState::Idle) {
+            write_fmt("%% Call already in state: %s\r\n", call_state_name(call_state_));
+            return;
+        }
+        if (action_call_start(now_us)) {
+            write_fmt("Calling peer over dsl 0 (codec=%s)...\r\n", voice_codec_name(active_voice_codec()));
+        } else {
+            write_str("% Failed to send call request.\r\n");
+        }
+        return;
+    }
+    if (std::strcmp(cmd, "answer") == 0) {
+        if (call_state_ != CallState::IncomingRing) {
+            write_str("% No incoming call to answer.\r\n");
+            return;
+        }
+        if (action_call_answer(now_us)) {
+            write_fmt("Call answered (codec=%s). Audio flows on CDC 1 host client.\r\n",
+                      voice_codec_name(active_voice_codec()));
+        } else {
+            write_str("% Failed to answer call.\r\n");
+        }
+        return;
+    }
+    if (std::strcmp(cmd, "hangup") == 0) {
+        if (call_state_ == CallState::Idle) {
+            write_str("% No active or ringing call.\r\n");
+            return;
+        }
+        action_call_hangup(now_us);
+        write_str("Call ended.\r\n");
         return;
     }
     if (std::strcmp(cmd, "show") == 0) {
@@ -1100,7 +1164,48 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
                 return;
             }
         }
-        write_str("% Usage: no shutdown | no dsl sra | no dsl tone <2-29>\r\n");
+        if (iprefix(toks[1], "voice") && ntoks >= 3 && iprefix(toks[2], "codec")) {
+            if (dsl_cfg_.role == NodeRole::Slave) {
+                write_str("% Voice codec is Master-authoritative; configure on Master.\r\n");
+                return;
+            }
+            dsl_cfg_.voice_codec_policy = VoiceCodecPolicy::Auto;
+            action_apply_config(now_us, "Voice codec policy reset to auto");
+            write_str("Voice codec policy set to auto.\r\n");
+            return;
+        }
+        write_str("% Usage: no shutdown | no dsl sra | no dsl tone <2-29> | no voice codec\r\n");
+        return;
+    }
+
+    if (std::strcmp(cmd, "voice") == 0) {
+        if (ntoks < 3 || !iprefix(toks[1], "codec")) {
+            write_str("% Usage: voice codec <auto|opus48|opus24|opus12|opus6|codec2-2400|codec2-450>\r\n");
+            return;
+        }
+        if (dsl_cfg_.role == NodeRole::Slave) {
+            write_str("% Voice codec is Master-authoritative; configure on Master.\r\n");
+            return;
+        }
+        int cm = match_cmd(toks[2], kVoiceCodecOptCmds,
+                           sizeof(kVoiceCodecOptCmds) / sizeof(kVoiceCodecOptCmds[0]));
+        if (cm < 0) {
+            write_fmt("%% %s: \"%s\". Use: auto|opus48|opus24|opus12|opus6|codec2-2400|codec2-450\r\n",
+                      cm == -2 ? "Ambiguous codec" : "Invalid codec", toks[2]);
+            return;
+        }
+        const char* cname = kVoiceCodecOptCmds[cm].name;
+        VoiceCodecPolicy pol = VoiceCodecPolicy::Auto;
+        if (std::strcmp(cname, "opus48") == 0) pol = VoiceCodecPolicy::Opus48;
+        else if (std::strcmp(cname, "opus24") == 0) pol = VoiceCodecPolicy::Opus24;
+        else if (std::strcmp(cname, "opus12") == 0) pol = VoiceCodecPolicy::Opus12;
+        else if (std::strcmp(cname, "opus6") == 0) pol = VoiceCodecPolicy::Opus6;
+        else if (std::strcmp(cname, "codec2-2400") == 0) pol = VoiceCodecPolicy::Codec2_2400;
+        else if (std::strcmp(cname, "codec2-450") == 0) pol = VoiceCodecPolicy::Codec2_450;
+        dsl_cfg_.voice_codec_policy = pol;
+        action_apply_config(now_us, "Voice codec policy updated");
+        write_fmt("Voice codec policy set to %s (effective without retrain).\r\n",
+                  voice_codec_policy_name(pol));
         return;
     }
 
@@ -1683,6 +1788,26 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         return;
     }
 
+    if (std::strcmp(sub, "voice") == 0) {
+        const VoiceCodec active = has_stats_ ? raw_stats_.active_voice_codec : VoiceCodec::None;
+        const VoiceCodecPolicy pol = (dsl_cfg_.role == NodeRole::Slave && has_stats_)
+                                         ? raw_stats_.voice_codec_policy
+                                         : dsl_cfg_.voice_codec_policy;
+        write_fmt("Call state      : %s\r\n", call_state_name(call_state_));
+        write_fmt("Link state      : %s (%s)\r\n",
+                  has_stats_ ? link_state_name(raw_stats_.link_state) : "Offline",
+                  has_stats_ ? phy_mode_name(raw_stats_.phy_mode) : "DMT");
+        write_fmt("Codec policy    : %s%s\r\n",
+                  voice_codec_policy_name(pol),
+                  (dsl_cfg_.role == NodeRole::Slave) ? " (from Master)" : "");
+        write_fmt("Active codec    : %s\r\n", voice_codec_name(active));
+        write_fmt("Voice frames    : TX %lu, RX %lu, Dropped %lu\r\n",
+                  static_cast<unsigned long>(phy_.voice_tx_frames),
+                  static_cast<unsigned long>(phy_.voice_rx_frames),
+                  static_cast<unsigned long>(phy_.voice_drops));
+        return;
+    }
+
     if (std::strcmp(sub, "startup-config") == 0) {
         if (!store_ops_.load) {
             write_str("% Non-volatile flash storage is not available on this target.\r\n");
@@ -1727,6 +1852,10 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
     }
     if (!brief || cfg.phy_policy != def.phy_policy) {
         write_fmt(" dsl phy %s\r\n", phy_policy_name(cfg.phy_policy));
+    }
+    if (cfg.role != NodeRole::Slave &&
+        (!brief || cfg.voice_codec_policy != def.voice_codec_policy)) {
+        write_fmt(" voice codec %s\r\n", voice_codec_policy_name(cfg.voice_codec_policy));
     }
     if (!brief || cfg.tdd_slot_us != def.tdd_slot_us) {
         write_fmt(" dsl tdd-timeout %lu\r\n", static_cast<unsigned long>(cfg.tdd_slot_us / 1000u));

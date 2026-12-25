@@ -76,6 +76,64 @@ enum class LogicalChannel : uint8_t {
     TextAck = 3,
 };
 
+enum class VoiceCodec : uint8_t {
+    None = 0,
+    Opus48 = 1,
+    Opus24 = 2,
+    Opus12 = 3,
+    Opus6 = 4,
+    Codec2_2400 = 5,
+    Codec2_450 = 6,
+};
+
+enum class VoiceCodecPolicy : uint8_t {
+    Auto = 0,
+    Opus48 = 1,
+    Opus24 = 2,
+    Opus12 = 3,
+    Opus6 = 4,
+    Codec2_2400 = 5,
+    Codec2_450 = 6,
+};
+
+enum class CallState : uint8_t {
+    Idle = 0,
+    OutgoingRing = 1,
+    IncomingRing = 2,
+    Active = 3,
+};
+
+inline bool is_opus_codec(uint8_t mode) {
+    return mode >= static_cast<uint8_t>(VoiceCodec::Opus48) &&
+           mode <= static_cast<uint8_t>(VoiceCodec::Opus6);
+}
+
+inline const char* voice_codec_name(VoiceCodec c) {
+    switch (c) {
+        case VoiceCodec::Opus48:      return "opus48";
+        case VoiceCodec::Opus24:      return "opus24";
+        case VoiceCodec::Opus12:      return "opus12";
+        case VoiceCodec::Opus6:       return "opus6";
+        case VoiceCodec::Codec2_2400: return "codec2-2400";
+        case VoiceCodec::Codec2_450:  return "codec2-450";
+        default:                      return "none";
+    }
+}
+
+inline const char* voice_codec_policy_name(VoiceCodecPolicy p) {
+    if (p == VoiceCodecPolicy::Auto) return "auto";
+    return voice_codec_name(static_cast<VoiceCodec>(p));
+}
+
+inline const char* call_state_name(CallState s) {
+    switch (s) {
+        case CallState::OutgoingRing: return "Calling";
+        case CallState::IncomingRing: return "Ringing";
+        case CallState::Active:       return "Active";
+        default:                      return "Idle";
+    }
+}
+
 constexpr uint32_t kDefaultToneMask = 0x3FFFFFFCu; // All tones 2..29 enabled
 
 struct ModemConfig {
@@ -88,6 +146,7 @@ struct ModemConfig {
     bool sra_enabled = true;             // Showtime Seamless Rate Adaptation (bit-swapping)
     uint32_t tone_mask = kDefaultToneMask; // Allowed data tone bitmask (bits 2..29)
     PhyPolicy phy_policy = PhyPolicy::Auto; // PHY selection policy (Auto: DMT + CSS fallback)
+    VoiceCodecPolicy voice_codec_policy = VoiceCodecPolicy::Auto; // Master-authoritative voice codec
 };
 
 // Compute nominal raw DMT bitrate (bps) from a 32-tone bit-loading table.

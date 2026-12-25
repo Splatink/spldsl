@@ -364,6 +364,61 @@ int main() {
         CHECK(!bl_m && df.size() <= 19);
         CHECK(s4.on_rx_frame(df.data(), df.size(), nullptr, t, {}, {}, {}));
         CHECK(s4.link_state() == LinkState::Showtime && s4.phy_mode() == PhyMode::Css);
+
+        // Compact 2-byte Codec2-450 framing in CSS mode: 7B MAC + 2B voice hdr + 5B payload = 14B <= PhyCss::kMaxPayloadBytes.
+        const uint8_t c2_450[5] = {0x11, 0x22, 0x33, 0x44, 0x55};
+        m4.enqueue_voice(static_cast<uint8_t>(VoiceCodec::Codec2_450), 7, c2_450, sizeof(c2_450));
+        t += 60000;
+        auto cvf = m4.build_tx_frame(t, bl_m);
+        CHECK(!bl_m && cvf.size() == 14);
+        CHECK(m4.active_voice_codec() == VoiceCodec::Codec2_450);
+        size_t rx_c2_len = 0;
+        CHECK(s4.on_rx_frame(cvf.data(), cvf.size(), nullptr, t, {}, {},
+                             [&](uint8_t mode, uint8_t seq, const uint8_t* p, size_t len) {
+                                 CHECK(mode == static_cast<uint8_t>(VoiceCodec::Codec2_450));
+                                 CHECK(seq == 7);
+                                 rx_c2_len = len;
+                                 CHECK(std::memcmp(p, c2_450, 5) == 0);
+                             }));
+        CHECK(rx_c2_len == 5);
+        CHECK(m4.voice_tx_frames_total() == 1);
+        CHECK(s4.voice_rx_frames_total() == 1);
+    }
+
+    // Verify Master-authoritative manual voice codec override propagates without retraining.
+    {
+        ModemConfig mcfg, scfg;
+        mcfg.role = NodeRole::Master;
+        scfg.role = NodeRole::Slave;
+        MacTdd m5(mcfg), s5(scfg);
+        uint64_t t = 0;
+        float clean_snr[kDmtNumTones];
+        fill_snr(clean_snr, 35.0f);
+        for (int i = 0; i < 1 + MacTdd::kTrainingSteps + 1; ++i) {
+            t += 40000;
+            bool bl_m = false, bl_s = false;
+            auto mf = m5.build_tx_frame(t, bl_m);
+            CHECK(s5.on_rx_frame(mf.data(), mf.size(), clean_snr, t, {}, {}, {}));
+            auto sf = s5.build_tx_frame(t, bl_s);
+            CHECK(m5.on_rx_frame(sf.data(), sf.size(), clean_snr, t, {}, {}, {}));
+        }
+        CHECK(m5.link_state() == LinkState::Showtime && s5.link_state() == LinkState::Showtime);
+        CHECK(m5.active_voice_codec() == VoiceCodec::Opus48); // High-SNR DMT selects Opus 48k
+
+        // Override to Codec2-2400 mid-call without dropping Showtime.
+        mcfg.voice_codec_policy = VoiceCodecPolicy::Codec2_2400;
+        m5.set_config(mcfg);
+        CHECK(m5.link_state() == LinkState::Showtime);
+        CHECK(m5.active_voice_codec() == VoiceCodec::Codec2_2400);
+        t += 40000;
+        bool bl_m = false, bl_s = false;
+        auto bs = m5.build_tx_frame(t, bl_m);
+        CHECK(!bl_m && (bs[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::BitSwap));
+        CHECK(s5.on_rx_frame(bs.data(), bs.size(), clean_snr, t, {}, {}, {}));
+        CHECK(s5.active_voice_codec() == VoiceCodec::Codec2_2400);
+        auto bsa = s5.build_tx_frame(t, bl_s);
+        CHECK(m5.on_rx_frame(bsa.data(), bsa.size(), clean_snr, t, {}, {}, {}));
+        CHECK(m5.link_state() == LinkState::Showtime);
     }
 
     std::cout << "All MAC TDD-DMT unit tests passed!\n";

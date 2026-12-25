@@ -138,7 +138,7 @@ int main() {
 
     uint8_t dummy_lpc[8] = {180, 0xB0, 0x82, 0x08, 0x20, 0x82, 0x08, 0x20};
     for (uint8_t s = 0; s < 3; ++s) {
-        auto ble_v = make_ble_voice_packet(0x02, s, dummy_lpc, sizeof(dummy_lpc));
+        auto ble_v = make_ble_voice_packet(static_cast<uint8_t>(VoiceCodec::Codec2_2400), s, dummy_lpc, sizeof(dummy_lpc));
         nodeA.on_ble_tx_write(ble_v.data(), ble_v.size());
     }
 

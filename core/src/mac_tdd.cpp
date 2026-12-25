@@ -17,8 +17,9 @@ namespace {
 // [4..5]: ack_seq if has_text_ack, otherwise optional Slave [tone, new_bits] request
 // [6]: train_step (during Training) or reserved (during Dial/Data)
 constexpr size_t kMacHeaderBytes = 7;
-// [backoff_margin:u8][10B packed bitload][profile:(max_bits<<4)|margin][tone_mask:u32 LE]
-constexpr size_t kBitloadPayloadBytes = 1 + PhyDmt::kPackedBitloadBytes + 5;
+// [backoff_margin:u8][10B packed bitload][profile:(max_bits<<4)|margin][tone_mask:u32 LE][voice:(policy<<4)|active]
+constexpr size_t kBitloadPayloadBytes = 1 + PhyDmt::kPackedBitloadBytes + 6;
+constexpr size_t kCodec2_450PackedBytes = 5; // Two 18-bit (40 ms) Codec2 450 bps frames = 36 bits = 5 bytes (80 ms)
 constexpr size_t kVerifyTargetBytes = 160;   // Bit-loaded PRBS verification payload (exercises multi-symbol PAPR + SCO)
 constexpr uint8_t kDefaultSnrMarginDb = 2;   // Baseline ADSL SNR margin (dB) above nominal AWGN thresholds
 constexpr uint8_t kMaxVerifyAttempts = 2;    // Failed bit-loaded verify attempts before +3 dB margin backoff
@@ -86,6 +87,10 @@ void MacTdd::reset_to_dialing(bool count_dmt_failure) {
     peer_snr_margin_db_ = cfg_.snr_margin_db;
     peer_max_mod_bits_ = cfg_.max_mod_bits;
     peer_tone_mask_ = cfg_.tone_mask;
+    active_voice_codec_ = VoiceCodec::None;
+    peer_voice_codec_ = VoiceCodec::None;
+    peer_voice_policy_ = cfg_.voice_codec_policy;
+    last_codec_change_us_ = 0;
     if (st_state_ == SpeedTestState::Running) {
         st_state_ = SpeedTestState::LinkLost;
         st_end_us_ = last_rx_valid_us_;
@@ -146,10 +151,18 @@ void MacTdd::set_config(const ModemConfig& cfg) {
                          (cfg.max_mod_bits != cfg_.max_mod_bits) ||
                          (cfg.tone_mask != cfg_.tone_mask) ||
                          (cfg.phy_policy != cfg_.phy_policy);
+    bool voice_changed = (cfg.voice_codec_policy != cfg_.voice_codec_policy);
     cfg_ = cfg;
     if (needs_retrain) {
         dmt_fail_cycles_ = 0;
         reset_to_dialing(false);
+    } else if (voice_changed && cfg_.role != NodeRole::Slave && link_state_ == LinkState::Showtime) {
+        bool changed = update_active_voice_codec(last_rx_valid_us_, false);
+        if (changed && phy_mode_ == PhyMode::Dmt && !bit_swap_pending_) {
+            std::memcpy(pending_rx_bits_, rx_bits_, kDmtNumTones);
+            bit_swap_pending_ = true;
+            ++bit_swap_seq_;
+        }
     }
 }
 
@@ -273,6 +286,100 @@ bool MacTdd::propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency)
     return std::memcmp(out_bits, rx_bits_, kDmtNumTones) != 0;
 }
 
+VoiceCodec MacTdd::select_auto_voice_codec(uint64_t now_us, bool crc_stress) const {
+    if (phy_mode_ == PhyMode::Css) {
+        return VoiceCodec::Codec2_450;
+    }
+
+    const uint32_t min_raw_bps = std::min(dmt_raw_bitrate(tx_bits_), dmt_raw_bitrate(rx_bits_));
+    // Raw DMT bitrate thresholds (bps) for each tier (index 0 = Opus48 .. 5 = Codec2_450).
+    constexpr uint32_t kThresholds[6] = {260000u, 130000u, 65000u, 35000u, 18000u, 0u};
+    constexpr VoiceCodec kTiers[6] = {
+        VoiceCodec::Opus48,
+        VoiceCodec::Opus24,
+        VoiceCodec::Opus12,
+        VoiceCodec::Opus6,
+        VoiceCodec::Codec2_2400,
+        VoiceCodec::Codec2_450,
+    };
+
+    size_t ideal_idx = 5;
+    for (size_t i = 0; i < 6; ++i) {
+        if (min_raw_bps >= kThresholds[i]) {
+            ideal_idx = i;
+            break;
+        }
+    }
+
+    // Immediate selection on initial Showtime entry.
+    if (active_voice_codec_ == VoiceCodec::None) {
+        return kTiers[ideal_idx];
+    }
+
+    size_t cur_idx = 5;
+    for (size_t i = 0; i < 6; ++i) {
+        if (kTiers[i] == active_voice_codec_) {
+            cur_idx = i;
+            break;
+        }
+    }
+
+    // Fast downgrade on CRC stress or when raw bitrate falls below current tier threshold.
+    if (crc_stress && cur_idx < 5) {
+        return kTiers[cur_idx + 1];
+    }
+    if (ideal_idx > cur_idx) {
+        return kTiers[ideal_idx];
+    }
+
+    // Hysteresis on upgrade: require +20% bitrate headroom and 5 s dwell time.
+    if (ideal_idx < cur_idx && now_us >= last_codec_change_us_ &&
+        (now_us - last_codec_change_us_) >= 5000000ULL) {
+        size_t next_idx = cur_idx - 1;
+        while (next_idx > ideal_idx &&
+               min_raw_bps >= (kThresholds[next_idx - 1] * 6u) / 5u) {
+            --next_idx;
+        }
+        if (min_raw_bps >= (kThresholds[next_idx] * 6u) / 5u) {
+            return kTiers[next_idx];
+        }
+    }
+
+    return active_voice_codec_;
+}
+
+bool MacTdd::update_active_voice_codec(uint64_t now_us, bool crc_stress) {
+    if (link_state_ != LinkState::Showtime) {
+        bool changed = (active_voice_codec_ != VoiceCodec::None);
+        active_voice_codec_ = VoiceCodec::None;
+        return changed;
+    }
+
+    VoiceCodec target = VoiceCodec::None;
+    if (cfg_.role == NodeRole::Slave) {
+        if (phy_mode_ == PhyMode::Css) {
+            target = (peer_voice_policy_ == VoiceCodecPolicy::Auto)
+                         ? VoiceCodec::Codec2_450
+                         : static_cast<VoiceCodec>(peer_voice_policy_);
+        } else {
+            target = (peer_voice_codec_ != VoiceCodec::None)
+                         ? peer_voice_codec_
+                         : VoiceCodec::Codec2_450;
+        }
+    } else if (cfg_.voice_codec_policy != VoiceCodecPolicy::Auto) {
+        target = static_cast<VoiceCodec>(cfg_.voice_codec_policy);
+    } else {
+        target = select_auto_voice_codec(now_us, crc_stress);
+    }
+
+    if (target != active_voice_codec_) {
+        active_voice_codec_ = target;
+        last_codec_change_us_ = now_us;
+        return true;
+    }
+    return false;
+}
+
 void MacTdd::start_speedtest(uint64_t now_us) {
     if (link_state_ != LinkState::Showtime) {
         st_state_ = SpeedTestState::LinkLost;
@@ -393,7 +500,10 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
         // Poll it in robust BPSK even when our own RX profile is unchanged.
         const bool poll = missed_replies_ >= 3 || peer_requests_swap_;
         if (emergency || poll || showtime_rx_since_swap_ >= 48) {
-            if (propose_bit_swap_rx(pending_rx_bits_, emergency) || poll) {
+            bool bits_changed = propose_bit_swap_rx(pending_rx_bits_, emergency);
+            bool codec_changed = update_active_voice_codec(now_us, emergency);
+            if (bits_changed || codec_changed || poll) {
+                if (!bits_changed) std::memcpy(pending_rx_bits_, rx_bits_, kDmtNumTones);
                 bit_swap_pending_ = true;
                 ++bit_swap_seq_;
             }
@@ -401,6 +511,9 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
             showtime_rx_since_swap_ = 0;
             showtime_crc_streak_ = 0;
         }
+    }
+    if (is_css && is_master && link_state_ == LinkState::Showtime) {
+        update_active_voice_codec(now_us, showtime_crc_streak_ >= 3);
     }
 
     const bool sending_bitswap = !is_css && (link_state_ == LinkState::Showtime) &&
@@ -474,6 +587,11 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
         push_byte(static_cast<uint8_t>((mask >> 8) & 0xFFu));
         push_byte(static_cast<uint8_t>((mask >> 16) & 0xFFu));
         push_byte(static_cast<uint8_t>((mask >> 24) & 0xFFu));
+        uint8_t vc = (cfg_.role != NodeRole::Slave && cfg_.voice_codec_policy != VoiceCodecPolicy::Auto)
+                         ? static_cast<uint8_t>(cfg_.voice_codec_policy)
+                         : static_cast<uint8_t>(active_voice_codec_);
+        uint8_t vp = static_cast<uint8_t>(active_voice_codec_policy());
+        push_byte(static_cast<uint8_t>((vc & 0x0Fu) | ((vp & 0x0Fu) << 4)));
     };
     if (!is_css && link_state_ == LinkState::Training && train_step_ == kBitloadStep) {
         append_bitload_profile(rx_bits_);
@@ -548,44 +666,63 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
             }
         }
 
-        // Priority 1: Voice frame. Coalesce multiple LPC (raw 8B) or Opus (1B length-prefixed) frames per burst.
+        // Priority 1: Voice frame.
+        // - Opus (modes 1..4): coalesce with 1B length prefix per frame.
+        // - Codec2 2400 (mode 5): raw concatenated 6B frames.
+        // - Codec2 450 (mode 6): fixed 5B payload; in CSS mode use compact 2B subheader [mode][seq].
         if (!voice_queue_.empty()) {
             // A single real-time packet that no longer fits after a downshift
             // cannot be split across bursts. Do not block subsequent audio.
             while (!voice_queue_.empty()) {
                 const auto& v = voice_queue_.front();
-                size_t need = v.len + (v.codec_mode == 0x01);
-                if (need <= kMaxVoicePayload && kMacHeaderBytes + 3 + need <= max_payload) break;
+                const bool compact_css = is_css && v.codec_mode == static_cast<uint8_t>(VoiceCodec::Codec2_450) &&
+                                         v.len == kCodec2_450PackedBytes;
+                const size_t hdr_len = compact_css ? 2u : 3u;
+                const size_t need = v.len + (is_opus_codec(v.codec_mode) ? 1u : 0u);
+                if (need <= kMaxVoicePayload && kMacHeaderBytes + hdr_len + need <= max_payload) break;
                 voice_queue_.pop_front();
+                ++voice_drops_total_;
             }
         }
         if (!voice_queue_.empty()) {
             const VoicePacket& first = voice_queue_.front();
-            const size_t first_need = (first.codec_mode == 0x01) ? (1u + first.len) : first.len;
-            if (frame_len + 3 + first_need <= voice_limit && first_need <= kMaxVoicePayload) {
+            const bool first_compact_css = is_css &&
+                                           first.codec_mode == static_cast<uint8_t>(VoiceCodec::Codec2_450) &&
+                                           first.len == kCodec2_450PackedBytes;
+            const size_t hdr_len = first_compact_css ? 2u : 3u;
+            const bool opus_mode = is_opus_codec(first.codec_mode);
+            const size_t first_need = opus_mode ? (1u + first.len) : first.len;
+            if (frame_len + hdr_len + first_need <= voice_limit && first_need <= kMaxVoicePayload) {
                 flags |= 0x10u;
                 uint8_t mode = first.codec_mode;
                 uint8_t seq = first.seq;
-                size_t len_pos = frame_len + 2;
                 push_byte(mode);
                 push_byte(seq);
-                push_byte(0); // Filled below
+                size_t len_pos = 0;
+                if (!first_compact_css) {
+                    len_pos = frame_len;
+                    push_byte(0); // Filled below
+                }
 
                 size_t packed_len = 0;
                 while (!voice_queue_.empty()) {
                     const VoicePacket& vp = voice_queue_.front();
-                    if (packed_len > 0 && vp.codec_mode != mode) break;
-                    const size_t need = (mode == 0x01) ? (1u + vp.len) : vp.len;
+                    if (packed_len > 0 && (first_compact_css || vp.codec_mode != mode)) break;
+                    const size_t need = opus_mode ? (1u + vp.len) : vp.len;
                     if (frame_len + need > voice_limit) break;
                     if (packed_len + need > kMaxVoicePayload) break;
-                    if (mode == 0x01) {
+                    if (opus_mode) {
                         push_byte(static_cast<uint8_t>(vp.len));
                     }
                     push_bytes(vp.data, vp.len);
                     packed_len += need;
+                    ++voice_tx_frames_total_;
                     voice_queue_.pop_front();
+                    if (first_compact_css) break;
                 }
-                out_buf[len_pos] = static_cast<uint8_t>(packed_len);
+                if (!first_compact_css) {
+                    out_buf[len_pos] = static_cast<uint8_t>(packed_len);
+                }
             }
         }
 
@@ -715,8 +852,18 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     } else if (ftype == MacFrameType::Data) {
         if ((flags & 0x40u) && !(flags & 0x20u)) return false;
         size_t end = kMacHeaderBytes;
-        for (auto mask : {0x10u, 0x20u}) {
-            if (!(flags & mask)) continue;
+        if (flags & 0x10u) {
+            if (is_css && end + 2 <= len &&
+                frame[end] == static_cast<uint8_t>(VoiceCodec::Codec2_450)) {
+                end += 2 + kCodec2_450PackedBytes;
+                if (end > len) return false;
+            } else {
+                if (end + 3 > len || !frame[end + 2]) return false;
+                end += 3 + frame[end + 2];
+                if (end > len) return false;
+            }
+        }
+        if (flags & 0x20u) {
             if (end + 3 > len || !frame[end + 2]) return false;
             end += 3 + frame[end + 2];
             if (end > len) return false;
@@ -751,6 +898,13 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             !(prof_max_mod == 1 || prof_max_mod == 2 || prof_max_mod == 4 || prof_max_mod == 6) ||
             (prof_mask & ~kDefaultToneMask) != 0u ||
             count_data_tones_in_mask(prof_mask) < 8) {
+            return false;
+        }
+        uint8_t voice_byte = frame[kMacHeaderBytes + 6 + PhyDmt::kPackedBitloadBytes];
+        uint8_t vc = voice_byte & 0x0Fu;
+        uint8_t vp = (voice_byte >> 4) & 0x0Fu;
+        if (vc > static_cast<uint8_t>(VoiceCodec::Codec2_450) ||
+            vp > static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450)) {
             return false;
         }
     }
@@ -804,6 +958,9 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             peer_snr_margin_db_ = prof & 0x0Fu;
             peer_max_mod_bits_ = (prof >> 4) & 0x07u;
             peer_tone_mask_ = read_u32_le(frame + kMacHeaderBytes + 2 + PhyDmt::kPackedBitloadBytes);
+            uint8_t vb = frame[kMacHeaderBytes + 6 + PhyDmt::kPackedBitloadBytes];
+            peer_voice_codec_ = static_cast<VoiceCodec>(vb & 0x0Fu);
+            peer_voice_policy_ = static_cast<VoiceCodecPolicy>((vb >> 4) & 0x0Fu);
             finalize_rx_bit_loading();
             PhyDmt::unpack_bit_loading(frame + kMacHeaderBytes + 1, tx_bits_);
         }
@@ -815,6 +972,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             ++train_step_;
             if (train_step_ >= kCssTrainingSteps) {
                 link_state_ = LinkState::Showtime;
+                update_active_voice_codec(now_us, false);
             }
         } else if (train_step_ < kSoundingSteps) {
             accumulate_sounding(snr_per_tone_db);
@@ -831,6 +989,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             ++train_step_;
             if (train_step_ >= kTrainingSteps) {
                 link_state_ = LinkState::Showtime;
+                update_active_voice_codec(now_us, false);
             }
         }
     } else if (!is_css && !is_master && ftype == MacFrameType::BitSwap &&
@@ -842,6 +1001,10 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             peer_snr_margin_db_ = prof & 0x0Fu;
             peer_max_mod_bits_ = (prof >> 4) & 0x07u;
             peer_tone_mask_ = read_u32_le(frame + kMacHeaderBytes + 2 + PhyDmt::kPackedBitloadBytes);
+            uint8_t vb = frame[kMacHeaderBytes + 6 + PhyDmt::kPackedBitloadBytes];
+            peer_voice_codec_ = static_cast<VoiceCodec>(vb & 0x0Fu);
+            peer_voice_policy_ = static_cast<VoiceCodecPolicy>((vb >> 4) & 0x0Fu);
+            update_active_voice_codec(now_us, false);
             PhyDmt::unpack_bit_loading(frame + kMacHeaderBytes + 1, tx_bits_);
             uint8_t new_rx[kDmtNumTones];
             if (propose_bit_swap_rx(new_rx, showtime_crc_streak_ >= 3)) {
@@ -867,6 +1030,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
                 (!is_master && link_state_ == LinkState::Training &&
                  train_step_ == (is_css ? (kCssTrainingSteps - 1) : (kTrainingSteps - 1))))) {
         link_state_ = LinkState::Showtime;
+        if (!is_master) update_active_voice_codec(now_us, false);
         if (!is_css && is_master && showtime_rx_since_swap_ >= 8) {
             dmt_fail_cycles_ = 0;
         }
@@ -931,13 +1095,25 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
 
     size_t pos = kMacHeaderBytes;
 
-    if ((flags & 0x10u) && pos + 3 <= len) {
-        uint8_t codec_mode = frame[pos++];
-        uint8_t vseq = frame[pos++];
-        uint8_t vlen = frame[pos++];
-        if (pos + vlen <= len) {
-            if (on_voice) on_voice(codec_mode, vseq, frame + pos, vlen);
-            pos += vlen;
+    if (flags & 0x10u) {
+        if (is_css && pos + 2 <= len &&
+            frame[pos] == static_cast<uint8_t>(VoiceCodec::Codec2_450)) {
+            uint8_t codec_mode = frame[pos++];
+            uint8_t vseq = frame[pos++];
+            if (pos + kCodec2_450PackedBytes <= len) {
+                ++voice_rx_frames_total_;
+                if (on_voice) on_voice(codec_mode, vseq, frame + pos, kCodec2_450PackedBytes);
+                pos += kCodec2_450PackedBytes;
+            }
+        } else if (pos + 3 <= len) {
+            uint8_t codec_mode = frame[pos++];
+            uint8_t vseq = frame[pos++];
+            uint8_t vlen = frame[pos++];
+            if (pos + vlen <= len) {
+                ++voice_rx_frames_total_;
+                if (on_voice) on_voice(codec_mode, vseq, frame + pos, vlen);
+                pos += vlen;
+            }
         }
     }
 

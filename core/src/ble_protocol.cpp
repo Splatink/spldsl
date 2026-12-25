@@ -78,6 +78,8 @@ size_t serialize_stats(const StatsSnapshot& s, uint8_t* out, size_t max_len) {
     write_u32(out, off, s.tx_duration_us);
     write_u32(out, off, s.demod_us);
     out[off++] = static_cast<uint8_t>(s.phy_mode);
+    out[off++] = static_cast<uint8_t>(s.active_voice_codec);
+    out[off++] = static_cast<uint8_t>(s.voice_codec_policy);
     return off;
 }
 
@@ -130,6 +132,19 @@ bool deserialize_stats(const uint8_t* data, size_t len, StatsSnapshot& out) {
     out.phy_mode = (len >= off + 17 && data[off + 16] == static_cast<uint8_t>(PhyMode::Css))
                        ? PhyMode::Css
                        : PhyMode::Dmt;
+    if (len >= off + 19) {
+        uint8_t ac = data[off + 17];
+        uint8_t vp = data[off + 18];
+        out.active_voice_codec = (ac <= static_cast<uint8_t>(VoiceCodec::Codec2_450))
+                                     ? static_cast<VoiceCodec>(ac)
+                                     : VoiceCodec::None;
+        out.voice_codec_policy = (vp <= static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450))
+                                     ? static_cast<VoiceCodecPolicy>(vp)
+                                     : VoiceCodecPolicy::Auto;
+    } else {
+        out.active_voice_codec = VoiceCodec::None;
+        out.voice_codec_policy = VoiceCodecPolicy::Auto;
+    }
     return true;
 }
 
@@ -182,6 +197,16 @@ size_t make_ble_speedtest_packet(SpeedTestState state, uint16_t elapsed_ms,
     write_u32(out, off, rx_bps);
     out[off++] = phase;
     return off;
+}
+
+size_t make_ble_call_state_packet(CallState call_state, VoiceCodec active_codec,
+                                  VoiceCodecPolicy codec_policy, uint8_t* out, size_t max_len) {
+    if (!out || max_len < kCallStatePacketBytes) return 0;
+    out[0] = static_cast<uint8_t>(BleMsgType::CallControl);
+    out[1] = static_cast<uint8_t>(call_state);
+    out[2] = static_cast<uint8_t>(active_codec);
+    out[3] = static_cast<uint8_t>(codec_policy);
+    return kCallStatePacketBytes;
 }
 
 std::vector<uint8_t> make_ble_text_packet(uint16_t seq, const uint8_t* text, size_t len) {
