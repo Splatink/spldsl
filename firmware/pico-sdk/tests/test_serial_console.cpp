@@ -144,7 +144,8 @@ void test_cisco_cli() {
     assert(h.out.find("dsl 0 is up, line protocol is Showtime") != std::string::npos);
     assert(h.out.find("Line profile:") != std::string::npos);
     assert(h.out.find("Est. attenuation") != std::string::npos);
-    assert(h.out.find("Signal-to-noise:") != std::string::npos);
+    assert(h.out.find("Est. line length : ~508 m") != std::string::npos);
+    assert(h.out.find("Signal-to-noise  :") != std::string::npos);
 
     h.clear_out();
     feed_str(console, "sh int br\r", t);
@@ -317,7 +318,36 @@ void test_cli_diagnostics_and_monitor() {
     h.clear_out();
     feed_str(console, "test line\r", t);
     assert(h.out.find("Differential Copper Line Qualification Test") != std::string::npos);
+    assert(h.out.find("Est. line length") != std::string::npos);
+    assert(h.out.find("~508 m") != std::string::npos);
     assert(h.out.find("Result: PASS") != std::string::npos);
+
+    // Bench baseline attenuation reports `< 15 m`
+    {
+        auto bench = make_showtime_stats();
+        bench.attenuation_db = 5.1f;
+        bench.link_state = LinkState::Idle; // reset smoother
+        console.on_stats_update(bench, phy, t += 10000);
+        bench.link_state = LinkState::Showtime;
+        console.on_stats_update(bench, phy, t += 10000);
+        h.clear_out();
+        feed_str(console, "sh int dsl 0\r", t);
+        assert(h.out.find("Est. line length : < 15 m") != std::string::npos);
+        // Long line attenuation (14.2 dB -> 9.1 dB excess / 6.5 dB/km = 1.4 km)
+        bench.attenuation_db = 14.2f;
+        bench.link_state = LinkState::Idle;
+        console.on_stats_update(bench, phy, t += 10000);
+        bench.link_state = LinkState::Showtime;
+        console.on_stats_update(bench, phy, t += 10000);
+        h.clear_out();
+        feed_str(console, "sh int dsl 0\r", t);
+        assert(h.out.find("Est. line length : ~1.4 km") != std::string::npos);
+        // Restore original showtime snapshot for subsequent assertions
+        auto orig = make_showtime_stats();
+        orig.link_state = LinkState::Idle;
+        console.on_stats_update(orig, phy, t += 10000);
+        console.on_stats_update(snap, phy, t += 10000);
+    }
 
     // `test tones`
     h.clear_out();

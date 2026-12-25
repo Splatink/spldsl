@@ -281,6 +281,32 @@ void fmt3(char* out, size_t n, float v) {
     std::snprintf(out, n, "%s%d.%03d", sign, abs1000 / 1000, abs1000 % 1000);
 }
 
+// Estimate copper loop length from excess path loss above the ~5.1 dB bench
+// front-end baseline (DAC + 10 kOhm / 44 pF RC + ADC), assuming ~6.5 dB/km
+// for 0.5 mm (24 AWG) twisted pair at the ~60 kHz DMT band center.
+constexpr float kBenchBaselineAttenDb = 5.1f;
+constexpr float kCopperLossDbPerKm = 6.5f;
+
+void format_est_line_length(char* out, size_t n, float atten_db, bool valid) {
+    if (!valid || !std::isfinite(atten_db) || atten_db <= 0.0f) {
+        std::snprintf(out, n, "--");
+        return;
+    }
+    float excess_db = atten_db - kBenchBaselineAttenDb;
+    if (excess_db < 0.1f) {
+        std::snprintf(out, n, "< 15 m");
+        return;
+    }
+    float km = excess_db / kCopperLossDbPerKm;
+    if (km < 1.0f) {
+        int meters = static_cast<int>(std::lround(km * 1000.0f));
+        std::snprintf(out, n, "~%d m", meters);
+    } else {
+        int tenths = static_cast<int>(std::lround(km * 10.0f));
+        std::snprintf(out, n, "~%d.%d km", tenths / 10, tenths % 10);
+    }
+}
+
 } // namespace
 
 void SerialConsole::cli_print_prompt() {
@@ -1370,7 +1396,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             return;
         }
 
-        char snr[16], vpp[16], bias[16], rise[16], drift[16], atten[16], pnoise[16], floor_s[16];
+        char snr[16], vpp[16], bias[16], rise[16], drift[16], atten[16], pnoise[16], floor_s[16], len_s[16];
         char tx_k[16], rx_k[16], tx_d[16], dmu[16], err_p[16], pay_s[16];
         fmt1(snr, sizeof(snr), s.snr_db);
         fmt1(vpp, sizeof(vpp), s.signal_vpp_mv);
@@ -1380,6 +1406,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         fmt1(atten, sizeof(atten), s.attenuation_db);
         fmt1(pnoise, sizeof(pnoise), s.preamble_noise_mv);
         fmt1(floor_s, sizeof(floor_s), s.noise_floor_db);
+        format_est_line_length(len_s, sizeof(len_s), s.attenuation_db, has_stats_ && linked);
         fmt1(tx_k, sizeof(tx_k), static_cast<float>(raw_stats_.tx_bitrate_bps) / 1000.0f);
         fmt1(rx_k, sizeof(rx_k), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
         fmt2(tx_d, sizeof(tx_d), static_cast<float>(phy_.tx_dur_us) / 1000.0f);
@@ -1415,8 +1442,9 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
                   "    Edge rise time   : %s us        Clock drift    : %s ppm\r\n"
                   "    Est. attenuation : %s dB        Preamble noise : %s mV RMS\r\n"
-                  "    Quiet floor      : %s dBFS      Signal-to-noise: %s dB\r\n",
-                  vpp, bias, rise, drift, atten, pnoise, floor_s, snr);
+                  "    Est. line length : %-12s Quiet floor    : %s dBFS\r\n"
+                  "    Signal-to-noise  : %s dB\r\n",
+                  vpp, bias, rise, drift, atten, pnoise, len_s, floor_s, snr);
         write_fmt("  Modulation & timing:\r\n"
                   "    Active PHY       : %-12s  Max modulation : %s\r\n"
                   "    Data tones       : %-12u  Raw TX / RX    : %s / %s kbps\r\n"
@@ -1898,6 +1926,9 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         fmt1(num, sizeof(num), s.attenuation_db);
         std::snprintf(v, sizeof(v), "%s dB", num);
         check("Est. attenuation", v, s.attenuation_db <= 18.0f ? "PASS" : (s.attenuation_db <= 28.0f ? "WARN" : "FAIL"));
+
+        format_est_line_length(v, sizeof(v), s.attenuation_db, linked);
+        check("Est. line length", v, "INFO");
 
         fmt1(num, sizeof(num), s.noise_floor_db);
         std::snprintf(v, sizeof(v), "%s dBFS", num);
