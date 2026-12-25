@@ -5,7 +5,7 @@
 
 #include "common/serial_link.hpp"
 #include "spldsl/cobs.hpp"
-#include "spldsl_voice/voice_codec.hpp"
+#include "voice/voice_codec.hpp"
 
 int main() {
     using namespace spldsl;

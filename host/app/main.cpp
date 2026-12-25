@@ -17,7 +17,7 @@
 #include "common/serial_link.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
-#include "spldsl_voice/voice_codec.hpp"
+#include "voice/voice_codec.hpp"
 
 namespace {
 
@@ -80,7 +80,8 @@ void print_devices() {
 }
 
 void print_usage(const char* argv0) {
-    std::printf("Usage: %s --port /dev/ttyACM1 [--input-device N] [--output-device N]\n"
+    std::printf("SPLDSL Host Companion (CDC 1 \"SPLDSL Data\" — voice, future files/images)\n"
+                "Usage: %s --port /dev/ttyACM1 [--input-device N] [--output-device N]\n"
                 "       %s --list-devices\n"
                 "Commands: call | answer | hangup | status | quit\n",
                 argv0, argv0);
@@ -174,7 +175,8 @@ int main(int argc, char** argv) {
 
     // Query initial call & codec state from MCU.
     link.send_call_control(3);
-    std::cout << "Connected to " << port << " (SPLDSL Data CDC 1). Commands: call | answer | hangup | status | quit\n";
+    std::cout << "spldsl connected to " << port
+              << " (SPLDSL Data CDC 1). Commands: call | answer | hangup | status | quit\n";
 
     std::vector<int16_t> enc_in;
     std::vector<uint8_t> enc_payload;
