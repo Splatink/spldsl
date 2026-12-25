@@ -18,8 +18,10 @@ struct CmdHelp {
 };
 
 constexpr CmdHelp kExecCmds[] = {
+    {"audio",     "Buzzer control (play|tone|morse|snr|ring|status|stop)"},
     {"clear",     "Reset counters, logs, messages, or retrain dsl 0"},
     {"configure", "Enter global configuration mode (configure terminal)"},
+    {"dial",      "EU/Greece dial tone + DTMF dialer (dial [connect] [number])"},
     {"erase",     "Erase saved startup-config from flash"},
     {"exit",      "Close the current console session"},
     {"help",      "Description of the interactive help system"},
@@ -34,6 +36,54 @@ constexpr CmdHelp kExecCmds[] = {
     {"write",     "Save running-config to flash (write memory)"},
 };
 
+constexpr CmdHelp kAudioSubCmds[] = {
+    {"morse",  "Play text in Morse code (650 Hz)"},
+    {"play",   "Play EU/Greece tone, spectrum sweep, or melody"},
+    {"ring",   "Ring remote peer over dsl 0 (or ring locally if offline)"},
+    {"snr",    "Toggle live SNR cable-finder pitch monitor (on|off)"},
+    {"status", "Show buzzer profile and playback state"},
+    {"stop",   "Stop active buzzer playback and SNR monitor"},
+    {"tone",   "Play a raw tone (<20-10000 Hz> [ms])"},
+};
+
+constexpr CmdHelp kAudioPlaySubCmds[] = {
+    {"boot",       "Play startup chime"},
+    {"busy",       "Play Greece OTE busy tone (425 Hz, 300/300 ms)"},
+    {"congestion", "Play Greece OTE congestion tone (425 Hz, 200/200 ms)"},
+    {"dialtone",   "Play ETSI/Greece dial tone (425 Hz continuous)"},
+    {"dialup",     "Play full EU/Greece dial-up + modem training sequence"},
+    {"ring",       "Play EU telephone ringer warble"},
+    {"ringback",   "Play ETSI/Greece ringback tone (425 Hz, 1 s on / 4 s off)"},
+    {"sirtaki",    "Play a Greek Sirtaki melody"},
+    {"sit",        "Play ETSI Special Information Tone (950/1400/1800 Hz)"},
+    {"spectrum",   "Play audible sweep of DMT tones 2-29 bit-loading"},
+};
+
+constexpr CmdHelp kAudioSnrSubCmds[] = {
+    {"off", "Disable live SNR pitch monitor"},
+    {"on",  "Enable live SNR pitch monitor"},
+};
+
+constexpr CmdHelp kAudioProfileSubCmds[] = {
+    {"alerts",    "Automatic alerts & test chimes + manual commands"},
+    {"all",       "All automatic sounds (handshake, SRA, alerts, ping) + manual"},
+    {"handshake", "Automatic link handshake sounds + manual commands"},
+    {"off",       "Mute all buzzer output"},
+};
+
+constexpr CmdHelp kDialSubCmds[] = {
+    {"connect", "Dial EU/Greece DTMF and trigger a live DSL line retrain"},
+};
+
+constexpr CmdHelp kConfigAudioSubCmds[] = {
+    {"profile", "Set automatic audio profile (all|handshake|alerts|off)"},
+};
+
+constexpr CmdHelp kConfigNoCmds[] = {
+    {"audio",    "Mute buzzer (sets audio profile off)"},
+    {"hostname", "Restore default system hostname"},
+};
+
 constexpr CmdHelp kWriteSubCmds[] = {
     {"memory", "Save running-config to flash startup-config"},
 };
@@ -43,12 +93,13 @@ constexpr CmdHelp kEraseSubCmds[] = {
 };
 
 constexpr CmdHelp kConfigCmds[] = {
+    {"audio",     "Configure buzzer audio profile (audio [profile <all|handshake|alerts|off>])"},
     {"do",        "Run an EXEC command from configuration mode"},
     {"end",       "Exit configuration mode to EXEC"},
     {"exit",      "Exit configuration mode"},
     {"hostname",  "Set system network name"},
     {"interface", "Select DSL interface to configure (interface dsl 0)"},
-    {"no",        "Negate a configuration setting (no hostname)"},
+    {"no",        "Negate a configuration setting (no hostname | no audio)"},
 };
 
 constexpr CmdHelp kConfigIfCmds[] = {
@@ -371,6 +422,10 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
             action_speedtest(false, now_us);
             write_str("Stopping active bandwidth test...\r\n");
         }
+        if (audio_.is_playing()) {
+            audio_.stop();
+            write_str("Audio stopped.\r\n");
+        }
         cli_len_ = 0;
         cli_cursor_ = 0;
         cli_line_[0] = '\0';
@@ -593,6 +648,16 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
             set_list(kConfigureSubCmds, list, count);
         } else if (std::strcmp(cmd, "terminal") == 0 && pos == 1) {
             set_list(kTerminalSubCmds, list, count);
+        } else if (std::strcmp(cmd, "audio") == 0) {
+            if (pos == 1) {
+                set_list(kAudioSubCmds, list, count);
+            } else if (pos == 2 && iprefix(toks[1], "play")) {
+                set_list(kAudioPlaySubCmds, list, count);
+            } else if (pos == 2 && iprefix(toks[1], "snr")) {
+                set_list(kAudioSnrSubCmds, list, count);
+            }
+        } else if (std::strcmp(cmd, "dial") == 0 && pos == 1) {
+            set_list(kDialSubCmds, list, count);
         } else if (std::strcmp(cmd, "write") == 0 && pos == 1) {
             set_list(kWriteSubCmds, list, count);
         } else if (std::strcmp(cmd, "erase") == 0 && pos == 1) {
@@ -604,6 +669,12 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
     if (mode == SerialConsole::CliMode::Config) {
         if (pos == 1 && iprefix(toks[0], "interface")) {
             set_list(kInterfaceSubCmds, list, count);
+        } else if (pos == 1 && iprefix(toks[0], "audio")) {
+            set_list(kConfigAudioSubCmds, list, count);
+        } else if (pos == 2 && iprefix(toks[0], "audio") && iprefix(toks[1], "profile")) {
+            set_list(kAudioProfileSubCmds, list, count);
+        } else if (pos == 1 && iprefix(toks[0], "no")) {
+            set_list(kConfigNoCmds, list, count);
         }
         return;
     }
@@ -767,6 +838,14 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
                   "  Use 'show interfaces brief' for a one-line status summary, 'exit' to close session.\r\n");
         return;
     }
+    if (std::strcmp(cmd, "audio") == 0) {
+        cli_execute_audio(toks + 1, ntoks - 1, now_us);
+        return;
+    }
+    if (std::strcmp(cmd, "dial") == 0) {
+        cli_execute_dial(toks + 1, ntoks - 1, now_us);
+        return;
+    }
     if (std::strcmp(cmd, "show") == 0) {
         cli_execute_show(toks + 1, ntoks - 1, now_us);
         return;
@@ -781,9 +860,11 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
             return;
         }
         write_str("Building configuration...\r\n");
-        PersistedConfig snap = PersistedConfig::from_state(hostname_, dsl_cfg_);
+        PersistedConfig snap = PersistedConfig::from_state(
+            hostname_, dsl_cfg_, static_cast<uint8_t>(audio_.profile()));
         if (store_ops_.save(snap, store_ops_.user)) {
             add_log(now_us, "Configuration saved to flash");
+            audio_.on_config_saved(now_us);
             write_str("[OK]\r\n");
         } else {
             write_str("% Error writing startup-config to flash.\r\n");
@@ -968,12 +1049,48 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             }
             return;
         }
+        if (std::strcmp(cmd, "audio") == 0) {
+            if (ntoks == 1) {
+                audio_.set_profile(AudioProfile::All, now_us);
+                add_log(now_us, "Audio profile set to all");
+                write_str("Audio enabled (profile: all).\r\n");
+                return;
+            }
+            if (iprefix(toks[1], "profile")) {
+                if (ntoks < 3) {
+                    write_str("% Incomplete command. Usage: audio profile <all|handshake|alerts|off>\r\n");
+                    return;
+                }
+                int pm = match_cmd(toks[2], kAudioProfileSubCmds,
+                                   sizeof(kAudioProfileSubCmds) / sizeof(kAudioProfileSubCmds[0]));
+                if (pm < 0) {
+                    write_fmt("%% %s: \"%s\" (use all|handshake|alerts|off)\r\n",
+                              pm == -2 ? "Ambiguous profile" : "Invalid audio profile", toks[2]);
+                    return;
+                }
+                const char* pname = kAudioProfileSubCmds[pm].name;
+                AudioProfile prof = AudioProfile::All;
+                if (std::strcmp(pname, "handshake") == 0) prof = AudioProfile::Handshake;
+                else if (std::strcmp(pname, "alerts") == 0) prof = AudioProfile::Alerts;
+                else if (std::strcmp(pname, "off") == 0) prof = AudioProfile::Off;
+                audio_.set_profile(prof, now_us);
+                add_log(now_us, "Audio profile set to %s", ModemAudio::profile_name(prof));
+                write_fmt("Audio profile set to %s.\r\n", ModemAudio::profile_name(prof));
+                return;
+            }
+            write_str("% Usage: audio | audio profile <all|handshake|alerts|off>\r\n");
+            return;
+        }
         if (std::strcmp(cmd, "no") == 0) {
             if (ntoks >= 2 && iprefix(toks[1], "hostname")) {
                 std::snprintf(hostname_, sizeof(hostname_), "%s", default_node_name_);
                 add_log(now_us, "Hostname reset to %s", hostname_);
+            } else if (ntoks >= 2 && iprefix(toks[1], "audio")) {
+                audio_.set_profile(AudioProfile::Off, now_us);
+                add_log(now_us, "Audio muted");
+                write_str("Audio muted (profile: off).\r\n");
             } else {
-                write_str("% Usage: no hostname\r\n");
+                write_str("% Usage: no hostname | no audio\r\n");
             }
             return;
         }
@@ -1587,7 +1704,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
     if (std::strcmp(sub, "running-config") == 0) {
         bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
         write_str("Building configuration...\r\n\r\n");
-        cli_print_config_block(hostname_, dsl_cfg_, brief);
+        cli_print_config_block(hostname_, dsl_cfg_, audio_.profile(), brief);
         return;
     }
 
@@ -1603,16 +1720,25 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         }
         bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
         const char* host = saved.hostname[0] ? saved.hostname : default_node_name_;
-        cli_print_config_block(host, saved.to_modem_config(), brief);
+        cli_print_config_block(host, saved.to_modem_config(),
+                               static_cast<AudioProfile>(saved.audio_profile), brief);
         return;
     }
 }
 
-void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& cfg, bool brief) {
+void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& cfg,
+                                           AudioProfile audio_prof, bool brief) {
     const ModemConfig def{};
     write_str("!\r\n");
     if (!brief || std::strcmp(host, default_node_name_) != 0) {
         write_fmt("hostname %s\r\n!\r\n", host);
+    }
+    if (!brief || audio_prof != AudioProfile::All) {
+        if (audio_prof == AudioProfile::Off) {
+            write_str("no audio\r\n!\r\n");
+        } else {
+            write_fmt("audio profile %s\r\n!\r\n", ModemAudio::profile_name(audio_prof));
+        }
     }
     write_str("interface dsl 0\r\n");
     write_fmt(" dsl role %s\r\n", cfg.role == NodeRole::Slave ? "slave" : "master");
@@ -1679,6 +1805,8 @@ void SerialConsole::cli_send_next_ping(uint64_t now_us) {
         write_fmt("  . seq=%u/%u tx-queue-full\r\n",
                   static_cast<unsigned>(ping_sent_),
                   static_cast<unsigned>(ping_total_));
+    } else {
+        audio_.on_ping_tx(now_us);
     }
 }
 
@@ -1828,6 +1956,7 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         const char* verdict = (fails > 0) ? "FAIL" : (warns > 0 ? "WARN" : "PASS");
         write_fmt("Result: %s (%d fail, %d warn)\r\n", verdict, fails, warns);
         add_log(now_us, "Line test: %s (%dF/%dW)", verdict, fails, warns);
+        audio_.on_test_result(fails == 0, now_us);
         return;
     }
 
@@ -1880,6 +2009,167 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
                   static_cast<unsigned long>(total_bits), rate_s, verdict);
         add_log(now_us, "Tone test: %s (%u/%u loaded)", verdict,
                 static_cast<unsigned>(loaded), static_cast<unsigned>(allowed));
+        audio_.on_test_result(std::strcmp(verdict, "FAIL") != 0, now_us);
+        return;
+    }
+}
+
+void SerialConsole::cli_execute_dial(const char* const* toks, size_t ntoks, uint64_t now_us) {
+    if (audio_.profile() == AudioProfile::Off) {
+        write_str("% Audio is muted (use 'configure terminal' -> 'audio' to unmute).\r\n");
+        return;
+    }
+
+    bool do_connect = false;
+    const char* digits = nullptr;
+    if (ntoks >= 1 && iprefix(toks[0], "connect")) {
+        do_connect = true;
+        if (ntoks >= 2) digits = toks[1];
+    } else if (ntoks >= 1) {
+        digits = toks[0];
+    }
+
+    if (do_connect) {
+        if (!dsl_cfg_.admin_up) {
+            write_str("% Interface dsl 0 is administratively down (use 'no shutdown' in interface dsl 0).\r\n");
+            return;
+        }
+        const char* num = (digits && digits[0]) ? digits : "0896240000";
+        audio_.play_dial_sequence(num, false, now_us);
+        if (action_retrain(now_us)) {
+            write_fmt("Dialing %s (EU/Greece 425 Hz) and initiating DSL retrain...\r\n", num);
+        } else {
+            write_str("% Cannot retrain while bandwidth test is running.\r\n");
+        }
+        return;
+    }
+
+    if (digits && digits[0]) {
+        audio_.play_dial_sequence(digits, false, now_us);
+        write_fmt("Dialing %s (EU/Greece 425 Hz dial tone + DTMF + ringback)...\r\n", digits);
+    } else {
+        audio_.play_dial_sequence("0896240000", true, now_us);
+        write_str("Dialing 0896240000 (EU/Greece 425 Hz dial-up + modem handshake)...\r\n");
+    }
+}
+
+void SerialConsole::cli_execute_audio(const char* const* toks, size_t ntoks, uint64_t now_us) {
+    if (ntoks == 0) {
+        write_str("% Incomplete command. Use 'audio ?' (play|tone|morse|snr|ring|status|stop).\r\n");
+        return;
+    }
+    int m = match_cmd(toks[0], kAudioSubCmds, sizeof(kAudioSubCmds) / sizeof(kAudioSubCmds[0]));
+    if (m == -2) {
+        write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
+        return;
+    }
+    if (m < 0) {
+        write_fmt("%% Invalid input detected at '%s'. Use 'audio ?'.\r\n", toks[0]);
+        return;
+    }
+
+    const char* sub = kAudioSubCmds[m].name;
+    if (std::strcmp(sub, "status") == 0) {
+        write_fmt("Audio Buzzer (GPIO14 PWM, EU/Greece ETSI 425 Hz):\r\n"
+                  "  Profile     : %s\r\n"
+                  "  State       : %s (%u Hz)\r\n"
+                  "  SNR Monitor : %s\r\n",
+                  ModemAudio::profile_name(audio_.profile()),
+                  audio_.is_playing() ? "Playing" : "Idle",
+                  static_cast<unsigned>(audio_.current_freq_hz()),
+                  audio_.snr_monitor_active() ? "On" : "Off");
+        return;
+    }
+    if (std::strcmp(sub, "stop") == 0) {
+        audio_.stop();
+        write_str("Audio stopped.\r\n");
+        return;
+    }
+    if (audio_.profile() == AudioProfile::Off) {
+        write_str("% Audio is muted (use 'configure terminal' -> 'audio' to unmute).\r\n");
+        return;
+    }
+    if (std::strcmp(sub, "tone") == 0) {
+        if (ntoks < 2) {
+            write_str("% Usage: audio tone <20-10000 Hz> [duration_ms]\r\n");
+            return;
+        }
+        int hz = std::atoi(toks[1]);
+        int ms = (ntoks >= 3) ? std::atoi(toks[2]) : 500;
+        if (hz < 20 || hz > 10000) {
+            write_str("% Frequency must be between 20 and 10000 Hz.\r\n");
+            return;
+        }
+        if (ms < 10 || ms > 10000) {
+            write_str("% Duration must be between 10 and 10000 ms.\r\n");
+            return;
+        }
+        audio_.play_tone(static_cast<uint16_t>(hz), static_cast<uint16_t>(ms), now_us);
+        write_fmt("Playing %d Hz for %d ms.\r\n", hz, ms);
+        return;
+    }
+    if (std::strcmp(sub, "play") == 0) {
+        if (ntoks < 2) {
+            write_str("% Incomplete command. Use 'audio play ?'.\r\n");
+            return;
+        }
+        int pm = match_cmd(toks[1], kAudioPlaySubCmds,
+                           sizeof(kAudioPlaySubCmds) / sizeof(kAudioPlaySubCmds[0]));
+        if (pm < 0) {
+            write_fmt("%% %s: \"%s\". Use 'audio play ?'.\r\n",
+                      pm == -2 ? "Ambiguous sound" : "Unknown sound", toks[1]);
+            return;
+        }
+        const char* sname = kAudioPlaySubCmds[pm].name;
+        audio_.play_named(sname, &raw_stats_, has_stats_, now_us);
+        write_fmt("Playing '%s'...\r\n", sname);
+        return;
+    }
+    if (std::strcmp(sub, "morse") == 0) {
+        if (ntoks < 2) {
+            write_str("% Usage: audio morse <text>\r\n");
+            return;
+        }
+        char text[64] = {};
+        size_t pos = 0;
+        for (size_t i = 1; i < ntoks && pos + 2 < sizeof(text); ++i) {
+            if (i > 1) text[pos++] = ' ';
+            for (const char* p = toks[i]; *p && pos + 1 < sizeof(text); ++p) {
+                text[pos++] = *p;
+            }
+        }
+        text[pos] = '\0';
+        audio_.play_morse(text, now_us);
+        write_fmt("Playing Morse: \"%s\"\r\n", text);
+        return;
+    }
+    if (std::strcmp(sub, "snr") == 0) {
+        bool enable = !audio_.snr_monitor_active();
+        if (ntoks >= 2) {
+            if (iprefix(toks[1], "on")) enable = true;
+            else if (iprefix(toks[1], "off")) enable = false;
+            else {
+                write_str("% Usage: audio snr [on|off]\r\n");
+                return;
+            }
+        }
+        audio_.set_snr_monitor(enable, now_us);
+        write_fmt("Live SNR audio monitor %s%s.\r\n",
+                  enable ? "enabled" : "disabled",
+                  enable ? " (Ctrl-C or 'audio stop' to silence)" : "");
+        return;
+    }
+    if (std::strcmp(sub, "ring") == 0) {
+        bool linked = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
+        if (linked && !st_running_) {
+            uint16_t seq = 0;
+            if (action_send_text("/ring", now_us, &seq)) {
+                write_fmt("Sent remote ring over dsl 0 (#%u).\r\n", static_cast<unsigned>(seq));
+                return;
+            }
+        }
+        audio_.play_ring(now_us);
+        write_str("Ringing local buzzer (EU telephone ringer)...\r\n");
         return;
     }
 }

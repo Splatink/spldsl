@@ -522,6 +522,149 @@ void test_slave_profile_honesty_and_flash_persistence() {
     std::printf("  [PASS] Slave profile honesty, flash startup-config & reboot\n");
 }
 
+void test_eu_greece_audio_and_dialer() {
+    struct AudioHarness {
+        std::vector<uint16_t> freqs;
+        uint16_t last_hz = 0;
+        static void on_tone(uint16_t hz, void* u) {
+            auto* a = static_cast<AudioHarness*>(u);
+            a->last_hz = hz;
+            a->freqs.push_back(hz);
+        }
+        void clear() { freqs.clear(); }
+        bool saw(uint16_t hz) const {
+            for (uint16_t f : freqs) if (f == hz) return true;
+            return false;
+        }
+    };
+
+    Harness h;
+    AudioHarness ah;
+    SerialConsole console("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
+    console.set_audio_output(AudioHarness::on_tone, &ah);
+    uint64_t t = 1000000;
+
+    auto snap = make_showtime_stats();
+    PhyCounters phy;
+    console.on_stats_update(snap, phy, t);
+    console.on_rx_byte('\r', t += 1000);
+
+    // 1. `dial 210` plays EU/Greece 425 Hz dial tone, then DTMF (697/1336 for '2'), then 425 Hz ringback
+    ah.clear();
+    h.clear_out();
+    feed_str(console, "dial 210\r", t);
+    assert(h.out.find("EU/Greece 425 Hz") != std::string::npos);
+    assert(ah.last_hz == 425); // Starts immediately on EU 425 Hz dial tone
+    // Advance through dial tone (700 ms) + gap (120 ms) + DTMF '2' (697/1336 Hz)
+    for (int i = 0; i < 120; ++i) {
+        t += 10000; // 10 ms ticks
+        console.tick(t, true);
+    }
+    assert(ah.saw(425));
+    assert(ah.saw(697) && ah.saw(1336)); // DTMF '2' dual-tone TDM
+
+    // 2. `audio play sit` plays ETSI 950 -> 1400 -> 1800 Hz
+    ah.clear();
+    feed_str(console, "audio play sit\r", t);
+    for (int i = 0; i < 130; ++i) {
+        t += 10000;
+        console.tick(t, true);
+    }
+    assert(ah.saw(950) && ah.saw(1400) && ah.saw(1800));
+    assert(ah.last_hz == 0);
+
+    // 3. `audio tone 1000 100`, `audio morse E`, `audio play spectrum`, `audio stop`
+    ah.clear();
+    feed_str(console, "audio tone 1000 100\r", t);
+    assert(ah.last_hz == 1000);
+    t += 120000;
+    console.tick(t, true);
+    assert(ah.last_hz == 0);
+
+    ah.clear();
+    feed_str(console, "audio morse E\r", t);
+    assert(ah.saw(650));
+    feed_str(console, "audio stop\r", t);
+    assert(ah.last_hz == 0);
+
+    ah.clear();
+    feed_str(console, "audio play spectrum\r", t);
+    assert(ah.last_hz > 0);
+    feed_str(console, "audio stop\r", t);
+
+    // 4. Live SNR monitor (`audio snr on`) produces pitch proportional to SNR
+    ah.clear();
+    feed_str(console, "audio snr on\r", t);
+    assert(console.audio().snr_monitor_active());
+    console.tick(t += 20000, true);
+    assert(ah.last_hz > 1000); // 26.5 dB SNR -> ~1870 Hz
+    feed_str(console, "audio snr off\r", t);
+    assert(!console.audio().snr_monitor_active());
+    assert(ah.last_hz == 0);
+
+    // 5. Automatic link state transitions (Showtime -> Idle -> Dialing -> Training -> Showtime)
+    ah.clear();
+    auto s_idle = snap;
+    s_idle.link_state = LinkState::Idle;
+    console.on_stats_update(s_idle, phy, t += 10000);
+    assert(ah.last_hz == 425); // Greece congestion pulses on carrier loss
+
+    ah.clear();
+    auto s_train = snap;
+    s_train.link_state = LinkState::Training;
+    console.on_stats_update(s_train, phy, t += 10000);
+    assert(ah.last_hz == 2100); // V.25 2100 Hz answer tone
+
+    // 6. Remote `/ring` over ARQ text triggers EU ringer
+    ah.clear();
+    const char* ring_msg = "/ring";
+    uint8_t rx_pkt[3 + 5] = {static_cast<uint8_t>(BleMsgType::Text), 7, 0, '/', 'r', 'i', 'n', 'g'};
+    (void)ring_msg;
+    console.on_rx_packet(rx_pkt, sizeof(rx_pkt), t += 10000);
+    assert(ah.saw(425));
+
+    // 7. Config mode `no audio` mutes and persists via `write memory`
+    struct MockStore2 {
+        bool present = false;
+        PersistedConfig saved{};
+        static bool load(PersistedConfig& out, void* u) {
+            auto* m = static_cast<MockStore2*>(u);
+            if (!m->present || !m->saved.is_valid()) return false;
+            out = m->saved;
+            return true;
+        }
+        static bool save(const PersistedConfig& cfg, void* u) {
+            auto* m = static_cast<MockStore2*>(u);
+            if (!cfg.is_valid()) return false;
+            m->saved = cfg;
+            m->present = true;
+            return true;
+        }
+        static bool erase(void* u) {
+            auto* m = static_cast<MockStore2*>(u);
+            m->present = false;
+            return true;
+        }
+    } store;
+    console.set_config_store(ConfigStoreOps{MockStore2::load, MockStore2::save, MockStore2::erase, &store});
+    feed_str(console, "conf t\r", t);
+    feed_str(console, "no audio\r", t);
+    feed_str(console, "end\r", t);
+    assert(console.audio_profile() == AudioProfile::Off);
+    assert(ah.last_hz == 0);
+    feed_str(console, "wr mem\r", t);
+    assert(store.present);
+
+    Harness h2;
+    SerialConsole reloaded("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h2);
+    PersistedConfig loaded{};
+    assert(MockStore2::load(loaded, &store));
+    reloaded.apply_persisted_config(loaded);
+    assert(reloaded.audio_profile() == AudioProfile::Off);
+
+    std::printf("  [PASS] EU/Greece 425 Hz buzzer, DTMF dialer, SNR monitor & audio persistence\n");
+}
+
 } // namespace
 
 int main() {
@@ -530,6 +673,7 @@ int main() {
     test_cisco_cli();
     test_cli_diagnostics_and_monitor();
     test_slave_profile_honesty_and_flash_persistence();
+    test_eu_greece_audio_and_dialer();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;
 }

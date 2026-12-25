@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "config_store.hpp"
+#include "modem_audio.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
 
@@ -73,6 +74,15 @@ public:
         reboot_fn_ = fn;
         reboot_user_ = user;
     }
+
+    // Attach optional tone output callback (e.g. GPIO14 passive piezo PWM on Master).
+    void set_audio_output(ModemAudio::ToneOutputFn fn, void* user = nullptr) {
+        audio_.set_output(fn, user);
+    }
+
+    ModemAudio& audio() { return audio_; }
+    const ModemAudio& audio() const { return audio_; }
+    AudioProfile audio_profile() const { return audio_.profile(); }
 
     // Apply a previously loaded startup-config at boot (before CLI starts).
     void apply_persisted_config(const PersistedConfig& cfg);
@@ -160,7 +170,9 @@ private:
     void cli_execute_line(const char* line, uint64_t now_us);
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, bool iface_mode);
-    void cli_print_config_block(const char* host, const ModemConfig& cfg, bool brief);
+    void cli_print_config_block(const char* host, const ModemConfig& cfg, AudioProfile audio_prof, bool brief);
+    void cli_execute_audio(const char* const* toks, size_t ntoks, uint64_t now_us);
+    void cli_execute_dial(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_monitor(const char* const* toks, size_t ntoks, uint64_t now_us);
@@ -270,6 +282,10 @@ private:
     bool retrain_test_active_ = false;
     bool retrain_saw_non_showtime_ = false;
     uint64_t retrain_start_us_ = 0;
+
+    // EU/Greece passive-piezo audio engine (Core 0)
+    ModemAudio audio_;
+    uint32_t last_tx_bitrate_bps_ = 0;
 };
 
 } // namespace spldsl

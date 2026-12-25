@@ -17,6 +17,8 @@ Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for *
   - **Dialing**: slow blink (1 Hz)
   - **Training**: fast blink (5 Hz)
   - **Showtime**: solid on
+- **Passive Piezo Buzzer (`GPIO14`, Pin 19, Master board)**:
+  - Driven via hardware PWM (slice 7A) on Core 0 with **EU/Greece (ETSI / OTE 425 Hz)** telephony cadences (dial tone, ringback, busy, congestion, SIT), ITU-T Q.23 DTMF dialing, V.25 2100 Hz modem handshake/training audio, live SNR cable-finder pitch monitor, audible DMT spectrum sweep, Morse code, and remote `/ring` paging.
 
 ## Dual-Core & DMT/OFDM Architecture
 - **Core 0**: USB CDC **Cisco IOS-like CLI** and `GPIO15` status LED.
@@ -51,6 +53,7 @@ Press **Enter** (or any printable key) to open the **Cisco IOS-like CLI** (`SPLD
 - **EXEC & Configuration modes**: `SPLDSL-RP2350-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int br`, `sh dsl t br`, `conf t`, `wr mem`), multi-level `?` context-sensitive help, `Tab` completion, arrow-key history, `!` comment lines (pasteable `show running-config`), `show interfaces [dsl 0] [brief|counters]`, `show dsl tones [brief] | scope [16|32|64] | spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]`, `show running-config [brief]`, `show startup-config [brief]`, `show version [brief]`, `write [memory]`, `erase startup-config`, `reboot`, `ping [1-20]`, `send <msg>`, `clear counters|dsl|logging|messages`, `terminal [no] monitor`, and `exit`.
   - **Flash persistence**: `write memory` saves `running-config` (hostname and `dsl 0` profile) to the last 4 KB flash sector (CRC-32 verified and loaded automatically at boot); `show startup-config` inspects it and `erase startup-config` clears it.
   - **Diagnostic `test` suite**: `test bandwidth [start|stop]` (12 s bidirectional wire bandwidth test), `test line` (differential copper-line electrical/SNR qualification check), `test retrain` (timed DMT channel-sounding retrain verification), and `test tones` (per-tone SNR margin & active-carrier check).
+  - **EU/Greece Buzzer & Dialer (`GPIO14` on Master)**: `dial [connect] [number]` (425 Hz EU/Greece dial tone + DTMF + ringback/handshake), `audio play <dialup|dialtone|ringback|busy|congestion|sit|ring|spectrum|sirtaki|boot>`, `audio tone <hz> [ms]`, `audio morse <text>`, `audio snr [on|off]` (live SNR cable-finder pitch), `audio ring` (remote `/ring` over DSL), `audio stop`, and persistent `audio profile <all|handshake|alerts|off>` / `no audio` in global configuration mode.
   - **Cisco-style live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
   - **Live `interface dsl 0` line configuration**: `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl sra` / `no dsl sra`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, `default`, and Master-authoritative line profile settings (`dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>` — rejected on Slave so only real effective settings are accepted).
 

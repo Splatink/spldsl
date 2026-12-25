@@ -54,6 +54,7 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
     }
     dsl_cfg_ = cfg.to_modem_config();
     phy_.live_cfg = dsl_cfg_;
+    audio_.set_profile(static_cast<AudioProfile>(cfg.audio_profile), 0);
 }
 
 void SerialConsole::write_raw(const uint8_t* data, size_t len) {
@@ -298,6 +299,7 @@ void SerialConsole::on_rx_byte(uint8_t b, uint64_t now_us) {
     }
 
     if (ping_active_ && now_us >= ping_sent_us_ + 2000000ULL) {
+        audio_.on_ping_timeout(now_us);
         if (monitor_view_ == MonitorView::None) {
             write_fmt("  . seq=%u/%u timeout\r\n",
                       static_cast<unsigned>(ping_sent_),
@@ -311,6 +313,7 @@ void SerialConsole::on_rx_byte(uint8_t b, uint64_t now_us) {
     }
     if (retrain_test_active_ && now_us >= retrain_start_us_ + 15000000ULL) {
         retrain_test_active_ = false;
+        audio_.on_test_result(false, now_us);
         add_log(now_us, "Retrain test FAIL (timeout)");
         if (monitor_view_ == MonitorView::None) {
             cli_async_notify("%%TEST-4-RETRAIN: FAIL (did not reach Showtime within 15 s; state=%s)",
@@ -339,8 +342,12 @@ void SerialConsole::on_stats_update(const StatsSnapshot& snap, const PhyCounters
     smooth_stats(snap, now_us);
     has_stats_ = true;
     last_link_state_ = snap.link_state;
+    audio_.update_live_stats(snap, now_us);
 
     if (!prev_had || prev_link != snap.link_state) {
+        if (prev_had && prev_link != snap.link_state) {
+            audio_.on_link_state_change(prev_link, snap.link_state, now_us);
+        }
         bool linked = (snap.link_state == LinkState::Showtime);
         std::snprintf(chat_status_, sizeof(chat_status_), "%s", linked ? "ARQ ready" : "Waiting for link");
         if (!linked && st_running_) {
@@ -352,7 +359,11 @@ void SerialConsole::on_stats_update(const StatsSnapshot& snap, const PhyCounters
             cli_async_notify("%%DSL-5-LINK: Interface dsl 0 changed state to %s",
                              link_state_name(snap.link_state));
         }
+    } else if (prev_had && snap.link_state == LinkState::Showtime &&
+               last_tx_bitrate_bps_ > 0 && snap.tx_bitrate_bps != last_tx_bitrate_bps_) {
+        audio_.on_sra_rate_change(last_tx_bitrate_bps_, snap.tx_bitrate_bps, now_us);
     }
+    last_tx_bitrate_bps_ = (snap.link_state == LinkState::Showtime) ? snap.tx_bitrate_bps : 0;
 
     if (retrain_test_active_) {
         if (snap.link_state != LinkState::Showtime) {
@@ -365,6 +376,7 @@ void SerialConsole::on_stats_update(const StatsSnapshot& snap, const PhyCounters
             format_fixed1(rx_k, sizeof(rx_k), static_cast<float>(snap.rx_bitrate_bps) / 1000.0f);
             format_fixed1(snr_s, sizeof(snr_s), snap.snr_db);
             add_log(now_us, "Retrain test PASS (%lu ms)", static_cast<unsigned long>(elapsed_ms));
+            audio_.on_test_result(true, now_us);
             if (session_active_ && monitor_view_ == MonitorView::None) {
                 cli_async_notify("%%TEST-6-RETRAIN: PASS in %lu ms (Showtime, %u tones, TX %s / RX %s kbps, SNR %s dB)",
                                  static_cast<unsigned long>(elapsed_ms),
@@ -432,6 +444,7 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         st_latest_ = s;
 
         if (was_running && !st_running_) {
+            audio_.on_test_result(s.state == SpeedTestState::Complete, now_us);
             char tx_k[16], rx_k[16];
             format_fixed1(tx_k, sizeof(tx_k), static_cast<float>(s.bps) / 1000.0f);
             format_fixed1(rx_k, sizeof(rx_k), static_cast<float>(s.rx_bps) / 1000.0f);
@@ -467,13 +480,23 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         msg_head_ = (msg_head_ + 1) % kMaxChatEntries;
         if (msg_count_ < kMaxChatEntries) ++msg_count_;
 
-        add_log(now_us, "Message received (#%u)", static_cast<unsigned>(e.seq));
-        if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
-            cli_async_notify("%%ARQ-6-RX: #%u \"%s\"", static_cast<unsigned>(e.seq), e.text);
+        if (std::strcmp(e.text, "/ring") == 0) {
+            audio_.play_ring(now_us);
+            add_log(now_us, "Remote ring received (#%u)", static_cast<unsigned>(e.seq));
+            if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
+                cli_async_notify("%%AUDIO-6-RING: Remote ring received (#%u)", static_cast<unsigned>(e.seq));
+            }
+        } else {
+            audio_.on_message_rx(now_us);
+            add_log(now_us, "Message received (#%u)", static_cast<unsigned>(e.seq));
+            if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
+                cli_async_notify("%%ARQ-6-RX: #%u \"%s\"", static_cast<unsigned>(e.seq), e.text);
+            }
         }
     } else if (type == BleMsgType::TextAck) {
         uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
         if (ping_active_ && seq == ping_seq_) {
+            audio_.on_ping_rx(now_us);
             uint32_t rtt_ms = static_cast<uint32_t>((now_us - ping_sent_us_) / 1000ULL);
             if (ping_ok_ == 0 || rtt_ms < ping_rtt_min_ms_) ping_rtt_min_ms_ = rtt_ms;
             if (rtt_ms > ping_rtt_max_ms_) ping_rtt_max_ms_ = rtt_ms;
@@ -513,6 +536,7 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
 
 void SerialConsole::tick(uint64_t now_us, bool usb_connected) {
     if (boot_us_ == 0) boot_us_ = now_us;
+    audio_.tick(now_us);
     if (!usb_connected) {
         if (session_active_) on_usb_disconnected();
         return;

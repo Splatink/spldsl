@@ -23,6 +23,7 @@ add_test(NAME test_sigma_delta COMMAND test_sigma_delta)
 
 add_executable(test_serial_console
     ../firmware/pico-sdk/tests/test_serial_console.cpp
+    ../firmware/pico-sdk/src/modem_audio.cpp
     ../firmware/pico-sdk/src/serial_console.cpp
     ../firmware/pico-sdk/src/serial_cli.cpp
 )

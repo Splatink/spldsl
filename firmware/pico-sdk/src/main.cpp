@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <cstring>
+#include "hardware/clocks.h"
 #include "hardware/gpio.h"
+#include "hardware/pwm.h"
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "pico/multicore.h"
@@ -16,6 +18,36 @@
 namespace {
 
 constexpr uint kStatusLedGpio = 15;
+constexpr uint kBuzzerGpio = 14;
+
+#if SPLDSL_IS_MASTER
+void init_buzzer_pwm() {
+    gpio_set_function(kBuzzerGpio, GPIO_FUNC_PWM);
+    uint slice = pwm_gpio_to_slice_num(kBuzzerGpio);
+    uint chan = pwm_gpio_to_channel(kBuzzerGpio);
+    pwm_config cfg = pwm_get_default_config();
+    // 1 MHz PWM tick gives exact 50% square waves from ~16 Hz to 20 kHz with 16-bit wrap.
+    float clkdiv = static_cast<float>(clock_get_hz(clk_sys)) / 1000000.0f;
+    pwm_config_set_clkdiv(&cfg, clkdiv);
+    pwm_config_set_wrap(&cfg, 999);
+    pwm_init(slice, &cfg, true);
+    pwm_set_chan_level(slice, chan, 0);
+}
+
+void buzzer_tone_cb(uint16_t freq_hz, void* /*user*/) {
+    uint slice = pwm_gpio_to_slice_num(kBuzzerGpio);
+    uint chan = pwm_gpio_to_channel(kBuzzerGpio);
+    if (freq_hz < 20 || freq_hz > 20000) {
+        pwm_set_chan_level(slice, chan, 0);
+        return;
+    }
+    uint32_t period_us = 1000000u / static_cast<uint32_t>(freq_hz);
+    if (period_us < 2) period_us = 2;
+    if (period_us > 65535) period_us = 65535;
+    pwm_set_wrap(slice, static_cast<uint16_t>(period_us - 1));
+    pwm_set_chan_level(slice, chan, static_cast<uint16_t>(period_us / 2));
+}
+#endif
 
 // Cisco IOS-like serial CLI is handled on Core 0 by SerialConsole.
 
@@ -203,6 +235,9 @@ int main() {
     gpio_init(kStatusLedGpio);
     gpio_set_dir(kStatusLedGpio, GPIO_OUT);
     gpio_put(kStatusLedGpio, 0);
+#if SPLDSL_IS_MASTER
+    init_buzzer_pwm();
+#endif
 
     // Load startup-config from flash (if present) before launching Core 1.
 #if SPLDSL_IS_MASTER
@@ -231,9 +266,15 @@ int main() {
         usb_output_cb, c0_to_c1_tx_cb, nullptr);
     console.set_config_store(spldsl::pico::make_flash_config_ops());
     console.set_reboot_handler(hardware_reboot_cb, nullptr);
+#if SPLDSL_IS_MASTER
+    console.set_audio_output(buzzer_tone_cb, nullptr);
+#endif
     if (has_saved_cfg) {
         console.apply_persisted_config(saved_cfg);
     }
+#if SPLDSL_IS_MASTER
+    console.audio().play_boot_chime(g_clock_hal.now_us());
+#endif
 
     static uint8_t pkt_buf[256];
     static spldsl::StatsSnapshot latest_stats;

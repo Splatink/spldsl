@@ -43,6 +43,7 @@ target_link_libraries(spldsl_core PRIVATE pico_platform)
 add_executable(spldsl_pico
     src/main.cpp
     src/flash_config.cpp
+    src/modem_audio.cpp
     src/pico_line_hal.cpp
     src/serial_console.cpp
     src/serial_cli.cpp
@@ -68,6 +69,7 @@ target_link_libraries(spldsl_pico
     hardware_flash
     hardware_watchdog
     hardware_pio
+    hardware_pwm
     hardware_adc
     hardware_dma
 )

@@ -21,7 +21,8 @@ struct PersistedConfig {
     uint8_t snr_margin_db = 2;
     uint8_t max_mod_bits = 6;
     uint8_t sra_enabled = 1;
-    uint8_t pad[2] = {};
+    uint8_t audio_profile = 0; // 0=all (default), 1=handshake, 2=alerts, 3=off
+    uint8_t pad = 0;
     uint32_t tone_mask = kDefaultToneMask;
     uint32_t tdd_slot_us = 120000;
     uint32_t stats_interval_us = 250000;
@@ -42,8 +43,8 @@ struct PersistedConfig {
         magic = kMagic;
         version = kVersion;
         reserved = 0;
-        pad[0] = 0;
-        pad[1] = 0;
+        if (audio_profile > 3) audio_profile = 0;
+        pad = 0;
         hostname[kHostnameBytes - 1] = '\0';
         crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
     }
@@ -54,6 +55,7 @@ struct PersistedConfig {
             return false;
         }
         if (snr_margin_db > 12) return false;
+        if (audio_profile > 3) return false;
         if (max_mod_bits != 1 && max_mod_bits != 2 && max_mod_bits != 4 && max_mod_bits != 6) return false;
         if (tdd_slot_us < 50000 || tdd_slot_us > 500000) return false;
         if (stats_interval_us < 100000 || stats_interval_us > 2000000) return false;
@@ -74,7 +76,7 @@ struct PersistedConfig {
         return cfg;
     }
 
-    static PersistedConfig from_state(const char* host, const ModemConfig& cfg) {
+    static PersistedConfig from_state(const char* host, const ModemConfig& cfg, uint8_t audio_prof = 0) {
         PersistedConfig out{};
         if (host) {
             std::strncpy(out.hostname, host, kHostnameBytes - 1);
@@ -85,6 +87,7 @@ struct PersistedConfig {
         out.snr_margin_db = cfg.snr_margin_db;
         out.max_mod_bits = cfg.max_mod_bits;
         out.sra_enabled = cfg.sra_enabled ? 1 : 0;
+        out.audio_profile = (audio_prof <= 3) ? audio_prof : 0;
         out.tone_mask = cfg.tone_mask & kDefaultToneMask;
         out.tdd_slot_us = cfg.tdd_slot_us;
         out.stats_interval_us = cfg.stats_interval_us;
