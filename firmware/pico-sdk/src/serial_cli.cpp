@@ -17,58 +17,61 @@ struct CmdHelp {
     const char* desc;
 };
 
-constexpr CmdHelp kUserExecCmds[] = {
-    {"enable", "Turn on privileged commands"},
-    {"exit",   "Exit CLI and return to binary SLIP mode"},
-    {"help",   "Description of the interactive help system"},
-    {"send",   "Send an ARQ text message over the copper line"},
-    {"show",   "Show running system information"},
-    {"slip",   "Return to binary SLIP mode (Web Serial)"},
-    {"tui",    "Switch to the live graphical TUI monitor"},
-};
-
-constexpr CmdHelp kPrivExecCmds[] = {
+constexpr CmdHelp kExecCmds[] = {
     {"clear",     "Reset counters, logs, messages, or retrain line"},
-    {"configure", "Enter configuration mode"},
-    {"disable",   "Turn off privileged commands"},
-    {"enable",    "Already in privileged EXEC mode"},
-    {"exit",      "Exit privileged EXEC mode"},
+    {"configure", "Enter global configuration mode (configure terminal)"},
+    {"exit",      "Exit CLI and return to binary SLIP mode"},
     {"help",      "Description of the interactive help system"},
-    {"no",        "Negate a command or set its defaults"},
+    {"no",        "Negate a command (no terminal monitor)"},
     {"retrain",   "Force DMT channel sounding and bit-loading retrain"},
     {"send",      "Send an ARQ text message over the copper line"},
-    {"show",      "Show running system information"},
+    {"show",      "Show running system and DSL line information"},
     {"slip",      "Return to binary SLIP mode (Web Serial)"},
     {"speedtest", "Start or stop Pico-to-Pico wire bandwidth test"},
-    {"terminal",  "Set terminal line parameters (monitor)"},
-    {"test",      "Run wire diagnostic tests (bandwidth)"},
+    {"terminal",  "Set terminal line parameters (terminal monitor)"},
+    {"test",      "Run wire diagnostic tests (test bandwidth)"},
     {"tui",       "Switch to the live graphical TUI monitor"},
 };
 
 constexpr CmdHelp kConfigCmds[] = {
     {"do",        "Run an EXEC command from configuration mode"},
-    {"dsl",       "Configure Mini-ADSL DMT parameters (role)"},
-    {"end",       "Exit configuration mode to privileged EXEC"},
+    {"end",       "Exit configuration mode to EXEC"},
     {"exit",      "Exit configuration mode"},
-    {"hostname",  "Set system network name"},
-    {"interface", "Select an interface to configure (dsl 0)"},
+    {"hostname",  "Set system hostname"},
+    {"interface", "Select DSL interface to configure (interface dsl 0)"},
+    {"no",        "Negate a setting (no terminal monitor)"},
+    {"terminal",  "Enable console async notifications (terminal monitor)"},
     {"tui",       "Switch to the live graphical TUI monitor"},
 };
 
 constexpr CmdHelp kConfigIfCmds[] = {
-    {"do",      "Run an EXEC command from interface configuration mode"},
-    {"dsl",     "Configure interface DSL role (master|slave)"},
-    {"end",     "Exit configuration mode to privileged EXEC"},
-    {"exit",    "Exit interface configuration mode"},
-    {"retrain", "Retrain the DSL interface"},
-    {"tui",     "Switch to the live graphical TUI monitor"},
+    {"default",  "Restore all dsl 0 line settings to defaults"},
+    {"do",       "Run an EXEC command from interface configuration mode"},
+    {"dsl",      "Configure ADSL/DMT line parameters (role, margin, mod, sra, tones...)"},
+    {"end",      "Exit configuration mode to EXEC"},
+    {"exit",     "Exit interface configuration mode"},
+    {"no",       "Negate a setting (no shutdown, no dsl sra, no dsl tone <k>)"},
+    {"retrain",  "Force DMT channel sounding and bit-loading retrain"},
+    {"shutdown", "Administratively shut down interface dsl 0 (High-Z)"},
+    {"tui",      "Switch to the live graphical TUI monitor"},
+};
+
+constexpr CmdHelp kDslSubCmds[] = {
+    {"max-modulation",    "Cap max constellation per tone (bpsk|qpsk|16qam|64qam)"},
+    {"role",              "Set node role (master|slave)"},
+    {"sra",               "Enable Showtime Seamless Rate Adaptation (bit-swap)"},
+    {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
+    {"target-snr-margin", "Set target SNR margin in dB (0-12)"},
+    {"tdd-timeout",       "Set TDD retry timeout ceiling in ms (50-500)"},
+    {"tone",              "Enable a tone or all tones (2-29|all)"},
+    {"tone-range",        "Set active DMT tone band (<first 2-29> <last 2-29>)"},
 };
 
 constexpr CmdHelp kShowSubCmds[] = {
     {"bandwidth",      "Show Pico-to-Pico wire bandwidth test status"},
     {"counters",       "Show MAC/PHY frame, CRC, FEC and stall counters"},
     {"dsl",            "Show DMT tones, scope waveform, or spectrum"},
-    {"interface",      "Show interface status and diagnostics (dsl 0)"},
+    {"interface",      "Show interface status, line profile, and diagnostics"},
     {"logging",        "Show session event log (optional: csv)"},
     {"messages",       "Show ARQ text message history"},
     {"running-config", "Show current operating configuration"},
@@ -145,6 +148,25 @@ size_t tokenize(char* buf, const char* toks[], size_t max_toks) {
     return n;
 }
 
+size_t count_enabled_data_tones(uint32_t mask) {
+    size_t c = 0;
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
+        if ((mask >> k) & 1u) ++c;
+    }
+    return c;
+}
+
+const char* mod_cli_name(uint8_t max_bits) {
+    switch (max_bits) {
+        case 1: return "bpsk";
+        case 2: return "qpsk";
+        case 4: return "16qam";
+        case 6: return "64qam";
+        default: return "64qam";
+    }
+}
+
 void fmt1(char* out, size_t n, float v) {
     if (!std::isfinite(v)) {
         std::snprintf(out, n, "--");
@@ -181,11 +203,10 @@ void fmt3(char* out, size_t n, float v) {
 } // namespace
 
 void SerialConsole::cli_print_prompt() {
-    switch (cli_priv_) {
-        case CliPrivilege::UserExec: write_fmt("%s>", hostname_); break;
-        case CliPrivilege::PrivExec: write_fmt("%s#", hostname_); break;
-        case CliPrivilege::Config:   write_fmt("%s(config)#", hostname_); break;
-        case CliPrivilege::ConfigIf: write_fmt("%s(config-if)#", hostname_); break;
+    switch (cli_mode_) {
+        case CliMode::Exec:     write_fmt("%s#", hostname_); break;
+        case CliMode::Config:   write_fmt("%s(config)#", hostname_); break;
+        case CliMode::ConfigIf: write_fmt("%s(config-if)#", hostname_); break;
     }
 }
 
@@ -212,7 +233,6 @@ void SerialConsole::cli_async_notify(const char* fmt, ...) {
 
 void SerialConsole::cli_push_history(const char* line) {
     if (!line || !line[0]) return;
-    // Avoid consecutive duplicate entries
     if (cli_hist_count_ > 0) {
         size_t last = (cli_hist_head_ + kMaxCliHistory - 1) % kMaxCliHistory;
         if (std::strcmp(cli_history_[last], line) == 0) return;
@@ -229,9 +249,8 @@ void SerialConsole::handle_cli_byte(uint8_t b, uint64_t now_us) {
 }
 
 void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
-    // Immediate Cisco IOS '?' context-sensitive help (unless typing inside "send <text>")
     if (key == '?') {
-        bool in_send = iprefix("send ", cli_line_) || iprefix("s ", cli_line_);
+        bool in_send = iprefix("send ", cli_line_);
         if (!in_send) {
             cli_handle_question(now_us);
             return;
@@ -253,7 +272,6 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         cli_line_[0] = '\0';
         cli_hist_pos_ = -1;
 
-        // Trim leading/trailing spaces
         char* s = line_copy;
         while (*s == ' ' || *s == '\t') ++s;
         size_t slen = std::strlen(s);
@@ -283,10 +301,10 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == 0x1A) { // Ctrl-Z (Cisco IOS: return from config mode to PrivExec)
+    if (key == 0x1A) { // Ctrl-Z: exit config mode to EXEC
         write_str("^Z\r\n");
-        if (cli_priv_ == CliPrivilege::Config || cli_priv_ == CliPrivilege::ConfigIf) {
-            cli_priv_ = CliPrivilege::PrivExec;
+        if (cli_mode_ != CliMode::Exec) {
+            cli_mode_ = CliMode::Exec;
             add_log(now_us, "Configured from console");
         }
         cli_len_ = 0;
@@ -303,7 +321,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == 0x15) { // Ctrl-U kill line
+    if (key == 0x15) { // Ctrl-U
         cli_len_ = 0;
         cli_cursor_ = 0;
         cli_line_[0] = '\0';
@@ -311,7 +329,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == 0x17) { // Ctrl-W delete previous word
+    if (key == 0x17) { // Ctrl-W
         while (cli_cursor_ > 0 && cli_line_[cli_cursor_ - 1] == ' ') {
             std::memmove(cli_line_ + cli_cursor_ - 1, cli_line_ + cli_cursor_, cli_len_ - cli_cursor_ + 1);
             --cli_cursor_;
@@ -326,13 +344,13 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == 0x01 || key == kKeyHome) { // Ctrl-A / Home
+    if (key == 0x01 || key == kKeyHome) {
         cli_cursor_ = 0;
         cli_redraw_line();
         return;
     }
 
-    if (key == 0x05 || key == kKeyEnd) { // Ctrl-E / End
+    if (key == 0x05 || key == kKeyEnd) {
         cli_cursor_ = cli_len_;
         cli_redraw_line();
         return;
@@ -384,7 +402,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == 0x7F || key == 0x08) { // Backspace
+    if (key == 0x7F || key == 0x08) {
         if (cli_cursor_ > 0) {
             std::memmove(cli_line_ + cli_cursor_ - 1, cli_line_ + cli_cursor_, cli_len_ - cli_cursor_ + 1);
             --cli_cursor_;
@@ -432,20 +450,14 @@ void SerialConsole::cli_handle_question(uint64_t /*now_us*/) {
     size_t count = 0;
     const char* prefix = "";
 
-    auto select_top_list = [&]() {
-        switch (cli_priv_) {
-            case CliPrivilege::UserExec: list = kUserExecCmds; count = sizeof(kUserExecCmds) / sizeof(kUserExecCmds[0]); break;
-            case CliPrivilege::PrivExec: list = kPrivExecCmds; count = sizeof(kPrivExecCmds) / sizeof(kPrivExecCmds[0]); break;
-            case CliPrivilege::Config:   list = kConfigCmds;   count = sizeof(kConfigCmds) / sizeof(kConfigCmds[0]); break;
-            case CliPrivilege::ConfigIf: list = kConfigIfCmds; count = sizeof(kConfigIfCmds) / sizeof(kConfigIfCmds[0]); break;
-        }
-    };
-
     if (n == 0 || (n == 1 && !trailing_space)) {
-        select_top_list();
+        switch (cli_mode_) {
+            case CliMode::Exec:     list = kExecCmds;     count = sizeof(kExecCmds) / sizeof(kExecCmds[0]); break;
+            case CliMode::Config:   list = kConfigCmds;   count = sizeof(kConfigCmds) / sizeof(kConfigCmds[0]); break;
+            case CliMode::ConfigIf: list = kConfigIfCmds; count = sizeof(kConfigIfCmds) / sizeof(kConfigIfCmds[0]); break;
+        }
         prefix = (n == 1) ? toks[0] : "";
-    } else if ((cli_priv_ == CliPrivilege::UserExec || cli_priv_ == CliPrivilege::PrivExec) &&
-               iprefix(toks[0], "show")) {
+    } else if (cli_mode_ == CliMode::Exec && iprefix(toks[0], "show")) {
         if (n == 1 || (n == 2 && !trailing_space)) {
             list = kShowSubCmds;
             count = sizeof(kShowSubCmds) / sizeof(kShowSubCmds[0]);
@@ -455,9 +467,13 @@ void SerialConsole::cli_handle_question(uint64_t /*now_us*/) {
             count = sizeof(kShowDslSubCmds) / sizeof(kShowDslSubCmds[0]);
             prefix = (!trailing_space && n >= 3) ? toks[2] : "";
         }
-    } else if (cli_priv_ == CliPrivilege::PrivExec && iprefix(toks[0], "clear")) {
+    } else if (cli_mode_ == CliMode::Exec && iprefix(toks[0], "clear")) {
         list = kClearSubCmds;
         count = sizeof(kClearSubCmds) / sizeof(kClearSubCmds[0]);
+        prefix = (n == 2 && !trailing_space) ? toks[1] : "";
+    } else if (cli_mode_ == CliMode::ConfigIf && iprefix(toks[0], "dsl")) {
+        list = kDslSubCmds;
+        count = sizeof(kDslSubCmds) / sizeof(kDslSubCmds[0]);
         prefix = (n == 2 && !trailing_space) ? toks[1] : "";
     }
 
@@ -465,7 +481,7 @@ void SerialConsole::cli_handle_question(uint64_t /*now_us*/) {
         bool any = false;
         for (size_t i = 0; i < count; ++i) {
             if (iprefix(prefix, list[i].name)) {
-                write_fmt("  %-16s %s\r\n", list[i].name, list[i].desc);
+                write_fmt("  %-18s %s\r\n", list[i].name, list[i].desc);
                 any = true;
             }
         }
@@ -491,23 +507,23 @@ void SerialConsole::cli_handle_tab() {
     const char* word = toks[n - 1];
 
     if (n == 1) {
-        switch (cli_priv_) {
-            case CliPrivilege::UserExec: list = kUserExecCmds; count = sizeof(kUserExecCmds) / sizeof(kUserExecCmds[0]); break;
-            case CliPrivilege::PrivExec: list = kPrivExecCmds; count = sizeof(kPrivExecCmds) / sizeof(kPrivExecCmds[0]); break;
-            case CliPrivilege::Config:   list = kConfigCmds;   count = sizeof(kConfigCmds) / sizeof(kConfigCmds[0]); break;
-            case CliPrivilege::ConfigIf: list = kConfigIfCmds; count = sizeof(kConfigIfCmds) / sizeof(kConfigIfCmds[0]); break;
+        switch (cli_mode_) {
+            case CliMode::Exec:     list = kExecCmds;     count = sizeof(kExecCmds) / sizeof(kExecCmds[0]); break;
+            case CliMode::Config:   list = kConfigCmds;   count = sizeof(kConfigCmds) / sizeof(kConfigCmds[0]); break;
+            case CliMode::ConfigIf: list = kConfigIfCmds; count = sizeof(kConfigIfCmds) / sizeof(kConfigIfCmds[0]); break;
         }
-    } else if (n == 2 && (cli_priv_ == CliPrivilege::UserExec || cli_priv_ == CliPrivilege::PrivExec) &&
-               iprefix(toks[0], "show")) {
+    } else if (n == 2 && cli_mode_ == CliMode::Exec && iprefix(toks[0], "show")) {
         list = kShowSubCmds;
         count = sizeof(kShowSubCmds) / sizeof(kShowSubCmds[0]);
-    } else if (n == 3 && (cli_priv_ == CliPrivilege::UserExec || cli_priv_ == CliPrivilege::PrivExec) &&
-               iprefix(toks[0], "show") && iprefix(toks[1], "dsl")) {
+    } else if (n == 3 && cli_mode_ == CliMode::Exec && iprefix(toks[0], "show") && iprefix(toks[1], "dsl")) {
         list = kShowDslSubCmds;
         count = sizeof(kShowDslSubCmds) / sizeof(kShowDslSubCmds[0]);
-    } else if (n == 2 && cli_priv_ == CliPrivilege::PrivExec && iprefix(toks[0], "clear")) {
+    } else if (n == 2 && cli_mode_ == CliMode::Exec && iprefix(toks[0], "clear")) {
         list = kClearSubCmds;
         count = sizeof(kClearSubCmds) / sizeof(kClearSubCmds[0]);
+    } else if (n == 2 && cli_mode_ == CliMode::ConfigIf && iprefix(toks[0], "dsl")) {
+        list = kDslSubCmds;
+        count = sizeof(kDslSubCmds) / sizeof(kDslSubCmds[0]);
     }
 
     if (!list) return;
@@ -545,8 +561,8 @@ void SerialConsole::cli_handle_tab() {
 }
 
 void SerialConsole::cli_execute_line(const char* line, uint64_t now_us) {
-    // Handle `send <rest of line>` before tokenizing so spaces inside messages are preserved!
-    if (cli_priv_ == CliPrivilege::UserExec || cli_priv_ == CliPrivilege::PrivExec) {
+    // Handle `send <rest of line>` before tokenizing so spaces inside messages are preserved.
+    if (cli_mode_ == CliMode::Exec) {
         const char* p = line;
         while (*p && *p != ' ' && *p != '\t') ++p;
         size_t first_len = static_cast<size_t>(p - line);
@@ -578,23 +594,17 @@ void SerialConsole::cli_execute_line(const char* line, uint64_t now_us) {
     size_t n = tokenize(copy, toks, 10);
     if (n == 0) return;
 
-    if (cli_priv_ == CliPrivilege::UserExec) {
-        cli_execute_exec(toks, n, now_us, false);
-    } else if (cli_priv_ == CliPrivilege::PrivExec) {
-        cli_execute_exec(toks, n, now_us, true);
-    } else if (cli_priv_ == CliPrivilege::Config) {
+    if (cli_mode_ == CliMode::Exec) {
+        cli_execute_exec(toks, n, now_us);
+    } else if (cli_mode_ == CliMode::Config) {
         cli_execute_config(toks, n, now_us, false);
     } else {
         cli_execute_config(toks, n, now_us, true);
     }
 }
 
-void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us, bool privileged) {
-    const CmdHelp* list = privileged ? kPrivExecCmds : kUserExecCmds;
-    size_t count = privileged ? (sizeof(kPrivExecCmds) / sizeof(kPrivExecCmds[0]))
-                              : (sizeof(kUserExecCmds) / sizeof(kUserExecCmds[0]));
-
-    int m = match_cmd(toks[0], list, count);
+void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us) {
+    int m = match_cmd(toks[0], kExecCmds, sizeof(kExecCmds) / sizeof(kExecCmds[0]));
     if (m == -2) {
         write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
         return;
@@ -604,24 +614,8 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         return;
     }
 
-    const char* cmd = list[m].name;
-    if (std::strcmp(cmd, "enable") == 0) {
-        cli_priv_ = CliPrivilege::PrivExec;
-        return;
-    }
-    if (std::strcmp(cmd, "disable") == 0) {
-        cli_priv_ = CliPrivilege::UserExec;
-        return;
-    }
-    if (std::strcmp(cmd, "exit") == 0) {
-        if (privileged) {
-            cli_priv_ = CliPrivilege::UserExec;
-        } else {
-            enter_slip();
-        }
-        return;
-    }
-    if (std::strcmp(cmd, "slip") == 0) {
+    const char* cmd = kExecCmds[m].name;
+    if (std::strcmp(cmd, "exit") == 0 || std::strcmp(cmd, "slip") == 0) {
         enter_slip();
         return;
     }
@@ -630,11 +624,11 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         return;
     }
     if (std::strcmp(cmd, "help") == 0) {
-        write_str("Cisco IOS-like CLI help:\r\n"
+        write_str("SPLDSL Console help:\r\n"
                   "  Type '?' at any prompt for context-sensitive command help.\r\n"
                   "  Use Tab for command completion and Up/Down for command history.\r\n"
-                  "  Type 'tui' to switch to the live WebUI-style TUI monitor.\r\n"
-                  "  Type 'slip' to return to binary SLIP mode for Web Serial.\r\n");
+                  "  Use 'configure terminal' -> 'interface dsl 0' to configure real DSL line settings.\r\n"
+                  "  Type 'tui' to switch to the live TUI monitor, or 'slip' for Web Serial.\r\n");
         return;
     }
     if (std::strcmp(cmd, "show") == 0) {
@@ -646,12 +640,14 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
             write_fmt("%% Invalid input detected at '%s'.\r\n", toks[1]);
             return;
         }
-        cli_priv_ = CliPrivilege::Config;
+        cli_mode_ = CliMode::Config;
         write_str("Enter configuration commands, one per line. End with CNTL/Z or 'end'.\r\n");
         return;
     }
     if (std::strcmp(cmd, "retrain") == 0) {
-        if (action_retrain(now_us)) {
+        if (!dsl_cfg_.admin_up) {
+            write_str("% Interface dsl 0 is administratively down (use 'no shutdown' in interface dsl 0).\r\n");
+        } else if (action_retrain(now_us)) {
             write_str("DMT line retrain initiated.\r\n");
         } else {
             write_str("% Retrain unavailable while bandwidth test is running.\r\n");
@@ -754,12 +750,12 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
 
     const char* cmd = list[m].name;
     if (std::strcmp(cmd, "end") == 0) {
-        cli_priv_ = CliPrivilege::PrivExec;
+        cli_mode_ = CliMode::Exec;
         add_log(now_us, "Configured from console");
         return;
     }
     if (std::strcmp(cmd, "exit") == 0) {
-        cli_priv_ = iface_mode ? CliPrivilege::Config : CliPrivilege::PrivExec;
+        cli_mode_ = iface_mode ? CliMode::Config : CliMode::Exec;
         return;
     }
     if (std::strcmp(cmd, "tui") == 0) {
@@ -771,46 +767,270 @@ void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, ui
             write_str("% Incomplete command. Usage: do <exec-command>\r\n");
             return;
         }
-        cli_execute_exec(toks + 1, ntoks - 1, now_us, true);
+        cli_execute_exec(toks + 1, ntoks - 1, now_us);
         return;
     }
-    if (std::strcmp(cmd, "hostname") == 0) {
-        if (ntoks < 2) {
-            write_str("% Incomplete command. Usage: hostname <name>\r\n");
+
+    // Global config commands
+    if (!iface_mode) {
+        if (std::strcmp(cmd, "hostname") == 0) {
+            if (ntoks < 2) {
+                write_str("% Incomplete command. Usage: hostname <name>\r\n");
+                return;
+            }
+            std::snprintf(hostname_, sizeof(hostname_), "%s", toks[1]);
+            add_log(now_us, "Hostname changed to %s", hostname_);
             return;
         }
-        std::snprintf(hostname_, sizeof(hostname_), "%s", toks[1]);
-        add_log(now_us, "Hostname changed to %s", hostname_);
-        return;
-    }
-    if (std::strcmp(cmd, "interface") == 0) {
-        if (ntoks >= 2 && iprefix(toks[1], "dsl") && (ntoks == 2 || std::strcmp(toks[2], "0") == 0)) {
-            cli_priv_ = CliPrivilege::ConfigIf;
-        } else {
-            write_str("% Available interface: interface dsl 0\r\n");
+        if (std::strcmp(cmd, "interface") == 0) {
+            if (ntoks >= 2 && iprefix(toks[1], "dsl") && (ntoks == 2 || std::strcmp(toks[2], "0") == 0)) {
+                cli_mode_ = CliMode::ConfigIf;
+            } else {
+                write_str("% Available interface: interface dsl 0\r\n");
+            }
+            return;
+        }
+        if (std::strcmp(cmd, "terminal") == 0) {
+            if (ntoks >= 2 && iprefix(toks[1], "monitor")) {
+                cli_term_monitor_ = true;
+                write_str("Console async notifications enabled.\r\n");
+            } else {
+                write_str("% Usage: terminal monitor\r\n");
+            }
+            return;
+        }
+        if (std::strcmp(cmd, "no") == 0) {
+            if (ntoks >= 3 && iprefix(toks[1], "terminal") && iprefix(toks[2], "monitor")) {
+                cli_term_monitor_ = false;
+                write_str("Console async notifications disabled.\r\n");
+            } else {
+                write_str("% Usage: no terminal monitor\r\n");
+            }
+            return;
         }
         return;
     }
+
+    // Interface dsl 0 configuration commands
+    if (std::strcmp(cmd, "shutdown") == 0) {
+        dsl_cfg_.admin_up = false;
+        action_apply_config(now_us, "dsl 0 administratively shut down");
+        write_str("Interface dsl 0 shut down (line set to High-Z).\r\n");
+        return;
+    }
+    if (std::strcmp(cmd, "default") == 0) {
+        NodeRole keep_role = dsl_cfg_.role;
+        dsl_cfg_ = ModemConfig{};
+        dsl_cfg_.role = keep_role;
+        action_apply_config(now_us, "dsl 0 reset to defaults");
+        write_str("Interface dsl 0 settings restored to defaults (retraining).\r\n");
+        return;
+    }
+    if (std::strcmp(cmd, "retrain") == 0) {
+        if (!dsl_cfg_.admin_up) {
+            write_str("% Interface dsl 0 is administratively down.\r\n");
+        } else if (action_retrain(now_us)) {
+            write_str("DMT line retrain initiated.\r\n");
+        } else {
+            write_str("% Cannot retrain while bandwidth test is running.\r\n");
+        }
+        return;
+    }
+    if (std::strcmp(cmd, "no") == 0) {
+        if (ntoks < 2) {
+            write_str("% Incomplete command. Use: no shutdown | no dsl sra | no dsl tone <2-29>\r\n");
+            return;
+        }
+        if (iprefix(toks[1], "shutdown")) {
+            dsl_cfg_.admin_up = true;
+            action_apply_config(now_us, "dsl 0 brought up");
+            write_str("Interface dsl 0 enabled (dialing).\r\n");
+            return;
+        }
+        if (iprefix(toks[1], "dsl") && ntoks >= 3) {
+            if (iprefix(toks[2], "sra")) {
+                dsl_cfg_.sra_enabled = false;
+                action_apply_config(now_us, "SRA disabled");
+                write_str("Showtime SRA (bit-swapping) disabled.\r\n");
+                return;
+            }
+            if (iprefix(toks[2], "tone") && ntoks >= 4) {
+                int k = std::atoi(toks[3]);
+                if (k < static_cast<int>(kDmtFirstTone) || k > static_cast<int>(kDmtLastTone) ||
+                    k == static_cast<int>(kDmtPilotToneA) || k == static_cast<int>(kDmtPilotToneB)) {
+                    write_str("% Tone must be a data tone in 2..29 (excluding pilots 8 and 24).\r\n");
+                    return;
+                }
+                uint32_t next_mask = dsl_cfg_.tone_mask & ~(1u << k);
+                if (count_enabled_data_tones(next_mask) < 8) {
+                    write_str("% At least 8 data tones must remain enabled.\r\n");
+                    return;
+                }
+                dsl_cfg_.tone_mask = next_mask;
+                action_apply_config(now_us, "DSL tone masked");
+                write_fmt("Tone T%d disabled (%u data tones active, retraining).\r\n",
+                          k, static_cast<unsigned>(count_enabled_data_tones(dsl_cfg_.tone_mask)));
+                return;
+            }
+        }
+        write_str("% Usage: no shutdown | no dsl sra | no dsl tone <2-29>\r\n");
+        return;
+    }
+
     if (std::strcmp(cmd, "dsl") == 0) {
-        if (ntoks >= 3 && iprefix(toks[1], "role")) {
+        if (ntoks < 2) {
+            write_str("% Incomplete command. Use 'dsl ?'.\r\n");
+            return;
+        }
+        int dm = match_cmd(toks[1], kDslSubCmds, sizeof(kDslSubCmds) / sizeof(kDslSubCmds[0]));
+        if (dm < 0) {
+            write_fmt("%% %s: \"%s\"\r\n", dm == -2 ? "Ambiguous command" : "Invalid input", toks[1]);
+            return;
+        }
+        const char* sub = kDslSubCmds[dm].name;
+
+        if (std::strcmp(sub, "role") == 0) {
+            if (ntoks < 3) {
+                write_str("% Usage: dsl role <master|slave>\r\n");
+                return;
+            }
             if (iprefix(toks[2], "master")) {
-                action_set_role(NodeRole::Master, now_us);
+                dsl_cfg_.role = NodeRole::Master;
+                action_apply_config(now_us, "Role set to Master");
                 write_str("DSL role set to Master (retraining).\r\n");
             } else if (iprefix(toks[2], "slave")) {
-                action_set_role(NodeRole::Slave, now_us);
+                dsl_cfg_.role = NodeRole::Slave;
+                action_apply_config(now_us, "Role set to Slave");
                 write_str("DSL role set to Slave (retraining).\r\n");
             } else {
                 write_str("% Usage: dsl role <master|slave>\r\n");
             }
-        } else {
-            write_str("% Usage: dsl role <master|slave>\r\n");
+            return;
         }
-        return;
-    }
-    if (std::strcmp(cmd, "retrain") == 0) {
-        if (action_retrain(now_us)) write_str("DMT line retrain initiated.\r\n");
-        else write_str("% Cannot retrain while bandwidth test is running.\r\n");
-        return;
+        if (std::strcmp(sub, "target-snr-margin") == 0) {
+            if (ntoks < 3) {
+                write_str("% Usage: dsl target-snr-margin <0-12>\r\n");
+                return;
+            }
+            int db = std::atoi(toks[2]);
+            if (db < 0 || db > 12) {
+                write_str("% Target SNR margin must be between 0 and 12 dB.\r\n");
+                return;
+            }
+            dsl_cfg_.snr_margin_db = static_cast<uint8_t>(db);
+            action_apply_config(now_us, "SNR margin updated");
+            write_fmt("Target SNR margin set to %d dB (retraining).\r\n", db);
+            return;
+        }
+        if (std::strcmp(sub, "max-modulation") == 0) {
+            if (ntoks < 3) {
+                write_str("% Usage: dsl max-modulation <bpsk|qpsk|16qam|64qam>\r\n");
+                return;
+            }
+            uint8_t bits = 0;
+            if (iprefix(toks[2], "bpsk") || std::strcmp(toks[2], "1") == 0) bits = 1;
+            else if (iprefix(toks[2], "qpsk") || std::strcmp(toks[2], "2") == 0) bits = 2;
+            else if (iprefix(toks[2], "16qam") || iprefix(toks[2], "16-qam") || std::strcmp(toks[2], "4") == 0) bits = 4;
+            else if (iprefix(toks[2], "64qam") || iprefix(toks[2], "64-qam") || std::strcmp(toks[2], "6") == 0) bits = 6;
+            else {
+                write_str("% Usage: dsl max-modulation <bpsk|qpsk|16qam|64qam>\r\n");
+                return;
+            }
+            dsl_cfg_.max_mod_bits = bits;
+            action_apply_config(now_us, "Max modulation updated");
+            write_fmt("Max modulation capped at %s (retraining).\r\n", modulation_name(bits));
+            return;
+        }
+        if (std::strcmp(sub, "sra") == 0) {
+            bool enable = true;
+            if (ntoks >= 3) {
+                if (iprefix(toks[2], "disable") || iprefix(toks[2], "off")) enable = false;
+                else if (!iprefix(toks[2], "enable") && !iprefix(toks[2], "on")) {
+                    write_str("% Usage: dsl sra [enable|disable]\r\n");
+                    return;
+                }
+            }
+            dsl_cfg_.sra_enabled = enable;
+            action_apply_config(now_us, enable ? "SRA enabled" : "SRA disabled");
+            write_fmt("Showtime SRA (bit-swapping) %s.\r\n", enable ? "enabled" : "disabled");
+            return;
+        }
+        if (std::strcmp(sub, "tone") == 0) {
+            if (ntoks < 3) {
+                write_str("% Usage: dsl tone <2-29|all>\r\n");
+                return;
+            }
+            if (iprefix(toks[2], "all")) {
+                dsl_cfg_.tone_mask = kDefaultToneMask;
+                action_apply_config(now_us, "All DMT tones enabled");
+                write_str("All 26 data tones enabled (retraining).\r\n");
+                return;
+            }
+            int k = std::atoi(toks[2]);
+            if (k < static_cast<int>(kDmtFirstTone) || k > static_cast<int>(kDmtLastTone) ||
+                k == static_cast<int>(kDmtPilotToneA) || k == static_cast<int>(kDmtPilotToneB)) {
+                write_str("% Tone must be a data tone in 2..29 (excluding pilots 8 and 24).\r\n");
+                return;
+            }
+            dsl_cfg_.tone_mask |= (1u << k);
+            action_apply_config(now_us, "DSL tone enabled");
+            write_fmt("Tone T%d enabled (%u data tones active, retraining).\r\n",
+                      k, static_cast<unsigned>(count_enabled_data_tones(dsl_cfg_.tone_mask)));
+            return;
+        }
+        if (std::strcmp(sub, "tone-range") == 0) {
+            if (ntoks < 4) {
+                write_str("% Usage: dsl tone-range <first 2-29> <last 2-29>\r\n");
+                return;
+            }
+            int lo = std::atoi(toks[2]);
+            int hi = std::atoi(toks[3]);
+            if (lo < static_cast<int>(kDmtFirstTone) || hi > static_cast<int>(kDmtLastTone) || lo > hi) {
+                write_str("% Tone range must be within 2..29 with first <= last.\r\n");
+                return;
+            }
+            uint32_t mask = 0;
+            for (int k = lo; k <= hi; ++k) mask |= (1u << k);
+            if (count_enabled_data_tones(mask) < 8) {
+                write_str("% Range must include at least 8 data tones (excluding pilots 8 & 24).\r\n");
+                return;
+            }
+            dsl_cfg_.tone_mask = mask;
+            action_apply_config(now_us, "DSL tone-range updated");
+            write_fmt("Active tone band set to T%d..T%d (%u data tones, retraining).\r\n",
+                      lo, hi, static_cast<unsigned>(count_enabled_data_tones(mask)));
+            return;
+        }
+        if (std::strcmp(sub, "tdd-timeout") == 0) {
+            if (ntoks < 3) {
+                write_str("% Usage: dsl tdd-timeout <50-500> (ms)\r\n");
+                return;
+            }
+            int ms = std::atoi(toks[2]);
+            if (ms < 50 || ms > 500) {
+                write_str("% TDD timeout must be between 50 and 500 ms.\r\n");
+                return;
+            }
+            dsl_cfg_.tdd_slot_us = static_cast<uint32_t>(ms) * 1000u;
+            action_apply_config(now_us, "TDD timeout updated");
+            write_fmt("TDD retry timeout ceiling set to %d ms.\r\n", ms);
+            return;
+        }
+        if (std::strcmp(sub, "stats-interval") == 0) {
+            if (ntoks < 3) {
+                write_str("% Usage: dsl stats-interval <100-2000> (ms)\r\n");
+                return;
+            }
+            int ms = std::atoi(toks[2]);
+            if (ms < 100 || ms > 2000) {
+                write_str("% Stats interval must be between 100 and 2000 ms.\r\n");
+                return;
+            }
+            dsl_cfg_.stats_interval_us = static_cast<uint32_t>(ms) * 1000u;
+            action_apply_config(now_us, "Stats interval updated");
+            write_fmt("Telemetry stats interval set to %d ms.\r\n", ms);
+            return;
+        }
     }
 }
 
@@ -842,8 +1062,8 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "  Uptime       : %s\r\n"
                   "  Baseband PHY : 250 kHz, 64-pt Q15 FFT, 12-sample CP, 26 data tones + 2 pilots\r\n"
                   "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM, K=5 Soft Viterbi FEC\r\n"
-                  "  Console      : USB CDC (SLIP + ANSI TUI + Cisco IOS-like CLI)\r\n",
-                  hostname_, default_node_name_, role_name(phy_.live_role), up);
+                  "  Console      : USB CDC (SLIP + ANSI TUI + Cisco-like CLI)\r\n",
+                  hostname_, default_node_name_, role_name(dsl_cfg_.role), up);
         return;
     }
 
@@ -875,9 +1095,15 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         fmt2(pay_s, sizeof(pay_s), ptx + prx);
 
         write_fmt("dsl 0 is %s, line protocol is %s (%s)\r\n",
-                  linked ? "up" : "down",
-                  link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
-                  role_name(phy_.live_role));
+                  !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
+                  !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
+                  role_name(dsl_cfg_.role));
+        write_fmt("  Line profile: margin=%udB max-mod=%s SRA=%s tones=%u/26 tdd=%lums\r\n",
+                  static_cast<unsigned>(dsl_cfg_.snr_margin_db),
+                  modulation_name(dsl_cfg_.max_mod_bits),
+                  dsl_cfg_.sra_enabled ? "on" : "off",
+                  static_cast<unsigned>(count_enabled_data_tones(dsl_cfg_.tone_mask)),
+                  static_cast<unsigned long>(dsl_cfg_.tdd_slot_us / 1000u));
         write_fmt("  Physical layer:\r\n"
                   "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
                   "    Edge rise time   : %s us        Clock drift    : %s ppm\r\n"
@@ -945,17 +1171,19 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 float db = static_cast<float>(s.snr_per_tone[t]) * 0.25f;
                 uint8_t bits = raw_stats_.bits_per_tone[t];
                 bool is_pilot = (t == kDmtPilotToneA || t == kDmtPilotToneB);
+                bool masked = (t >= kDmtFirstTone && t <= kDmtLastTone && !is_pilot &&
+                               (((dsl_cfg_.tone_mask >> t) & 1u) == 0u));
                 char fs[12], ds[12];
                 fmt2(fs, sizeof(fs), freq);
                 fmt1(ds, sizeof(ds), db);
                 int bar_len = std::clamp(static_cast<int>(db * 0.5f), 0, 24);
                 char bar[25];
-                std::memset(bar, is_pilot ? '=' : (bits ? '#' : '.'), static_cast<size_t>(bar_len));
+                std::memset(bar, is_pilot ? '=' : (masked ? 'x' : (bits ? '#' : '.')), static_cast<size_t>(bar_len));
                 bar[bar_len] = '\0';
                 write_fmt("T%-2u   %7s    %5s    %-4u  %-6s  %s\r\n",
                           static_cast<unsigned>(t), fs, ds,
                           static_cast<unsigned>(bits),
-                          is_pilot ? "Pilot" : modulation_name(bits),
+                          is_pilot ? "Pilot" : (masked ? "Masked" : modulation_name(bits)),
                           bar);
             }
             return;
@@ -1076,13 +1304,30 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "!\r\n"
                   "interface dsl 0\r\n"
                   " dsl role %s\r\n"
-                  " no shutdown\r\n"
+                  " dsl target-snr-margin %u\r\n"
+                  " dsl max-modulation %s\r\n"
+                  " %sdsl sra\r\n"
+                  " dsl tdd-timeout %lu\r\n"
+                  " dsl stats-interval %lu\r\n",
+                  hostname_,
+                  dsl_cfg_.role == NodeRole::Slave ? "slave" : "master",
+                  static_cast<unsigned>(dsl_cfg_.snr_margin_db),
+                  mod_cli_name(dsl_cfg_.max_mod_bits),
+                  dsl_cfg_.sra_enabled ? "" : "no ",
+                  static_cast<unsigned long>(dsl_cfg_.tdd_slot_us / 1000u),
+                  static_cast<unsigned long>(dsl_cfg_.stats_interval_us / 1000u));
+        for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+            if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
+            if (((dsl_cfg_.tone_mask >> k) & 1u) == 0u) {
+                write_fmt(" no dsl tone %u\r\n", static_cast<unsigned>(k));
+            }
+        }
+        write_fmt(" %sshutdown\r\n"
                   "!\r\n"
                   "%sterminal monitor\r\n"
                   "!\r\n"
                   "end\r\n",
-                  hostname_,
-                  phy_.live_role == NodeRole::Slave ? "slave" : "master",
+                  dsl_cfg_.admin_up ? "no " : "",
                   cli_term_monitor_ ? "" : "no ");
         return;
     }

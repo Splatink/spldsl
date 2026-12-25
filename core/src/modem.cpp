@@ -16,15 +16,22 @@ Modem::Modem(ILineHal& line_hal, IBleHal& ble_hal, IClockHal& clock_hal, const M
 }
 
 void Modem::set_config(const ModemConfig& cfg) {
-    bool role_changed = (cfg.role != mac_.config().role);
+    bool needs_reset = (cfg.role != mac_.config().role) ||
+                       (cfg.admin_up != mac_.config().admin_up) ||
+                       (cfg.snr_margin_db != mac_.config().snr_margin_db) ||
+                       (cfg.max_mod_bits != mac_.config().max_mod_bits) ||
+                       (cfg.tone_mask != mac_.config().tone_mask);
     mac_.set_config(cfg);
-    if (role_changed) {
+    if (needs_reset) {
         stats_.rx_bitrate_bps = 0;
         stats_.tx_bitrate_bps = 0;
         stats_.rtt_ms = 0;
         stats_.link_state = LinkState::Idle;
         std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
         std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
+    }
+    if (!cfg.admin_up) {
+        line_hal_.set_line_high_z();
     }
     awaiting_reply_ = false;
     next_master_tx_us_ = 0;
@@ -65,13 +72,37 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
             if (len >= 3) {
                 uint8_t action = data[1];
                 ModemConfig cfg = mac_.config();
-                if (data[2] == 1 || data[2] == 2) {
-                    cfg.role = static_cast<NodeRole>(data[2]);
-                }
-                if (cfg.role != mac_.config().role) {
+                if (action == 2 && len >= 15) {
+                    // Full DSL line configuration update:
+                    // [0x04][2][role][admin_up][snr_margin_db][max_mod_bits][sra_enabled]
+                    // [tone_mask:u32 LE][tdd_slot_ms:u16 LE][stats_interval_ms:u16 LE]
+                    if (data[2] == 1 || data[2] == 2) {
+                        cfg.role = static_cast<NodeRole>(data[2]);
+                    }
+                    cfg.admin_up = (data[3] != 0);
+                    cfg.snr_margin_db = std::min<uint8_t>(data[4], 12);
+                    uint8_t mb = data[5];
+                    if (mb == 1 || mb == 2 || mb == 4 || mb == 6) cfg.max_mod_bits = mb;
+                    cfg.sra_enabled = (data[6] != 0);
+                    uint32_t mask = static_cast<uint32_t>(data[7]) |
+                                    (static_cast<uint32_t>(data[8]) << 8) |
+                                    (static_cast<uint32_t>(data[9]) << 16) |
+                                    (static_cast<uint32_t>(data[10]) << 24);
+                    cfg.tone_mask = mask & kDefaultToneMask;
+                    uint16_t tdd_ms = static_cast<uint16_t>(data[11]) | (static_cast<uint16_t>(data[12]) << 8);
+                    uint16_t st_ms = static_cast<uint16_t>(data[13]) | (static_cast<uint16_t>(data[14]) << 8);
+                    cfg.tdd_slot_us = static_cast<uint32_t>(std::clamp<uint16_t>(tdd_ms, 50, 500)) * 1000u;
+                    cfg.stats_interval_us = static_cast<uint32_t>(std::clamp<uint16_t>(st_ms, 100, 2000)) * 1000u;
                     set_config(cfg);
-                } else if (action == 1) {
-                    retrain();
+                } else {
+                    if (data[2] == 1 || data[2] == 2) {
+                        cfg.role = static_cast<NodeRole>(data[2]);
+                    }
+                    if (cfg.role != mac_.config().role) {
+                        set_config(cfg);
+                    } else if (action == 1) {
+                        retrain();
+                    }
                 }
             }
             break;
@@ -250,6 +281,13 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
 
 void Modem::tick() {
     uint64_t now_us = clock_hal_.now_us();
+    if (!mac_.config().admin_up) {
+        line_hal_.set_line_high_z();
+        // Drain any stale ADC capture without processing.
+        line_hal_.receive_adc(rx_adc_buf_.data(), rx_adc_buf_.size());
+        publish_stats_if_due(now_us);
+        return;
+    }
     mac_.check_timeout(now_us);
 
     bool is_master = (mac_.config().role != NodeRole::Slave);

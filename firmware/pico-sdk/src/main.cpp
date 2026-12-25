@@ -104,12 +104,6 @@ SpscPacketRing<16, 256> g_c0_to_c1_tx;
 SpscPacketRing<16, 256> g_c1_to_c0_rx;
 StatsMailbox g_c1_to_c0_stats;
 volatile uint8_t g_live_link_state = 0; // LinkState::Idle
-volatile uint8_t g_live_role =
-#if SPLDSL_IS_MASTER
-    static_cast<uint8_t>(spldsl::NodeRole::Master);
-#else
-    static_cast<uint8_t>(spldsl::NodeRole::Slave);
-#endif
 volatile uint32_t g_fail_stages[7] = {};
 volatile uint32_t g_tx_stalls = 0;
 volatile uint32_t g_tx_dur_us = 0;
@@ -154,7 +148,6 @@ void core1_entry() {
 
         modem.tick();
         g_live_link_state = static_cast<uint8_t>(modem.stats().link_state);
-        g_live_role = static_cast<uint8_t>(modem.config().role);
         for (size_t i = 1; i < 7; ++i) g_fail_stages[i] = modem.fail_stage_count(i);
         g_tx_stalls = g_line_hal.tx_stall_count();
         g_tx_dur_us = modem.last_tx_dur_us();
@@ -193,7 +186,6 @@ spldsl::PhyCounters snapshot_phy_counters() {
     phy.tx_stalls = g_tx_stalls;
     phy.tx_dur_us = g_tx_dur_us;
     phy.demod_us = g_demod_us;
-    phy.live_role = static_cast<spldsl::NodeRole>(g_live_role);
     return phy;
 }
 

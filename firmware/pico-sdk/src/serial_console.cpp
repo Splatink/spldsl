@@ -89,11 +89,12 @@ SerialConsole::SerialConsole(const char* default_node_name, NodeRole default_rol
     : output_fn_(output_fn),
       tx_fn_(tx_fn),
       user_(user),
-      configured_role_(default_role) {
+      default_role_(default_role) {
     const char* name = (default_node_name && default_node_name[0]) ? default_node_name : "SPLDSL-PICO";
     std::snprintf(default_node_name_, sizeof(default_node_name_), "%s", name);
     std::snprintf(hostname_, sizeof(hostname_), "%s", name);
-    phy_.live_role = default_role;
+    dsl_cfg_.role = default_role;
+    phy_.live_cfg = dsl_cfg_;
 }
 
 void SerialConsole::write_raw(const uint8_t* data, size_t len) {
@@ -268,17 +269,28 @@ bool SerialConsole::action_retrain(uint64_t now_us) {
     return ok;
 }
 
-bool SerialConsole::action_set_role(NodeRole role, uint64_t now_us) {
-    if (role != NodeRole::Master && role != NodeRole::Slave) return false;
-    const uint8_t pkt[3] = {
-        static_cast<uint8_t>(BleMsgType::Config),
-        0,
-        static_cast<uint8_t>(role),
-    };
+bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason) {
+    uint16_t tdd_ms = static_cast<uint16_t>(std::clamp<uint32_t>(dsl_cfg_.tdd_slot_us / 1000u, 50u, 500u));
+    uint16_t st_ms = static_cast<uint16_t>(std::clamp<uint32_t>(dsl_cfg_.stats_interval_us / 1000u, 100u, 2000u));
+    uint8_t pkt[15];
+    pkt[0] = static_cast<uint8_t>(BleMsgType::Config);
+    pkt[1] = 2; // Extended full DSL config update
+    pkt[2] = static_cast<uint8_t>(dsl_cfg_.role);
+    pkt[3] = dsl_cfg_.admin_up ? 1 : 0;
+    pkt[4] = dsl_cfg_.snr_margin_db;
+    pkt[5] = dsl_cfg_.max_mod_bits;
+    pkt[6] = dsl_cfg_.sra_enabled ? 1 : 0;
+    pkt[7] = static_cast<uint8_t>(dsl_cfg_.tone_mask & 0xFFu);
+    pkt[8] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 8) & 0xFFu);
+    pkt[9] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 16) & 0xFFu);
+    pkt[10] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 24) & 0xFFu);
+    pkt[11] = static_cast<uint8_t>(tdd_ms & 0xFFu);
+    pkt[12] = static_cast<uint8_t>((tdd_ms >> 8) & 0xFFu);
+    pkt[13] = static_cast<uint8_t>(st_ms & 0xFFu);
+    pkt[14] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
     bool ok = tx_fn_ ? tx_fn_(pkt, sizeof(pkt), user_) : false;
-    if (ok) {
-        configured_role_ = role;
-        add_log(now_us, "Role set to %s", role_name(role));
+    if (ok && log_reason) {
+        add_log(now_us, "%s", log_reason);
     }
     tui_dirty_ = true;
     return ok;
@@ -647,9 +659,9 @@ void SerialConsole::enter_cli(uint64_t now_us, bool show_banner) {
         write_str("\x1b[?25h");
     }
     if (show_banner) {
-        write_fmt("\r\n%sSPLDSL Mini-ADSL IOS-style Console%s (%s, %s)\r\n"
-                  "Type '?' for help, 'enable' for privileged EXEC, 'tui' to return to TUI.\r\n\r\n",
-                  kAnsiBold, kAnsiReset, hostname_, role_name(phy_.live_role));
+        write_fmt("\r\n%sSPLDSL Mini-ADSL Console%s (%s, %s)\r\n"
+                  "Type '?' for help, 'configure terminal' for DSL line settings, 'tui' for TUI.\r\n\r\n",
+                  kAnsiBold, kAnsiReset, hostname_, role_name(dsl_cfg_.role));
     }
     cli_print_prompt();
 }
@@ -994,8 +1006,11 @@ void SerialConsole::render_tui_summary() {
         }
     }
 
+    const char* state_str = !dsl_cfg_.admin_up
+                                ? "AdminDn"
+                                : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle);
     write_fmt(" %s%-8s%s | SNR:%s%5s%sdB | TX:%s%5s%sk | RX:%s%5s%sk | RTT:%3sms | Err:%4s%% [r]%s\r\n",
-              link_col, link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle), kAnsiReset,
+              link_col, state_str, kAnsiReset,
               kAnsiBold, snr_s, kAnsiReset,
               kAnsiBold, tx_s, kAnsiReset,
               kAnsiBold, rx_s, kAnsiReset,
@@ -1226,7 +1241,7 @@ void SerialConsole::render_tui_diagnostics() {
     }
 
     write_fmt(" %sLINE DIAGNOSTICS — Mini-ADSL DMT (%s)%s%s\r\n\r\n",
-              kAnsiBold, role_name(phy_.live_role), kAnsiReset, kAnsiClearEol);
+              kAnsiBold, role_name(dsl_cfg_.role), kAnsiReset, kAnsiClearEol);
 
     write_fmt(" %sPhysical layer%s                        %sModulation & timing%s%s\r\n",
               kAnsiCyan, kAnsiReset, kAnsiCyan, kAnsiReset, kAnsiClearEol);

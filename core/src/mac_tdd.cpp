@@ -90,9 +90,13 @@ void MacTdd::retrain() {
 }
 
 void MacTdd::set_config(const ModemConfig& cfg) {
-    bool role_changed = (cfg.role != cfg_.role);
+    bool needs_retrain = (cfg.role != cfg_.role) ||
+                         (cfg.admin_up != cfg_.admin_up) ||
+                         (cfg.snr_margin_db != cfg_.snr_margin_db) ||
+                         (cfg.max_mod_bits != cfg_.max_mod_bits) ||
+                         (cfg.tone_mask != cfg_.tone_mask);
     cfg_ = cfg;
-    if (role_changed) {
+    if (needs_retrain) {
         reset_to_dialing();
     }
 }
@@ -139,7 +143,7 @@ void MacTdd::finalize_rx_bit_loading() {
         const size_t lo = trim;
         const size_t hi = (n > 2 * trim) ? (n - trim) : n;
         const float inv = 1.0f / static_cast<float>(hi - lo);
-        const float margin = static_cast<float>(kDefaultSnrMarginDb + train_margin_db_);
+        const float margin = static_cast<float>(cfg_.snr_margin_db + train_margin_db_);
         uint8_t col[kSoundingSteps];
         for (size_t k = 0; k < kDmtNumTones; ++k) {
             for (size_t i = 0; i < n; ++i) col[i] = snr_hist_[i][k];
@@ -155,6 +159,15 @@ void MacTdd::finalize_rx_bit_loading() {
             avg_snr[k] = std::clamp(snr_db - margin, 0.0f, 45.0f);
         }
         PhyDmt::compute_bit_loading(avg_snr, rx_bits_);
+        // Enforce configured max modulation cap and tone mask.
+        for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+            if (!PhyDmt::is_data_tone(k)) continue;
+            if (((cfg_.tone_mask >> k) & 1u) == 0u) {
+                rx_bits_[k] = 0;
+            } else if (rx_bits_[k] > cfg_.max_mod_bits) {
+                rx_bits_[k] = cfg_.max_mod_bits;
+            }
+        }
     } else {
         PhyDmt::make_robust_profile(rx_bits_);
     }
@@ -164,13 +177,21 @@ bool MacTdd::propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency)
     if (emergency && train_margin_db_ < kMaxMarginBackoffDb) {
         train_margin_db_ = static_cast<uint8_t>(std::min<uint8_t>(train_margin_db_ + 3u, kMaxMarginBackoffDb));
     }
-    const float margin = static_cast<float>(kDefaultSnrMarginDb + train_margin_db_);
+    const float margin = static_cast<float>(cfg_.snr_margin_db + train_margin_db_);
     float eff_snr[kDmtNumTones] = {};
     for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
         eff_snr[k] = std::clamp(showtime_snr_ema_[k] - margin, 0.0f, 45.0f);
     }
     uint8_t ideal[kDmtNumTones] = {};
     PhyDmt::compute_bit_loading(eff_snr, ideal);
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        if (!PhyDmt::is_data_tone(k)) continue;
+        if (((cfg_.tone_mask >> k) & 1u) == 0u) {
+            ideal[k] = 0;
+        } else if (ideal[k] > cfg_.max_mod_bits) {
+            ideal[k] = cfg_.max_mod_bits;
+        }
+    }
 
     if (emergency) {
         // The last valid SNR can be stale during sustained loss. Step down
@@ -282,7 +303,7 @@ std::vector<uint8_t> MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitlo
 
     // Showtime Seamless Rate Adaptation (SRA / Bit-Swap):
     // Master initiates an atomic 1-RTT BitSwap in robust BPSK if CRC errors spike or EMA SNR shifts.
-    if (is_master && link_state_ == LinkState::Showtime && !bit_swap_pending_) {
+    if (cfg_.sra_enabled && is_master && link_state_ == LinkState::Showtime && !bit_swap_pending_) {
         const bool emergency = showtime_crc_streak_ >= 3;
         // A missing reply may mean the Slave cannot decode our current TX profile.
         // Poll it in robust BPSK even when our own RX profile is unchanged.
@@ -405,7 +426,7 @@ std::vector<uint8_t> MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitlo
             frame[4] = static_cast<uint8_t>(pending_text_ack_seq_ & 0xFFu);
             frame[5] = static_cast<uint8_t>((pending_text_ack_seq_ >> 8) & 0xFFu);
             has_pending_text_ack_ = false;
-        } else if (!is_master && showtime_rx_since_swap_ >= 48) {
+        } else if (cfg_.sra_enabled && !is_master && showtime_rx_since_swap_ >= 48) {
             // Carry the first changed tone as a hint. The robust exchange
             // commits both complete tables, so losing this hint is harmless.
             uint8_t proposed[kDmtNumTones];

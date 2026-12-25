@@ -12,7 +12,7 @@ struct PhyCounters {
     uint32_t tx_stalls = 0;
     uint32_t tx_dur_us = 0;
     uint32_t demod_us = 0;
-    NodeRole live_role = NodeRole::Master;
+    ModemConfig live_cfg = {};
 };
 
 struct SpeedTestSample {
@@ -38,11 +38,10 @@ public:
         Speedtest = 4,
     };
 
-    enum class CliPrivilege : uint8_t {
-        UserExec = 0,   // hostname>
-        PrivExec = 1,   // hostname#
-        Config = 2,     // hostname(config)#
-        ConfigIf = 3,   // hostname(config-if)#
+    enum class CliMode : uint8_t {
+        Exec = 0,       // hostname#
+        Config = 1,     // hostname(config)#
+        ConfigIf = 2,   // hostname(config-if)#
     };
 
     using OutputFn = void (*)(const uint8_t* data, size_t len, void* user);
@@ -75,7 +74,8 @@ public:
     // Inspection accessors.
     Mode mode() const { return mode_; }
     TuiPage tui_page() const { return tui_page_; }
-    CliPrivilege cli_privilege() const { return cli_priv_; }
+    CliMode cli_mode() const { return cli_mode_; }
+    const ModemConfig& dsl_config() const { return dsl_cfg_; }
     const char* hostname() const { return hostname_; }
     bool speedtest_running() const { return st_running_; }
     bool scope_paused() const { return scope_paused_; }
@@ -145,7 +145,7 @@ private:
 
     // Modem actions shared by TUI and CLI
     bool action_retrain(uint64_t now_us);
-    bool action_set_role(NodeRole role, uint64_t now_us);
+    bool action_apply_config(uint64_t now_us, const char* log_reason);
     bool action_speedtest(bool start, uint64_t now_us);
     bool action_send_text(const char* text, uint64_t now_us, uint16_t* out_seq = nullptr);
 
@@ -176,7 +176,7 @@ private:
     void cli_print_prompt();
     void cli_redraw_line();
     void cli_execute_line(const char* line, uint64_t now_us);
-    void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us, bool privileged);
+    void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, bool iface_mode);
     void cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_handle_question(uint64_t now_us);
@@ -203,7 +203,8 @@ private:
     void* user_ = nullptr;
     char default_node_name_[kMaxHostname + 1] = {};
     char hostname_[kMaxHostname + 1] = {};
-    NodeRole configured_role_ = NodeRole::Master;
+    NodeRole default_role_ = NodeRole::Master;
+    ModemConfig dsl_cfg_ = {};
 
     // Mode & timing
     Mode mode_ = Mode::Slip;
@@ -278,7 +279,7 @@ private:
     size_t compose_len_ = 0;
 
     // CLI state
-    CliPrivilege cli_priv_ = CliPrivilege::UserExec;
+    CliMode cli_mode_ = CliMode::Exec;
     bool cli_term_monitor_ = true;
     char cli_line_[kMaxCliLine + 1] = {};
     size_t cli_len_ = 0;

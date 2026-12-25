@@ -220,34 +220,28 @@ void test_cisco_cli() {
     auto snap = make_showtime_stats();
     auto raw = serialize_stats(snap);
     PhyCounters phy;
-    phy.live_role = NodeRole::Master;
     console.on_stats_update(snap, raw.data(), raw.size(), phy, t);
 
-    // Enter TUI then switch to CLI with 'c'
+    // Enter TUI then switch to CLI with 'c' — starts directly at '#' (no useless enable gate!)
     console.on_rx_byte('\r', t += 1000);
     h.clear_out();
     console.on_rx_byte('c', t += 1000);
     assert(console.mode() == SerialConsole::Mode::Cli);
-    assert(console.cli_privilege() == SerialConsole::CliPrivilege::UserExec);
-    assert(h.out.find("SPLDSL-PICO-A>") != std::string::npos);
+    assert(console.cli_mode() == SerialConsole::CliMode::Exec);
+    assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
 
-    // '?' context help in User EXEC
+    // '?' context help in EXEC
     h.clear_out();
     console.on_rx_byte('?', t += 1000);
-    assert(h.out.find("enable") != std::string::npos);
+    assert(h.out.find("configure") != std::string::npos);
     assert(h.out.find("show") != std::string::npos);
     assert(h.out.find("tui") != std::string::npos);
 
-    // Abbreviated 'en' -> Priv EXEC
-    h.clear_out();
-    feed_str(console, "en\r", t);
-    assert(console.cli_privilege() == SerialConsole::CliPrivilege::PrivExec);
-    assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
-
-    // Show commands with abbreviations
+    // Show commands with abbreviations work immediately
     h.clear_out();
     feed_str(console, "sh int dsl 0\r", t);
     assert(h.out.find("dsl 0 is up, line protocol is Showtime") != std::string::npos);
+    assert(h.out.find("Line profile:") != std::string::npos);
     assert(h.out.find("Est. attenuation") != std::string::npos);
     assert(h.out.find("Signal-to-noise:") != std::string::npos);
 
@@ -265,10 +259,10 @@ void test_cisco_cli() {
     feed_str(console, "sh\tver\r", t);
     assert(h.out.find("SPLDSL Mini-ADSL") != std::string::npos);
 
-    // Configure terminal -> hostname -> interface dsl 0 -> dsl role slave -> do show run -> Ctrl-Z
+    // Configure terminal -> hostname -> interface dsl 0 -> real DSL line settings
     h.clear_tx();
     feed_str(console, "conf t\r", t);
-    assert(console.cli_privilege() == SerialConsole::CliPrivilege::Config);
+    assert(console.cli_mode() == SerialConsole::CliMode::Config);
 
     h.clear_out();
     feed_str(console, "hostname R1-DSL\r", t);
@@ -276,21 +270,49 @@ void test_cisco_cli() {
     assert(h.out.find("R1-DSL(config)#") != std::string::npos);
 
     feed_str(console, "int dsl 0\r", t);
-    assert(console.cli_privilege() == SerialConsole::CliPrivilege::ConfigIf);
+    assert(console.cli_mode() == SerialConsole::CliMode::ConfigIf);
 
-    feed_str(console, "dsl role slave\r", t);
-    assert(h.tx_packets.size() == 1);
-    assert(h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Config));
-    assert(h.tx_packets[0][2] == static_cast<uint8_t>(NodeRole::Slave));
+    // Real DSL settings: target SNR margin, max modulation, SRA, tone masking, TDD timeout, shutdown
+    feed_str(console, "dsl target-snr-margin 6\r", t);
+    assert(console.dsl_config().snr_margin_db == 6);
+    assert(!h.tx_packets.empty() && h.tx_packets.back().size() == 15 && h.tx_packets.back()[1] == 2);
+
+    feed_str(console, "dsl max-mod qpsk\r", t);
+    assert(console.dsl_config().max_mod_bits == 2);
+
+    feed_str(console, "no dsl sra\r", t);
+    assert(!console.dsl_config().sra_enabled);
+
+    feed_str(console, "no dsl tone 29\r", t);
+    assert(((console.dsl_config().tone_mask >> 29) & 1u) == 0u);
+
+    feed_str(console, "dsl tdd-timeout 200\r", t);
+    assert(console.dsl_config().tdd_slot_us == 200000);
+
+    feed_str(console, "shutdown\r", t);
+    assert(!console.dsl_config().admin_up);
 
     h.clear_out();
     feed_str(console, "do sh run\r", t);
     assert(h.out.find("hostname R1-DSL") != std::string::npos);
-    assert(h.out.find("interface dsl 0") != std::string::npos);
+    assert(h.out.find("dsl target-snr-margin 6") != std::string::npos);
+    assert(h.out.find("dsl max-modulation qpsk") != std::string::npos);
+    assert(h.out.find("no dsl sra") != std::string::npos);
+    assert(h.out.find("no dsl tone 29") != std::string::npos);
+    assert(h.out.find("dsl tdd-timeout 200") != std::string::npos);
+    assert(h.out.find(" shutdown\r\n") != std::string::npos);
 
-    // Ctrl-Z returns straight to PrivExec
+    // Restore defaults and bring back up
+    feed_str(console, "default\r", t);
+    assert(console.dsl_config().admin_up);
+    assert(console.dsl_config().snr_margin_db == 2);
+    assert(console.dsl_config().max_mod_bits == 6);
+    assert(console.dsl_config().sra_enabled);
+    assert(console.dsl_config().tone_mask == kDefaultToneMask);
+
+    // Ctrl-Z returns straight to Exec
     console.on_rx_byte(0x1A, t += 1000);
-    assert(console.cli_privilege() == SerialConsole::CliPrivilege::PrivExec);
+    assert(console.cli_mode() == SerialConsole::CliMode::Exec);
 
     // Send ARQ message with spaces
     h.clear_tx();
@@ -310,7 +332,7 @@ void test_cisco_cli() {
     feed_str(console, "slip\r", t);
     assert(console.mode() == SerialConsole::Mode::Slip);
 
-    std::printf("  [PASS] Cisco-like CLI modes, abbreviations, ?, Tab, config, show, tui/slip switch\n");
+    std::printf("  [PASS] Cisco-like CLI (direct #, real DSL line config, show, tui/slip)\n");
 }
 
 } // namespace
