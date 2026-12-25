@@ -21,7 +21,7 @@ constexpr CmdHelp kExecCmds[] = {
     {"audio",     "Buzzer control (play|tone|morse|snr|ring|status|stop)"},
     {"clear",     "Reset counters, logs, messages, or retrain dsl 0"},
     {"configure", "Enter global configuration mode (configure terminal)"},
-    {"dial",      "EU/Greece dial tone + DTMF dialer (dial [connect] [number])"},
+    {"dial",      "Dial and retrain dsl 0 with EU/Greece 425 Hz handshake audio"},
     {"erase",     "Erase saved startup-config from flash"},
     {"exit",      "Close the current console session"},
     {"help",      "Description of the interactive help system"},
@@ -51,7 +51,6 @@ constexpr CmdHelp kAudioPlaySubCmds[] = {
     {"busy",       "Play Greece OTE busy tone (425 Hz, 300/300 ms)"},
     {"congestion", "Play Greece OTE congestion tone (425 Hz, 200/200 ms)"},
     {"dialtone",   "Play ETSI/Greece dial tone (425 Hz continuous)"},
-    {"dialup",     "Play full EU/Greece dial-up + modem training sequence"},
     {"ring",       "Play EU telephone ringer warble"},
     {"ringback",   "Play ETSI/Greece ringback tone (425 Hz, 1 s on / 4 s off)"},
     {"sirtaki",    "Play a Greek Sirtaki melody"},
@@ -69,10 +68,6 @@ constexpr CmdHelp kAudioProfileSubCmds[] = {
     {"all",       "All automatic sounds (handshake, SRA, alerts, ping) + manual"},
     {"handshake", "Automatic link handshake sounds + manual commands"},
     {"off",       "Mute all buzzer output"},
-};
-
-constexpr CmdHelp kDialSubCmds[] = {
-    {"connect", "Dial EU/Greece DTMF and trigger a live DSL line retrain"},
 };
 
 constexpr CmdHelp kConfigAudioSubCmds[] = {
@@ -656,8 +651,6 @@ void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* tok
             } else if (pos == 2 && iprefix(toks[1], "snr")) {
                 set_list(kAudioSnrSubCmds, list, count);
             }
-        } else if (std::strcmp(cmd, "dial") == 0 && pos == 1) {
-            set_list(kDialSubCmds, list, count);
         } else if (std::strcmp(cmd, "write") == 0 && pos == 1) {
             set_list(kWriteSubCmds, list, count);
         } else if (std::strcmp(cmd, "erase") == 0 && pos == 1) {
@@ -2014,43 +2007,21 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
     }
 }
 
-void SerialConsole::cli_execute_dial(const char* const* toks, size_t ntoks, uint64_t now_us) {
-    if (audio_.profile() == AudioProfile::Off) {
-        write_str("% Audio is muted (use 'configure terminal' -> 'audio' to unmute).\r\n");
+void SerialConsole::cli_execute_dial(const char* const* /*toks*/, size_t ntoks, uint64_t now_us) {
+    if (ntoks > 0) {
+        write_str("% Usage: dial (takes no arguments; initiates a live DSL line dial/retrain).\r\n");
         return;
     }
-
-    bool do_connect = false;
-    const char* digits = nullptr;
-    if (ntoks >= 1 && iprefix(toks[0], "connect")) {
-        do_connect = true;
-        if (ntoks >= 2) digits = toks[1];
-    } else if (ntoks >= 1) {
-        digits = toks[0];
-    }
-
-    if (do_connect) {
-        if (!dsl_cfg_.admin_up) {
-            write_str("% Interface dsl 0 is administratively down (use 'no shutdown' in interface dsl 0).\r\n");
-            return;
-        }
-        const char* num = (digits && digits[0]) ? digits : "0896240000";
-        audio_.play_dial_sequence(num, false, now_us);
-        if (action_retrain(now_us)) {
-            write_fmt("Dialing %s (EU/Greece 425 Hz) and initiating DSL retrain...\r\n", num);
-        } else {
-            write_str("% Cannot retrain while bandwidth test is running.\r\n");
-        }
+    if (!dsl_cfg_.admin_up) {
+        write_str("% Interface dsl 0 is administratively down (use 'no shutdown' in interface dsl 0).\r\n");
         return;
     }
-
-    if (digits && digits[0]) {
-        audio_.play_dial_sequence(digits, false, now_us);
-        write_fmt("Dialing %s (EU/Greece 425 Hz dial tone + DTMF + ringback)...\r\n", digits);
-    } else {
-        audio_.play_dial_sequence("0896240000", true, now_us);
-        write_str("Dialing 0896240000 (EU/Greece 425 Hz dial-up + modem handshake)...\r\n");
+    if (!action_retrain(now_us)) {
+        write_str("% Cannot dial while bandwidth test is running.\r\n");
+        return;
     }
+    audio_.play_dial_tone(now_us);
+    write_str("Dialing interface dsl 0 (EU/Greece 425 Hz + live DMT handshake)...\r\n");
 }
 
 void SerialConsole::cli_execute_audio(const char* const* toks, size_t ntoks, uint64_t now_us) {

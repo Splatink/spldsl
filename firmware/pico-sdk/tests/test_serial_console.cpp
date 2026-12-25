@@ -549,19 +549,23 @@ void test_eu_greece_audio_and_dialer() {
     console.on_stats_update(snap, phy, t);
     console.on_rx_byte('\r', t += 1000);
 
-    // 1. `dial 210` plays EU/Greece 425 Hz dial tone, then DTMF (697/1336 for '2'), then 425 Hz ringback
+    // 1. `dial` takes no fake number arguments, triggers a real DSL retrain, and plays EU/Greece 425 Hz dial tone
     ah.clear();
     h.clear_out();
+    h.clear_tx();
     feed_str(console, "dial 210\r", t);
-    assert(h.out.find("EU/Greece 425 Hz") != std::string::npos);
-    assert(ah.last_hz == 425); // Starts immediately on EU 425 Hz dial tone
-    // Advance through dial tone (700 ms) + gap (120 ms) + DTMF '2' (697/1336 Hz)
-    for (int i = 0; i < 120; ++i) {
-        t += 10000; // 10 ms ticks
-        console.tick(t, true);
-    }
-    assert(ah.saw(425));
-    assert(ah.saw(697) && ah.saw(1336)); // DTMF '2' dual-tone TDM
+    assert(h.out.find("takes no arguments") != std::string::npos);
+    assert(h.tx_packets.empty());
+
+    ah.clear();
+    h.clear_out();
+    h.clear_tx();
+    feed_str(console, "dial\r", t);
+    assert(h.out.find("Dialing interface dsl 0") != std::string::npos);
+    assert(!h.tx_packets.empty());
+    assert(h.tx_packets.back()[0] == static_cast<uint8_t>(BleMsgType::Config));
+    assert(h.tx_packets.back()[1] == 1); // Real retrain command
+    assert(ah.last_hz == 425);           // EU/Greece 425 Hz dial tone
 
     // 2. `audio play sit` plays ETSI 950 -> 1400 -> 1800 Hz
     ah.clear();
@@ -662,7 +666,7 @@ void test_eu_greece_audio_and_dialer() {
     reloaded.apply_persisted_config(loaded);
     assert(reloaded.audio_profile() == AudioProfile::Off);
 
-    std::printf("  [PASS] EU/Greece 425 Hz buzzer, DTMF dialer, SNR monitor & audio persistence\n");
+    std::printf("  [PASS] EU/Greece 425 Hz buzzer, live dial retrain, SNR monitor & audio persistence\n");
 }
 
 } // namespace

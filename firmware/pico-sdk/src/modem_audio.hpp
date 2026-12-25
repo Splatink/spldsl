@@ -42,7 +42,7 @@ public:
 
     // --- Direct / Manual CLI Audio ---
     void play_tone(uint16_t freq_hz, uint16_t duration_ms, uint64_t now_us);
-    void play_dial_sequence(const char* digits, bool with_answer_handshake, uint64_t now_us);
+    void play_dial_tone(uint64_t now_us);
     bool play_named(const char* name, const StatsSnapshot* stats, bool has_stats, uint64_t now_us);
     void play_morse(const char* text, uint64_t now_us);
     void play_spectrum_sweep(const StatsSnapshot& stats, uint64_t now_us);
@@ -83,12 +83,10 @@ private:
     bool push_step(uint16_t freq_a, uint16_t duration_ms, uint16_t freq_b = 0, uint16_t alt_ms = 0);
     void start_if_idle(uint64_t now_us);
     void emit_freq(uint16_t freq_hz);
-    void queue_dtmf_string(const char* digits);
     void queue_eu_ringback(uint8_t cycles);
     void queue_eu_busy(uint8_t cycles);
     void queue_eu_congestion(uint8_t cycles);
     void queue_eu_sit();
-    void queue_answer_and_training();
     void queue_showtime_chime();
     void queue_ring_burst(uint8_t cycles);
 

@@ -9,29 +9,6 @@ namespace spldsl {
 
 namespace {
 
-bool dtmf_freqs(char ch, uint16_t& row_hz, uint16_t& col_hz) {
-    char c = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    switch (c) {
-        case '1': row_hz = 697; col_hz = 1209; return true;
-        case '2': row_hz = 697; col_hz = 1336; return true;
-        case '3': row_hz = 697; col_hz = 1477; return true;
-        case 'A': row_hz = 697; col_hz = 1633; return true;
-        case '4': row_hz = 770; col_hz = 1209; return true;
-        case '5': row_hz = 770; col_hz = 1336; return true;
-        case '6': row_hz = 770; col_hz = 1477; return true;
-        case 'B': row_hz = 770; col_hz = 1633; return true;
-        case '7': row_hz = 852; col_hz = 1209; return true;
-        case '8': row_hz = 852; col_hz = 1336; return true;
-        case '9': row_hz = 852; col_hz = 1477; return true;
-        case 'C': row_hz = 852; col_hz = 1633; return true;
-        case '*': row_hz = 941; col_hz = 1209; return true;
-        case '0': row_hz = 941; col_hz = 1336; return true;
-        case '#': row_hz = 941; col_hz = 1477; return true;
-        case 'D': row_hz = 941; col_hz = 1633; return true;
-        default: return false;
-    }
-}
-
 const char* morse_pattern(char ch) {
     char c = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
     switch (c) {
@@ -209,22 +186,6 @@ void ModemAudio::tick(uint64_t now_us) {
     emit_freq(0);
 }
 
-void ModemAudio::queue_dtmf_string(const char* digits) {
-    if (!digits) return;
-    for (const char* p = digits; *p; ++p) {
-        if (*p == ',') {
-            push_step(0, 500);
-            continue;
-        }
-        uint16_t r = 0, c = 0;
-        if (dtmf_freqs(*p, r, c)) {
-            // Fast 8 ms TDM alternation on a single passive piezo approximates dual-tone DTMF
-            push_step(r, 90, c, 8);
-            push_step(0, 55);
-        }
-    }
-}
-
 void ModemAudio::queue_eu_ringback(uint8_t cycles) {
     // ETSI / Greece OTE ringback: 425 Hz, 1.0 s ON / 4.0 s OFF (shortened final gap)
     for (uint8_t i = 0; i < cycles; ++i) {
@@ -257,24 +218,6 @@ void ModemAudio::queue_eu_sit() {
     push_step(0, 150);
 }
 
-void ModemAudio::queue_answer_and_training() {
-    // ITU-T V.25/V.8 2100 Hz answer tone with brief phase-reversal clicks
-    push_step(2100, 440);
-    push_step(0, 12);
-    push_step(2100, 440);
-    push_step(0, 12);
-    push_step(2100, 320);
-    push_step(0, 60);
-    // Classic modem training negotiation chirps & DMT/FSK-like warble
-    push_step(1200, 140, 2400, 14);
-    push_step(1650, 140, 1850, 12);
-    push_step(980,  160, 2225, 10);
-    push_step(1400, 120, 2800, 8);
-    push_step(1800, 140, 1100, 7);
-    push_step(2400, 120, 1500, 6);
-    push_step(0, 80);
-}
-
 void ModemAudio::queue_showtime_chime() {
     // Crisp ascending C6-E6-G6 Showtime connected chime
     push_step(1047, 70);
@@ -300,24 +243,12 @@ void ModemAudio::play_tone(uint16_t freq_hz, uint16_t duration_ms, uint64_t now_
     start_if_idle(now_us);
 }
 
-void ModemAudio::play_dial_sequence(const char* digits, bool with_answer_handshake, uint64_t now_us) {
+void ModemAudio::play_dial_tone(uint64_t now_us) {
     if (profile_ == AudioProfile::Off) return;
     clear_queue();
     active_ = false;
-    // 1. EU/Greece 425 Hz continuous dial tone
+    // ETSI / Greece OTE 425 Hz dial tone as the real DSL retrain starts
     push_step(kEuBaseToneHz, 700);
-    push_step(0, 120);
-    // 2. DTMF digits (default classic Greek OTE ISP-style number if empty)
-    const char* num = (digits && digits[0]) ? digits : "0896240000";
-    queue_dtmf_string(num);
-    push_step(0, 250);
-    // 3. EU/Greece 425 Hz ringback
-    queue_eu_ringback(with_answer_handshake ? 1 : 2);
-    // 4. Optional full modem answer + training + Showtime chime
-    if (with_answer_handshake) {
-        queue_answer_and_training();
-        queue_showtime_chime();
-    }
     start_if_idle(now_us);
 }
 
@@ -397,10 +328,6 @@ bool ModemAudio::play_named(const char* name, const StatsSnapshot* stats, bool h
     if (!name || !name[0]) return false;
     if (profile_ == AudioProfile::Off) return true;
 
-    if (iequals(name, "dialup")) {
-        play_dial_sequence("0896240000", true, now_us);
-        return true;
-    }
     if (iequals(name, "dialtone")) {
         clear_queue();
         active_ = false;
