@@ -12,6 +12,31 @@
 #define SPLDSL_RAM_DATA(name)
 #endif
 
+// Target-specific DSP/FPU feature switches:
+// - RP2350 (Cortex-M33, armv8-m.main+fp+dsp): uses hardware single-precision FPU
+//   and Cortex-M33 DSP/SAT instructions for faster, higher-precision PHY processing.
+// - RP2040 (Cortex-M0+, no FPU): uses the zero-float Q12/Q15 integer DSP path.
+// Both paths produce and decode identical wire waveforms.
+#ifndef SPLDSL_USE_FPU_DSP
+#if defined(__ARM_FP) && (__ARM_FP & 4)
+#define SPLDSL_USE_FPU_DSP 1
+#else
+#define SPLDSL_USE_FPU_DSP 0
+#endif
+#endif
+
+#if defined(__ARM_FEATURE_SAT) && __ARM_FEATURE_SAT
+#define SPLDSL_HAS_ARM_SAT 1
+#else
+#define SPLDSL_HAS_ARM_SAT 0
+#endif
+
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+#define SPLDSL_HAS_ARM_DSP 1
+#else
+#define SPLDSL_HAS_ARM_DSP 0
+#endif
+
 namespace spldsl {
 
 // Baseband sample rate for both PIO1 Sigma-Delta DAC TX and ADC DMA RX.

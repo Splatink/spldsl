@@ -15,15 +15,28 @@ constexpr size_t kCarrierNum = 5;    // f_c = (5 / 64) * 250 kHz = 19,531.25 Hz 
 constexpr size_t kCarrierPeriod = 64;
 
 inline int16_t clamp_q15(int32_t v) {
+#if SPLDSL_HAS_ARM_SAT
+    int32_t r;
+    asm("ssat %0, #16, %1" : "=r"(r) : "r"(v));
+    return static_cast<int16_t>(r);
+#else
     if (v > 32767) return 32767;
     if (v < -32768) return -32768;
     return static_cast<int16_t>(v);
+#endif
 }
 
 inline int8_t clamp_llr_i32(int32_t v) {
+#if SPLDSL_HAS_ARM_SAT
+    int32_t r;
+    asm("ssat %0, #8, %1" : "=r"(r) : "r"(v));
+    if (r == -128) r = -127;
+    return static_cast<int8_t>(r);
+#else
     if (v >= 127) return 127;
     if (v <= -127) return -127;
     return static_cast<int8_t>(v);
+#endif
 }
 
 inline uint8_t prbs_bit(uint32_t& state) {
@@ -210,9 +223,14 @@ static void SPLDSL_RAM_FUNC(synth_css_symbol)(const CssTables& t, uint8_t sym, b
     }
 }
 
-// Fast integer square root for magnitude computation (zero float on RP2040).
+// Magnitude square root: hardware FPU vsqrt.f32 on RP2350, integer bitwise sqrt on RP2040.
 inline uint32_t isqrt_u64(uint64_t x) {
     if (x == 0) return 0;
+#if SPLDSL_USE_FPU_DSP
+    if (x <= 0xFFFFFFFFFFFFULL) {
+        return static_cast<uint32_t>(std::sqrt(static_cast<float>(x)));
+    }
+#endif
     uint64_t r = 0;
     uint64_t bit = 1ULL << 62;
     while (bit > x) bit >>= 2;
@@ -237,6 +255,29 @@ static uint64_t SPLDSL_RAM_FUNC(eval_css_sync_score)(const int16_t* s, size_t d,
 
     int32_t i1 = 0, q1 = 0, i2 = 0, q2 = 0, i3 = 0, q3 = 0;
     uint64_t e_win = 0;
+#if SPLDSL_HAS_ARM_DSP
+    for (size_t n = 0; n < PhyCss::kSymSamples; n += 2) {
+        uint32_t v1, v2, v3, vur, vui, vdr, vdi;
+        std::memcpy(&v1, p1 + n, 4);
+        std::memcpy(&v2, p2 + n, 4);
+        std::memcpy(&v3, p3 + n, 4);
+        std::memcpy(&vur, t.up_ref_re_q10 + n, 4);
+        std::memcpy(&vui, t.up_ref_im_q10 + n, 4);
+        std::memcpy(&vdr, t.down_ref_re_q10 + n, 4);
+        std::memcpy(&vdi, t.down_ref_im_q10 + n, 4);
+        uint32_t e1, e2, e3;
+        asm("smuad %0, %1, %1" : "=r"(e1) : "r"(v1));
+        asm("smuad %0, %1, %1" : "=r"(e2) : "r"(v2));
+        asm("smuad %0, %1, %1" : "=r"(e3) : "r"(v3));
+        e_win += static_cast<uint64_t>(e1) + static_cast<uint64_t>(e2) + static_cast<uint64_t>(e3);
+        asm("smlad %0, %1, %2, %0" : "+r"(i1) : "r"(v1), "r"(vur));
+        asm("smlad %0, %1, %2, %0" : "+r"(q1) : "r"(v1), "r"(vui));
+        asm("smlad %0, %1, %2, %0" : "+r"(i2) : "r"(v2), "r"(vur));
+        asm("smlad %0, %1, %2, %0" : "+r"(q2) : "r"(v2), "r"(vui));
+        asm("smlad %0, %1, %2, %0" : "+r"(i3) : "r"(v3), "r"(vdr));
+        asm("smlad %0, %1, %2, %0" : "+r"(q3) : "r"(v3), "r"(vdi));
+    }
+#else
     for (size_t n = 0; n < PhyCss::kSymSamples; ++n) {
         const int32_t x1 = p1[n];
         const int32_t x2 = p2[n];
@@ -253,6 +294,7 @@ static uint64_t SPLDSL_RAM_FUNC(eval_css_sync_score)(const int16_t* s, size_t d,
         i3 += x3 * dr;
         q3 += x3 * di;
     }
+#endif
     out_e_win = e_win;
     if (e_win < 4096ULL) return 0;
 

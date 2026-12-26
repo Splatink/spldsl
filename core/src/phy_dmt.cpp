@@ -20,13 +20,23 @@ constexpr int32_t kIfftGainNum = 7;    // Gain = 3.5x after 6-stage >>1 IFFT -> 
 constexpr int32_t kIfftGainDen = 2;
 
 inline int16_t clamp_q15(int32_t v) {
+#if SPLDSL_HAS_ARM_SAT
+    int32_t r;
+    asm("ssat %0, #16, %1" : "=r"(r) : "r"(v));
+    return static_cast<int16_t>(r);
+#else
     if (v > 32767) return 32767;
     if (v < -32768) return -32768;
     return static_cast<int16_t>(v);
+#endif
 }
 
 inline int32_t fast_lround(float v) {
+#if SPLDSL_USE_FPU_DSP
+    return static_cast<int32_t>(std::lround(v));
+#else
     return (v >= 0.0f) ? static_cast<int32_t>(v + 0.5f) : static_cast<int32_t>(v - 0.5f);
+#endif
 }
 
 // Fast IEEE-754 log10*10 (dB) approximation: < 0.03 dB error, ~50x faster than soft-float log10f on RP2040!
@@ -51,9 +61,16 @@ inline uint8_t prbs_bit(uint32_t& state) {
 }
 
 inline int8_t clamp_llr_i32(int32_t v) {
+#if SPLDSL_HAS_ARM_SAT
+    int32_t r;
+    asm("ssat %0, #8, %1" : "=r"(r) : "r"(v));
+    if (r == -128) r = -127;
+    return static_cast<int8_t>(r);
+#else
     if (v >= 127) return 127;
     if (v <= -127) return -127;
     return static_cast<int8_t>(v);
+#endif
 }
 
 // Fast integer atan2 returning angle in Q15 [-32768..+32767] where 32768 == pi (< 0.2 deg max error).
@@ -185,9 +202,19 @@ static void SPLDSL_RAM_FUNC(fft64_q15_impl)(ComplexQ15 buf[kDmtN], bool inverse,
     }
 }
 
+#if SPLDSL_USE_FPU_DSP
+struct ComplexF32 {
+    float re = 0.0f;
+    float im = 0.0f;
+};
+#endif
+
 // 32-entry Q15 twiddle table: W_64^k = cos(2*pi*k/64) - j*sin(2*pi*k/64).
 struct DmtTables {
     ComplexQ15 twiddle[kDmtN / 2];
+#if SPLDSL_USE_FPU_DSP
+    ComplexF32 twiddle_f[kDmtN / 2];
+#endif
     ComplexQ15 sync_freq[kDmtNumTones];
     int16_t sync_time[kDmtN];
     float sync_time_f[kDmtN];
@@ -196,8 +223,14 @@ struct DmtTables {
     DmtTables() {
         for (size_t k = 0; k < kDmtN / 2; ++k) {
             float ang = 2.0f * kPi * static_cast<float>(k) / static_cast<float>(kDmtN);
-            twiddle[k].re = clamp_q15(static_cast<int32_t>(std::lround(std::cos(ang) * 32767.0f)));
-            twiddle[k].im = clamp_q15(static_cast<int32_t>(std::lround(-std::sin(ang) * 32767.0f)));
+            float c = std::cos(ang);
+            float s = -std::sin(ang);
+            twiddle[k].re = clamp_q15(static_cast<int32_t>(std::lround(c * 32767.0f)));
+            twiddle[k].im = clamp_q15(static_cast<int32_t>(std::lround(s * 32767.0f)));
+#if SPLDSL_USE_FPU_DSP
+            twiddle_f[k].re = c;
+            twiddle_f[k].im = s;
+#endif
         }
 
         size_t di = 0;
@@ -278,9 +311,20 @@ static bool SPLDSL_RAM_FUNC(find_dmt_sync_q12)(const int16_t* samples_q12, size_
         const int16_t* p1 = samples_q12 + d;
         const int16_t* p2 = p1 + kDmtN;
         int32_t corr = 0;
+#if SPLDSL_HAS_ARM_DSP
+        for (size_t m = 0; m < kDmtN; m += 2) {
+            uint32_t v1, v2, vs, sum;
+            std::memcpy(&v1, p1 + m, 4);
+            std::memcpy(&v2, p2 + m, 4);
+            std::memcpy(&vs, sync_q10 + m, 4);
+            asm("sadd16 %0, %1, %2" : "=r"(sum) : "r"(v1), "r"(v2));
+            asm("smlad %0, %1, %2, %0" : "+r"(corr) : "r"(sum), "r"(vs));
+        }
+#else
         for (size_t m = 0; m < kDmtN; ++m) {
             corr += (static_cast<int32_t>(p1[m]) + static_cast<int32_t>(p2[m])) * sync_q10[m];
         }
+#endif
 
         // Pure integer equivalent of score^2 = (corr^2 / (2*e_sum*sync_e)) * ((2*p_sc / e_sum)^2).
         uint32_t ue_s = static_cast<uint32_t>(e_sum >> 8); // >= 64 since e_sum >= 16384
@@ -304,6 +348,288 @@ inline int16_t pilot_sign_q15(size_t sym_idx) {
     return (sym_idx & 1u) ? static_cast<int16_t>(-kQ15ToneAmp) : kQ15ToneAmp;
 }
 
+#if SPLDSL_USE_FPU_DSP
+// Hardware FPU 32-point complex radix-2 FFT/IFFT (unscaled) in SRAM for RP2350 Cortex-M33.
+// Eliminates per-stage >>1 quantization loss and Q15 saturation overhead.
+static void SPLDSL_RAM_FUNC(fft32_f32_impl)(ComplexF32 buf[kDmtN / 2], bool inverse,
+                                            const ComplexF32 tw64[kDmtN / 2]) {
+    constexpr size_t M = kDmtN / 2; // 32
+    static constexpr uint8_t SPLDSL_RAM_DATA("fft32_bitrev_f") kBitRev32[M] = {
+         0, 16,  8, 24,  4, 20, 12, 28,
+         2, 18, 10, 26,  6, 22, 14, 30,
+         1, 17,  9, 25,  5, 21, 13, 29,
+         3, 19, 11, 27,  7, 23, 15, 31,
+    };
+    for (size_t i = 0; i < M; ++i) {
+        size_t j = kBitRev32[i];
+        if (i < j) std::swap(buf[i], buf[j]);
+    }
+
+    // Stage 1 (half = 1, W = 1): multiply-free.
+    for (size_t base = 0; base < M; base += 2) {
+        const float ur = buf[base].re,     ui = buf[base].im;
+        const float vr = buf[base + 1].re, vi = buf[base + 1].im;
+        buf[base].re     = ur + vr;
+        buf[base].im     = ui + vi;
+        buf[base + 1].re = ur - vr;
+        buf[base + 1].im = ui - vi;
+    }
+
+    // Stage 2 (half = 2, W = 1 and +/-j): multiply-free.
+    for (size_t base = 0; base < M; base += 4) {
+        {
+            const float ur = buf[base].re,     ui = buf[base].im;
+            const float vr = buf[base + 2].re, vi = buf[base + 2].im;
+            buf[base].re     = ur + vr;
+            buf[base].im     = ui + vi;
+            buf[base + 2].re = ur - vr;
+            buf[base + 2].im = ui - vi;
+        }
+        {
+            const float ur = buf[base + 1].re, ui = buf[base + 1].im;
+            const float vr = inverse ? -buf[base + 3].im :  buf[base + 3].im;
+            const float vi = inverse ?  buf[base + 3].re : -buf[base + 3].re;
+            buf[base + 1].re = ur + vr;
+            buf[base + 1].im = ui + vi;
+            buf[base + 3].re = ur - vr;
+            buf[base + 3].im = ui - vi;
+        }
+    }
+
+    // Stages 3..5 (half = 4, 8, 16) using W_64^(k * tw_stride) with tw_stride = 8, 4, 2.
+    size_t tw_stride = 8;
+    for (size_t half = 4; half < M; half <<= 1, tw_stride >>= 1) {
+        const size_t step = half << 1;
+        for (size_t base = 0; base < M; base += step) {
+            for (size_t k = 0; k < half; ++k) {
+                const ComplexF32& w = tw64[k * tw_stride];
+                const float wr = w.re;
+                const float wi = inverse ? -w.im : w.im;
+
+                const float ur = buf[base + k].re;
+                const float ui = buf[base + k].im;
+                const float bvr = buf[base + k + half].re;
+                const float bvi = buf[base + k + half].im;
+
+                const float vr = bvr * wr - bvi * wi;
+                const float vi = bvr * wi + bvi * wr;
+
+                buf[base + k].re        = ur + vr;
+                buf[base + k].im        = ui + vi;
+                buf[base + k + half].re = ur - vr;
+                buf[base + k + half].im = ui - vi;
+            }
+        }
+    }
+}
+
+// Hardware FPU 64-point real-input forward FFT via 32-point complex FFT (1/64 scaling).
+static void SPLDSL_RAM_FUNC(rfft64_f32_ram)(const int16_t* src_q12,
+                                            const ComplexF32 tw64[kDmtN / 2],
+                                            ComplexF32 out_bins[kDmtNumTones]) {
+    constexpr size_t M = kDmtN / 2; // 32
+    ComplexF32 z[M];
+    for (size_t m = 0; m < M; ++m) {
+        z[m].re = static_cast<float>(src_q12[2 * m]);
+        z[m].im = static_cast<float>(src_q12[2 * m + 1]);
+    }
+    fft32_f32_impl(z, false, tw64);
+
+    constexpr float kScale = 0.5f / static_cast<float>(kDmtN); // 0.5 for even/odd split * 1/64
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        const ComplexF32& zk = z[k];
+        const ComplexF32& zck = z[M - k];
+        const float er = (zk.re + zck.re) * kScale;
+        const float ei = (zk.im - zck.im) * kScale;
+        const float or_ = (zk.im + zck.im) * kScale;
+        const float oi_ = (zck.re - zk.re) * kScale;
+
+        const float wr = tw64[k].re;
+        const float wi = tw64[k].im;
+        const float wor = or_ * wr - oi_ * wi;
+        const float woi = or_ * wi + oi_ * wr;
+
+        out_bins[k].re = er + wor;
+        out_bins[k].im = ei + woi;
+    }
+}
+
+// Hardware FPU 64-point real-output OFDM symbol synthesis (exact wire compatibility with Q15 TX).
+static void SPLDSL_RAM_FUNC(synthesize_symbol_f32_to_ptr)(const ComplexQ15 tones[kDmtNumTones],
+                                                          int16_t* dst,
+                                                          const ComplexF32 tw[kDmtN / 2]) {
+    constexpr size_t M = kDmtN / 2; // 32
+    ComplexF32 z[M];
+    z[0] = {0.0f, 0.0f};
+    for (size_t k = 1; k < M; ++k) {
+        const float xr = static_cast<float>(tones[k].re);
+        const float xi = static_cast<float>(tones[k].im);
+        const float xcr = static_cast<float>(tones[M - k].re);
+        const float xci = -static_cast<float>(tones[M - k].im);
+
+        const float er = 0.5f * (xr + xcr);
+        const float ei = 0.5f * (xi + xci);
+        const float dr = 0.5f * (xr - xcr);
+        const float di = 0.5f * (xi - xci);
+
+        const float wr = tw[k].re;
+        const float wi = -tw[k].im;
+        const float or_ = dr * wr - di * wi;
+        const float oi_ = dr * wi + di * wr;
+
+        z[k].re = er - oi_;
+        z[k].im = ei + or_;
+    }
+    fft32_f32_impl(z, true, tw);
+
+    constexpr float kOutGain = static_cast<float>(kIfftGainNum) /
+                               (static_cast<float>(kIfftGainDen) * static_cast<float>(M));
+    int16_t* sym_dst = dst + kDmtCp;
+    for (size_t m = 0; m < M; ++m) {
+        sym_dst[2 * m]     = clamp_q15(fast_lround(z[m].re * kOutGain));
+        sym_dst[2 * m + 1] = clamp_q15(fast_lround(z[m].im * kOutGain));
+    }
+    for (size_t n = 0; n < kDmtCp; ++n) {
+        dst[n] = sym_dst[kDmtN - kDmtCp + n];
+    }
+}
+
+static bool SPLDSL_RAM_FUNC(demod_symbol_f32_ram)(const int16_t* samples_q12, size_t count,
+                                                  size_t d_sync, size_t sym_idx,
+                                                  const ComplexF32 tw[kDmtN / 2],
+                                                  const float eq_re[kDmtNumTones],
+                                                  const float eq_im[kDmtNumTones],
+                                                  bool use_pilot_b, float& filt_slope_rad,
+                                                  float out_re[kDmtNumTones],
+                                                  float out_im[kDmtNumTones],
+                                                  float& out_pilot_slope_rad) {
+    const size_t sym_off = d_sync + 2 * kDmtN + sym_idx * kDmtSymLen + kDmtCp;
+    if (sym_off + kDmtN > count) return false;
+
+    ComplexF32 y[kDmtNumTones];
+    rfft64_f32_ram(samples_q12 + sym_off, tw, y);
+
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        const float yr = y[k].re;
+        const float yi = y[k].im;
+        const float er = eq_re[k];
+        const float ei = eq_im[k];
+        out_re[k] = std::clamp(yr * er - yi * ei, -8.0f, 8.0f);
+        out_im[k] = std::clamp(yr * ei + yi * er, -8.0f, 8.0f);
+    }
+
+    // Exact FPU baseband SCO pilot tracking: phi(k) = slope * k.
+    const bool neg_p = (sym_idx & 1u) != 0;
+    const float pa_re = neg_p ? -out_re[kDmtPilotToneA] : out_re[kDmtPilotToneA];
+    const float pa_im = neg_p ? -out_im[kDmtPilotToneA] : out_im[kDmtPilotToneA];
+    const float theta_a = std::atan2(pa_im, pa_re);
+    float slope_rad = theta_a * (1.0f / static_cast<float>(kDmtPilotToneA));
+    if (use_pilot_b) {
+        const float pb_re = neg_p ? -out_re[kDmtPilotToneB] : out_re[kDmtPilotToneB];
+        const float pb_im = neg_p ? -out_im[kDmtPilotToneB] : out_im[kDmtPilotToneB];
+        float theta_b = std::atan2(pb_im, pb_re);
+        const float expected_b = 3.0f * theta_a;
+        constexpr float kTwoPi = 2.0f * kPi;
+        while (theta_b - expected_b > kPi) theta_b -= kTwoPi;
+        while (theta_b - expected_b < -kPi) theta_b += kTwoPi;
+        slope_rad = (theta_a + 3.0f * theta_b) * (1.0f / 80.0f);
+    }
+
+    constexpr float kMaxSlopeStep = 16.0f * (kPi / 32768.0f);
+    const float delta = (slope_rad - filt_slope_rad) * (90.0f / 256.0f);
+    filt_slope_rad += std::clamp(delta, -kMaxSlopeStep, kMaxSlopeStep);
+    out_pilot_slope_rad = filt_slope_rad;
+
+    // Hardware FPU phase rotation across tones 2..29.
+    const float ang0 = filt_slope_rad * static_cast<float>(kDmtFirstTone);
+    float cp = std::cos(ang0);
+    float sp = std::sin(ang0);
+    const float dc = std::cos(filt_slope_rad);
+    const float ds = std::sin(filt_slope_rad);
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        const float r = out_re[k];
+        const float im = out_im[k];
+        out_re[k] = r * cp + im * sp;
+        out_im[k] = -r * sp + im * cp;
+        const float ncp = cp * dc - sp * ds;
+        const float nsp = cp * ds + sp * dc;
+        cp = ncp;
+        sp = nsp;
+    }
+    return true;
+}
+
+static bool SPLDSL_RAM_FUNC(demod_data_symbols_f32_ram)(const int16_t* samples_q12, size_t count,
+                                                        size_t d_sync, size_t data_syms,
+                                                        const ComplexF32 tw[kDmtN / 2],
+                                                        const float eq_re[kDmtNumTones],
+                                                        const float eq_im[kDmtNumTones],
+                                                        bool use_pilot_b, float& filt_slope_rad,
+                                                        const uint8_t active_bits[kDmtNumTones],
+                                                        const size_t data_tones[kDmtDataTones],
+                                                        const float tone_llr_scale[kDmtNumTones],
+                                                        size_t total_coded_bits,
+                                                        int8_t* llr_out, float& out_last_slope) {
+    constexpr float kThresh16 = 2.0f * kInvSqrt10;
+    constexpr float kT4_64    = 4.0f * kInvSqrt42;
+    constexpr float kT2_64    = 2.0f * kInvSqrt42;
+
+    float z_re[kDmtNumTones], z_im[kDmtNumTones];
+    int8_t* dst = llr_out;
+    for (size_t s = 0; s < data_syms; ++s) {
+        float slope_s = 0.0f;
+        if (!demod_symbol_f32_ram(samples_q12, count, d_sync, s + 2, tw,
+                                  eq_re, eq_im, use_pilot_b, filt_slope_rad,
+                                  z_re, z_im, slope_s)) {
+            return false;
+        }
+        out_last_slope = slope_s;
+
+        for (size_t i = 0; i < kDmtDataTones; ++i) {
+            size_t k = data_tones[i];
+            uint8_t nb = active_bits[k];
+            if (nb == 0) continue;
+
+            const float sc = tone_llr_scale[k];
+            const float xr = z_re[k];
+            const float xi = z_im[k];
+
+            if (nb == 1) {
+                *dst++ = clamp_llr_i32(fast_lround(xr * sc));
+            } else if (nb == 2) {
+                *dst++ = clamp_llr_i32(fast_lround(xr * sc));
+                *dst++ = clamp_llr_i32(fast_lround(xi * sc));
+            } else if (nb == 4) {
+                const float axr = std::fabs(xr);
+                const float axi = std::fabs(xi);
+                *dst++ = clamp_llr_i32(fast_lround(xr * sc));
+                *dst++ = clamp_llr_i32(fast_lround((kThresh16 - axr) * sc));
+                *dst++ = clamp_llr_i32(fast_lround(xi * sc));
+                *dst++ = clamp_llr_i32(fast_lround((kThresh16 - axi) * sc));
+            } else if (nb == 6) {
+                const float axr = std::fabs(xr);
+                const float axi = std::fabs(xi);
+                const float dr = std::fabs(axr - kT4_64);
+                const float di = std::fabs(axi - kT4_64);
+                *dst++ = clamp_llr_i32(fast_lround(xr * sc));
+                *dst++ = clamp_llr_i32(fast_lround((kT4_64 - axr) * sc));
+                *dst++ = clamp_llr_i32(fast_lround((kT2_64 - dr) * sc));
+                *dst++ = clamp_llr_i32(fast_lround(xi * sc));
+                *dst++ = clamp_llr_i32(fast_lround((kT4_64 - axi) * sc));
+                *dst++ = clamp_llr_i32(fast_lround((kT2_64 - di) * sc));
+            }
+        }
+    }
+
+    uint32_t scram = 0x7ACEu;
+    for (size_t i = 0; i < total_coded_bits; ++i) {
+        if (prbs_bit(scram)) {
+            llr_out[i] = static_cast<int8_t>(-llr_out[i]);
+        }
+    }
+    return true;
+}
+#else
 // 32-point Q15 radix-2 FFT/IFFT in SRAM (used for 2x faster real-valued 64-point DMT FFT/IFFT).
 // Uses the even-indexed entries of the 64-point twiddle table: W_32^k = W_64^(2k).
 static void SPLDSL_RAM_FUNC(fft32_q15_impl)(ComplexQ15 buf[kDmtN / 2], bool inverse,
@@ -452,6 +778,7 @@ static void SPLDSL_RAM_FUNC(synthesize_symbol_to_ptr)(const ComplexQ15 tones[kDm
         dst[n] = sym_dst[kDmtN - kDmtCp + n];
     }
 }
+#endif // !SPLDSL_USE_FPU_DSP
 
 // Q15 constellation mapper (unit average energy * kQ15ToneAmp).
 inline ComplexQ15 map_bits_q15(const uint8_t* bits, size_t pos, size_t total_bits, uint8_t nbits) {
@@ -506,7 +833,11 @@ static void SPLDSL_RAM_FUNC(modulate_data_symbols_ram)(uint8_t* coded_ptr, size_
                                                        size_t data_syms, bool use_bitload,
                                                        const uint8_t active_bits[kDmtNumTones],
                                                        const size_t data_tones[kDmtDataTones],
+#if SPLDSL_USE_FPU_DSP
+                                                       const ComplexF32 tw[kDmtN / 2],
+#else
                                                        const ComplexQ15 tw[kDmtN / 2],
+#endif
                                                        int16_t* dst) {
     uint32_t scram = 0x7ACEu;
     for (size_t i = 0; i < coded_len; ++i) {
@@ -532,10 +863,15 @@ static void SPLDSL_RAM_FUNC(modulate_data_symbols_ram)(uint8_t* coded_ptr, size_
             }
             bit_pos += nb;
         }
+#if SPLDSL_USE_FPU_DSP
+        synthesize_symbol_f32_to_ptr(tones, dst + s * kDmtSymLen, tw);
+#else
         synthesize_symbol_to_ptr(tones, dst + s * kDmtSymLen, tw);
+#endif
     }
 }
 
+#if !SPLDSL_USE_FPU_DSP
 static bool SPLDSL_RAM_FUNC(demod_symbol_q12_ram)(const int16_t* samples_q12, size_t count,
                                                   size_t d_sync, size_t sym_idx, int32_t rx_gain_q8,
                                                   const ComplexQ15 tw[kDmtN / 2],
@@ -675,6 +1011,7 @@ static bool SPLDSL_RAM_FUNC(demod_data_symbols_ram)(const int16_t* samples_q12, 
     }
     return true;
 }
+#endif // !SPLDSL_USE_FPU_DSP
 
 } // namespace
 
@@ -845,13 +1182,22 @@ std::vector<int16_t> PhyDmt::modulate(const uint8_t* payload, size_t len,
             size_t tone_idx = (hs == 0) ? tbl.data_tones[i] : tbl.data_tones[13 - i];
             hdr_tones[tone_idx] = {b, 0};
         }
+#if SPLDSL_USE_FPU_DSP
+        synthesize_symbol_f32_to_ptr(hdr_tones, dst, tbl.twiddle_f);
+#else
         synthesize_symbol_to_ptr(hdr_tones, dst, tbl.twiddle);
+#endif
         dst += kDmtSymLen;
     }
 
     // 4. Data symbols using active bit-loading table (100% SRAM-resident loop).
+#if SPLDSL_USE_FPU_DSP
+    modulate_data_symbols_ram(coded.data(), coded.size(), data_syms, use_bitload,
+                              active_bits, tbl.data_tones, tbl.twiddle_f, dst);
+#else
     modulate_data_symbols_ram(coded.data(), coded.size(), data_syms, use_bitload,
                               active_bits, tbl.data_tones, tbl.twiddle, dst);
+#endif
 
     return out;
 }
@@ -868,7 +1214,11 @@ struct DmtTxStreamCtx {
     bool use_bitload;
     uint8_t active_bits[kDmtNumTones];
     const size_t* data_tones;
+#if SPLDSL_USE_FPU_DSP
+    const ComplexF32* tw;
+#else
     const ComplexQ15* tw;
+#endif
     const int16_t* sync_time;
 };
 
@@ -896,7 +1246,11 @@ static size_t SPLDSL_RAM_FUNC(produce_dmt_samples_ram)(void* raw_ctx, int16_t* d
             size_t tone_idx = (hs == 0) ? c->data_tones[i] : c->data_tones[13 - i];
             hdr_tones[tone_idx] = {b, 0};
         }
+#if SPLDSL_USE_FPU_DSP
+        synthesize_symbol_f32_to_ptr(hdr_tones, dst, c->tw);
+#else
         synthesize_symbol_to_ptr(hdr_tones, dst, c->tw);
+#endif
         ++c->stage;
         return kDmtSymLen;
     }
@@ -921,7 +1275,11 @@ static size_t SPLDSL_RAM_FUNC(produce_dmt_samples_ram)(void* raw_ctx, int16_t* d
             }
             c->bit_pos += nb;
         }
+#if SPLDSL_USE_FPU_DSP
+        synthesize_symbol_f32_to_ptr(tones, dst, c->tw);
+#else
         synthesize_symbol_to_ptr(tones, dst, c->tw);
+#endif
         ++c->stage;
         return kDmtSymLen;
     }
@@ -987,7 +1345,11 @@ size_t PhyDmt::modulate_and_transmit(const uint8_t* payload, size_t len,
     ctx.use_bitload = use_bitload;
     std::memcpy(ctx.active_bits, active_bits, kDmtNumTones);
     ctx.data_tones = tbl.data_tones;
+#if SPLDSL_USE_FPU_DSP
+    ctx.tw = tbl.twiddle_f;
+#else
     ctx.tw = tbl.twiddle;
+#endif
     ctx.sync_time = tbl.sync_time;
 
     return hal.transmit_analog_stream(total_samples, produce_dmt_samples_ram, &ctx) ? total_samples : 0;
@@ -1049,6 +1411,163 @@ DmtRxView PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
     const size_t d_sync = (d_fine >= 2) ? (d_fine - 2) : d_fine;
     if (d_sync + 2 * kDmtN + kDmtSymLen > count) { res.fail_stage = 5; return res; }
 
+#if SPLDSL_USE_FPU_DSP
+    // 3. Hardware FPU Channel Estimation & Per-Tone SNR from the two preamble halves.
+    ComplexF32 y1[kDmtNumTones], y2[kDmtNumTones];
+    rfft64_f32_ram(samples_q12 + d_sync, tbl.twiddle_f, y1);
+    rfft64_f32_ram(samples_q12 + d_sync + kDmtN, tbl.twiddle_f, y2);
+
+    float eq_re[kDmtNumTones] = {};
+    float eq_im[kDmtNumTones] = {};
+    float coherent_power = 0.0f, noise_power = 0.0f;
+    float tone_sig[kDmtNumTones] = {};
+    float tone_noise[kDmtNumTones] = {};
+    float tone_weight[kDmtNumTones] = {};
+
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        const float avg_re = 0.5f * (y1[k].re + y2[k].re);
+        const float avg_im = 0.5f * (y1[k].im + y2[k].im);
+        const float dif_re = 0.5f * (y1[k].re - y2[k].re);
+        const float dif_im = 0.5f * (y1[k].im - y2[k].im);
+
+        const float sig_p = avg_re * avg_re + avg_im * avg_im;
+        const float noi_p = 2.0f * (dif_re * dif_re + dif_im * dif_im);
+        coherent_power += sig_p - 0.5f * noi_p;
+        noise_power += noi_p;
+        tone_sig[k] = sig_p;
+        tone_noise[k] = std::max(noi_p, 1e-6f);
+
+        const float x_re = static_cast<float>(tbl.sync_freq[k].re) * (1.0f / static_cast<float>(kQ15ToneAmp));
+        const float x_im = static_cast<float>(tbl.sync_freq[k].im) * (1.0f / static_cast<float>(kQ15ToneAmp));
+        const float denom = sig_p + 1e-4f;
+        eq_re[k] = (x_re * avg_re + x_im * avg_im) / denom;
+        eq_im[k] = (x_im * avg_re - x_re * avg_im) / denom;
+        tone_weight[k] = sig_p;
+    }
+
+    constexpr float ref_bin = kQ15ToneAmp * float(kIfftGainNum) / (kIfftGainDen * kDmtN * 16);
+    constexpr float ref_power = (kDmtLastTone - kDmtFirstTone + 1) * ref_bin * ref_bin;
+    const float power_ratio = coherent_power / ref_power;
+    res.attenuation_db = -fast_10log10(std::max(power_ratio, 1e-6f));
+    res.preamble_noise_mv = std::sqrt(2.0f * noise_power) * (3300.0f / 4095.0f);
+
+    float snr_sum_db = 0.0f;
+    size_t snr_cnt = 0;
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        float n_smooth = tone_noise[k];
+        if (k > kDmtFirstTone && k < kDmtLastTone) {
+            n_smooth = 0.5f * tone_noise[k] + 0.25f * tone_noise[k - 1] + 0.25f * tone_noise[k + 1];
+        }
+        float snr_lin = tone_sig[k] / std::max(n_smooth, 1e-6f);
+        float snr_db = std::clamp(fast_10log10(std::max(snr_lin, 0.01f)), 0.0f, 45.0f);
+        res.snr_per_tone_db[k] = snr_db;
+        res.snr_per_tone_q2[k] = static_cast<uint8_t>(std::clamp<int32_t>(fast_lround(snr_db * 4.0f), 0, 255));
+        snr_sum_db += snr_db;
+        ++snr_cnt;
+    }
+    res.snr_db = snr_cnt ? (snr_sum_db / static_cast<float>(snr_cnt)) : 0.0f;
+
+    float max_w = 1e-6f;
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        if (tone_weight[k] > max_w) max_w = tone_weight[k];
+    }
+    const float inv_max_w = 1.0f / max_w;
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        tone_weight[k] *= inv_max_w;
+    }
+
+    const bool use_pilot_b = (res.snr_per_tone_db[kDmtPilotToneB] >= 6.0f && tone_weight[kDmtPilotToneB] >= 0.08f);
+
+    // 4. Demodulate Symbols 0 & 1 (2x Time+Frequency-Diverse Low-Frequency BPSK Header with MRC).
+    float filt_slope_rad = 0.0f;
+    float z0_re[kDmtNumTones], z0_im[kDmtNumTones];
+    float z1_re[kDmtNumTones], z1_im[kDmtNumTones];
+    float slope0 = 0.0f, slope1 = 0.0f;
+    if (!demod_symbol_f32_ram(samples_q12, count, d_sync, 0, tbl.twiddle_f,
+                              eq_re, eq_im, use_pilot_b, filt_slope_rad,
+                              z0_re, z0_im, slope0)) { res.fail_stage = 5; return res; }
+    if (!demod_symbol_f32_ram(samples_q12, count, d_sync, 1, tbl.twiddle_f,
+                              eq_re, eq_im, use_pilot_b, filt_slope_rad,
+                              z1_re, z1_im, slope1)) { res.fail_stage = 5; return res; }
+
+    uint16_t hdr14 = 0;
+    for (size_t i = 0; i < 14; ++i) {
+        size_t k0 = tbl.data_tones[i];
+        size_t k1 = tbl.data_tones[13 - i];
+        float comb = tone_weight[k0] * z0_re[k0] + tone_weight[k1] * z1_re[k1];
+        if (comb >= 0.0f) hdr14 |= static_cast<uint16_t>(1u << i);
+    }
+
+    uint16_t hdr11 = hdr14 & 0x7FFu;
+    uint8_t hdr_crc = static_cast<uint8_t>((hdr14 >> 11) & 0x07u);
+    if (hdr_crc != crc3_header(hdr11)) { res.fail_stage = 3; return res; }
+
+    const size_t payload_len = static_cast<size_t>(hdr11 & 0x3FFu) + 1;
+    const bool use_bitload = (hdr11 & 0x400u) != 0;
+    if (payload_len == 0 || payload_len > kMaxFrameBytes) { res.fail_stage = 4; return res; }
+
+    uint8_t active_bits[kDmtNumTones];
+    if (use_bitload && rx_bits_per_tone) {
+        std::memcpy(active_bits, rx_bits_per_tone, kDmtNumTones);
+    } else {
+        make_robust_profile(active_bits);
+    }
+
+    size_t bits_per_sym = 0;
+    for (size_t i = 0; i < kDmtDataTones; ++i) {
+        bits_per_sym += active_bits[tbl.data_tones[i]];
+    }
+    if (bits_per_sym == 0) return res;
+
+    const FecRate fec_rate = select_fec_rate(use_bitload, bits_per_sym, payload_len);
+    const size_t total_frame_bytes = payload_len + 2; // payload + CRC16
+    const size_t total_coded_bits = fec_coded_bit_count(total_frame_bytes, fec_rate);
+    const size_t data_syms = (total_coded_bits + bits_per_sym - 1) / bits_per_sym;
+
+    // 5. Demodulate Data Symbols into soft LLRs [-127..+127] using hardware FPU in SRAM.
+    const size_t soft_llr_need = data_syms * bits_per_sym;
+    if (soft_llr_need > PhyWorkspace::kMaxSoftLlrs) { res.fail_stage = 4; return res; }
+    int8_t* soft_llrs = ws.rx.soft_llrs;
+
+    float tone_llr_scale[kDmtNumTones] = {};
+    for (size_t i = 0; i < kDmtDataTones; ++i) {
+        size_t k = tbl.data_tones[i];
+        uint8_t nb = active_bits[k];
+        float w = std::clamp(tone_weight[k] * 1.25f, 0.02f, 1.0f);
+        float base = (nb == 1) ? 96.0f : (nb == 2) ? 120.0f : (nb == 4) ? 160.0f : 220.0f;
+        tone_llr_scale[k] = base * w;
+    }
+
+    float last_slope = slope0;
+    if (!demod_data_symbols_f32_ram(samples_q12, count, d_sync, data_syms, tbl.twiddle_f,
+                                    eq_re, eq_im, use_pilot_b, filt_slope_rad,
+                                    active_bits, tbl.data_tones, tone_llr_scale,
+                                    total_coded_bits, soft_llrs, last_slope)) {
+        res.fail_stage = 5;
+        return res;
+    }
+
+    // 6. Soft-Decision Viterbi FEC Decode + CRC-16 Check (100% SRAM, zero heap allocations).
+    uint32_t fec_corr = 0;
+    uint8_t* decoded = ws.rx.decoded;
+    const size_t dec_len = fec_decode_soft_into(
+        soft_llrs, total_coded_bits, total_frame_bytes,
+        decoded, PhyWorkspace::kMaxFrameWithCrc,
+        ws.rx.fec_traceback, PhyWorkspace::kMaxFecSteps,
+        &fec_corr, fec_rate);
+    if (dec_len != total_frame_bytes) return res;
+
+    uint16_t rx_crc = static_cast<uint16_t>(decoded[payload_len]) |
+                      (static_cast<uint16_t>(decoded[payload_len + 1]) << 8);
+    if (rx_crc != crc16_ccitt(decoded, payload_len)) { res.fail_stage = 6; return res; }
+
+    if (data_syms >= 2) {
+        float dslope = last_slope - slope0;
+        float sym_span = static_cast<float>(data_syms * kDmtSymLen);
+        float drift_rad_per_bin = dslope / (2.0f * kPi / static_cast<float>(kDmtN));
+        res.clock_drift_ppm = std::clamp((drift_rad_per_bin / sym_span) * 1e6f, -500.0f, 500.0f);
+    }
+#else
     // Auto-scale Q12 RX samples into Q15 using integer preamble RMS (1 sqrt per burst, 0 float per sample).
     uint64_t sum_sq = 0;
     for (size_t m = 0; m < 2 * kDmtN; ++m) {
@@ -1238,6 +1757,7 @@ DmtRxView PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
         float drift_rad_per_bin = dslope / (2.0f * kPi / static_cast<float>(kDmtN));
         res.clock_drift_ppm = std::clamp((drift_rad_per_bin / sym_span) * 1e6f, -500.0f, 500.0f);
     }
+#endif // !SPLDSL_USE_FPU_DSP
 
     res.valid = true;
     res.used_bitload = use_bitload;

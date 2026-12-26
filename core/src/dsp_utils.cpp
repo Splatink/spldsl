@@ -72,9 +72,16 @@ void DcBlocker::process_block_q12(const uint16_t* adc_in, int16_t* out_q12, size
         int32_t y = (x - px) + ((py * 31) >> 5);
         px = x;
         py = y;
+#if SPLDSL_HAS_ARM_SAT
+        int32_t sat;
+        asm("ssat %0, #13, %1" : "=r"(sat) : "r"(y));
+        if (sat == -4096) sat = -4095;
+        out_q12[i] = static_cast<int16_t>(sat);
+#else
         if (y > 4095) y = 4095;
         else if (y < -4095) y = -4095;
         out_q12[i] = static_cast<int16_t>(y);
+#endif
     }
     prev_x_ = static_cast<float>(px);
     prev_y_ = static_cast<float>(py);
