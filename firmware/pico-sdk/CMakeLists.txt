@@ -84,6 +84,10 @@ target_link_libraries(spldsl_pico
     tinyusb_device
 )
 
+if(PICO_CYW43_SUPPORTED)
+    target_link_libraries(spldsl_pico pico_cyw43_arch_none)
+endif()
+
 spldsl_add_version(spldsl_pico)
 pico_set_program_name(spldsl_pico "SPLDSL")
 pico_set_program_version(spldsl_pico "${SPLDSL_VERSION}")

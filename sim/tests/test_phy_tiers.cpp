@@ -207,6 +207,32 @@ static void test_triggered_capture_and_drift() {
     std::cout << "[PASS] Triggered capture + ±60 ppm drift with 1024B 64-QAM burst\n";
 }
 
+static void test_64qam_low_noise_floor() {
+    uint8_t bits_64qam[kDmtNumTones] = {};
+    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+        if (PhyDmt::is_data_tone(k)) bits_64qam[k] = 6;
+    }
+    for (int p = 0; p < 50; ++p) {
+        std::vector<uint8_t> payload(512);
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<uint8_t>((p * 131 + i * 37 + 19) & 0xFF);
+        }
+        auto tx = PhyDmt::modulate(payload.data(), payload.size(), bits_64qam, true);
+        auto params = ChannelParams::bench_10cm();
+        params.noise_vrms = 0.015f;
+        params.clock_drift_ppm = static_cast<float>((p % 3) - 1) * 40.0f;
+        ChannelModel ch(params, 2000u + static_cast<uint32_t>(p));
+        auto adc = ch.transmit_through_wire(tx.data(), tx.size());
+        std::vector<float> rx(adc.size());
+        DcBlocker dc;
+        float dc_mv = 0.0f;
+        dc.process_block(adc.data(), rx.data(), adc.size(), dc_mv);
+        auto res = PhyDmt::demodulate(rx.data(), rx.size(), bits_64qam);
+        CHECK(res.valid && res.payload == payload);
+    }
+    std::cout << "[PASS] 64-QAM low-noise error floor (50/50 512B bursts @ 15 mVrms, ±40 ppm)\n";
+}
+
 static void test_path_loss() {
     uint8_t bits[kDmtNumTones];
     PhyDmt::make_robust_profile(bits);
@@ -364,6 +390,7 @@ int main() {
     test_dmt_channel("harsh_high_rc_long_line", ChannelParams::harsh_high_rc_long_line(), 505,
                      "High-RC long-line reach verified!", 1);
     test_triggered_capture_and_drift();
+    test_64qam_low_noise_floor();
     test_path_loss();
     test_css_phy_and_cross_rejection();
     test_ble_stats_roundtrip();

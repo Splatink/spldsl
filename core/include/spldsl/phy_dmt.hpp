@@ -205,10 +205,10 @@ private:
     float last_slope_ = 0.0f;
 #else
     int32_t rx_gain_q8_ = 256;
-    int16_t eq_re_q19_[kDmtNumTones] = {};
-    int16_t eq_im_q19_[kDmtNumTones] = {};
+    int32_t eq_re_q22_[kDmtNumTones] = {};
+    int32_t eq_im_q22_[kDmtNumTones] = {};
     int32_t tone_llr_scale_[kDmtNumTones] = {};
-    int32_t filt_slope_q15_ = 0;
+    int32_t filt_slope_q19_ = 0;
     int32_t slope0_ = 0;
     int32_t last_slope_ = 0;
 #endif

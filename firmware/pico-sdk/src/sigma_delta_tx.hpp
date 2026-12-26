@@ -6,9 +6,9 @@ namespace spldsl::pico {
 
 namespace {
 
-// 32.000 MHz PIO1 2nd-order Sigma-Delta bit clock -> OSR = 128 (4 x 32-bit words per 250 kHz sample).
-// Exact fractional divider on both RP2040 (125 MHz / 32 MHz = 3.90625) and RP2350 (150 MHz / 32 MHz = 4.6875),
-// fed by ping-pong DMA from SRAM.
+// 32.000 MHz PIO1 bit clock (128 MHz clk_sys / 4 exact integer divider, zero fractional jitter).
+// 2nd-order error-feedback noise shaping runs at 1 MHz (4x baseband sample rate); each 1 MHz density
+// selects a 32-bit 1st-order PDM LUT word (128 bits/sample @ 250 kHz), fed by ping-pong DMA from SRAM.
 constexpr uint32_t kSigmaDeltaClockHz = 32000000;
 constexpr size_t kWordsPerSample = 4;    // 4 * 32 = 128 bits/sample @ 250 kHz (1 MHz sub-sample rate)
 constexpr size_t kWakeChirpSamples = 48; // 192 us @ 250 kHz wake-up chirp (matches proven 192 us trigger cushion)
@@ -93,7 +93,7 @@ constexpr uint32_t SPLDSL_RAM_DATA("pdm_diff_lut") kPdmDiff64[33][2] = {
     {make_pdm_diff_half(make_pdm32(32), 0), make_pdm_diff_half(make_pdm32(32), 1)},
 };
 
-// SRAM-resident ping-pong 2nd-order Error-Feedback Sigma-Delta PDM generator (32 MHz PIO1, OSR=128).
+// SRAM-resident ping-pong 2nd-order Error-Feedback Sigma-Delta PDM generator (1 MHz 4x shaping -> 32 MHz PIO1 PDM).
 // Linearly interpolates 250 kHz -> 1 MHz (4 sub-steps/sample) with (1 - z^-1)^2 noise shaping.
 struct SigmaDeltaTxState {
     const int16_t* samples;

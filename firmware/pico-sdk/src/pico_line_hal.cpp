@@ -24,6 +24,22 @@ inline uint16_t combine_diff_sample(uint16_t raw_pos, uint16_t raw_neg) {
     return static_cast<uint16_t>(v);
 }
 
+// RP2040-E11 ADC nonlinearity compensation (DNL spikes of ~8 LSB at codes 512, 1536, 2560, 3584).
+// Re-centers the 4-step INL staircase symmetrically around midscale (2048); compiled out on RP2350.
+inline int32_t correct_adc_e11(uint16_t raw) {
+    int32_t c = static_cast<int32_t>(raw & 0x0FFFu);
+#if !PICO_RP2350
+    constexpr int32_t kStep = 8;
+    int32_t corr = -2 * kStep;
+    if (c >= 512)  corr += (c == 512)  ? (kStep / 2) : kStep;
+    if (c >= 1536) corr += (c == 1536) ? (kStep / 2) : kStep;
+    if (c >= 2560) corr += (c == 2560) ? (kStep / 2) : kStep;
+    if (c >= 3584) corr += (c == 3584) ? (kStep / 2) : kStep;
+    c += corr;
+#endif
+    return c;
+}
+
 // 2nd-order Thiran all-pass half-sample delay (d = 1.5 samples, a = [1, 2/5, -1/35])
 // on ADC0 (RX+) paired with an exact 2-sample delay on ADC1 (RX-).
 // Compensates the 2 us round-robin ADC stagger at 500 kS/s (250 kS/s per wire):
@@ -32,8 +48,8 @@ template <typename StateT>
 inline uint16_t combine_diff_skew(uint16_t raw_pos, uint16_t raw_neg, StateT& st) {
     constexpr int32_t kA1Q16 = 26214;  //  2/5  * 65536
     constexpr int32_t kA2Q16 = -1872;  // -1/35 * 65536
-    const int32_t xp = static_cast<int32_t>(raw_pos & 0x0FFFu) - 2048;
-    const int32_t xn = static_cast<int32_t>(raw_neg & 0x0FFFu) - 2048;
+    const int32_t xp = correct_adc_e11(raw_pos) - 2048;
+    const int32_t xn = correct_adc_e11(raw_neg) - 2048;
     int32_t yp = ((kA2Q16 * xp + kA1Q16 * st.xp1 - kA1Q16 * st.yp1 - kA2Q16 * st.yp2 + 32768) >> 16) + st.xp2;
     if (yp < -4096) yp = -4096;
     else if (yp > 4096) yp = 4096;
@@ -253,8 +269,16 @@ static bool __not_in_flash_func(stream_sigma_delta_tx_dma_stream)(PIO pio, uint 
 bool PicoLineHal::transmit_analog(const int16_t* samples_q15, size_t count) {
     if (!samples_q15 || count == 0) return false;
 
-    // 500 us TDD turnaround guard so peer's 350 us post-TX blanking has cleanly ended.
-    sleep_us(500);
+    // Ensure 500 us turnaround guard from the end of the last received burst so the peer's
+    // 350 us post-TX blanking has cleanly ended; skip waiting if decoding already used the time.
+    if (last_rx_end_us_ != 0) {
+        const uint64_t ready_us = last_rx_end_us_ + 500ULL;
+        const uint64_t now_us = time_us_64();
+        if (now_us < ready_us) {
+            sleep_us(ready_us - now_us);
+        }
+        last_rx_end_us_ = 0;
+    }
 
     if (dma_active_) {
         dma_channel_abort(dma_chan_);
@@ -291,8 +315,16 @@ bool PicoLineHal::transmit_analog(const int16_t* samples_q15, size_t count) {
 bool PicoLineHal::transmit_analog_stream(size_t total_samples, TxSampleProducer producer, void* ctx) {
     if (!producer || total_samples == 0) return false;
 
-    // 500 us TDD turnaround guard so peer's 350 us post-TX blanking has cleanly ended.
-    sleep_us(500);
+    // Ensure 500 us turnaround guard from the end of the last received burst so the peer's
+    // 350 us post-TX blanking has cleanly ended; skip waiting if decoding already used the time.
+    if (last_rx_end_us_ != 0) {
+        const uint64_t ready_us = last_rx_end_us_ + 500ULL;
+        const uint64_t now_us = time_us_64();
+        if (now_us < ready_us) {
+            sleep_us(ready_us - now_us);
+        }
+        last_rx_end_us_ = 0;
+    }
 
     if (dma_active_) {
         dma_channel_abort(dma_chan_);
@@ -366,6 +398,7 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
                     adc_run(false);
                     adc_set_round_robin(0);
                     dma_active_ = false;
+                    last_rx_end_us_ = time_us_64();
                     size_t n = (max_count < written) ? max_count : written;
                     DiffSkewState sk = {};
                     for (size_t i = 0; i < n; ++i) {
@@ -379,6 +412,7 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
         dma_active_ = false;
         adc_run(false);
         adc_set_round_robin(0);
+        last_rx_end_us_ = time_us_64();
         size_t n = (max_count < rx_window_samples_) ? max_count : rx_window_samples_;
         DiffSkewState sk = {};
         for (size_t i = 0; i < n; ++i) {
@@ -450,6 +484,7 @@ size_t PicoLineHal::read_rx_samples(size_t offset, uint16_t* dst, size_t count) 
 }
 
 void PicoLineHal::finish_rx_capture() {
+    last_rx_end_us_ = time_us_64();
     set_line_high_z();
 }
 

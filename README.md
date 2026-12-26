@@ -7,7 +7,7 @@ SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`
 - **TX+ / TX− (2-stage passive RC filter, ADC at mid node)**:
   - `GPIO20` (Pin 26, `TX+`) → `10 kΩ` → mid node `X+` (`22 pF` → `GND`, `GPIO26 / ADC0` connected here) → `10 kΩ` → local **`Line+`** node (`22 pF` → `GND`)
   - `GPIO21` (Pin 27, `TX-`) → `10 kΩ` → mid node `X-` (`22 pF` → `GND`, `GPIO27 / ADC1` connected here) → `10 kΩ` → local **`Line-`** node (`22 pF` → `GND`)
-  - Driven in exact lockstep by a 32.000 MHz DMA-fed **PIO1 complementary 1-bit Sigma-Delta DAC** (`out pins, 2`, OSR = 128 at 250 kHz baseband, 0 ppm on RP2040 & RP2350); both TX pins switch to **High-Z** during RX, so the incoming signal also passes through the local `10 kΩ / 22 pF` RX anti-alias stage.
+  - Driven in exact lockstep by a 32.000 MHz DMA-fed **PIO1 complementary 1-bit Sigma-Delta DAC** (`out pins, 2`, `128 MHz / 4` exact integer divider on both RP2040 & RP2350 for zero fractional edge jitter; 2nd-order noise shaping runs at 1 MHz = 4× baseband sample rate feeding 32-bit PDM LUT words = 128 bits/sample); both TX pins switch to **High-Z** during RX, so the incoming signal also passes through the local `10 kΩ / 22 pF` RX anti-alias stage.
 - **RX+ / RX−**:
   - `GPIO26` (Pin 31, `ADC0`) connected to the local **`X+`** mid node.
   - `GPIO27` (Pin 32, `ADC1`) connected to the local **`X-`** mid node.

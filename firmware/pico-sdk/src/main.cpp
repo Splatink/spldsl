@@ -9,6 +9,9 @@
 #include "hardware/watchdog.h"
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
+#ifdef CYW43_WL_GPIO_SMPS_PIN
+#include "pico/cyw43_arch.h"
+#endif
 #include "tusb.h"
 #include "flash_config.hpp"
 #include "pico_line_hal.hpp"
@@ -23,12 +26,12 @@ constexpr uint kBuzzerGpio = 14;
 
 #if SPLDSL_IS_MASTER
 constexpr uint16_t kBuzzerPwmWrap = 255; // 8-bit amplitude resolution
-constexpr float kBuzzerPwmClkDiv = 20.0f; // 150 MHz / (20 * 256) = 29,296.875 Hz ultrasonic carrier
+constexpr float kBuzzerPwmClkDiv = 20.0f; // 128 MHz / (20 * 256) = 25,000 Hz ultrasonic carrier
 
 uint8_t g_sine_lut[256]; // Lives in SRAM so ISR never touches QSPI Flash XIP
 uint g_buzzer_slice = 0;
 uint g_buzzer_chan = 0;
-float g_buzzer_fs_hz = 29296.875f;
+float g_buzzer_fs_hz = 25000.0f;
 volatile uint32_t g_sine_phase = 0;
 volatile uint32_t g_sine_inc = 0;
 
@@ -278,6 +281,19 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 // Core 0: Single-threaded TinyUSB (CDC-ACM CLI) and GPIO15 LED.
 int main() {
+    // Run clk_sys at 128.000 MHz on both RP2040 and RP2350 (12 MHz XOSC * 128 / 12, VCO 1536 MHz).
+    // Gives an exact integer PIO1 divider of 4 for the 32.000 MHz Sigma-Delta DAC (zero fractional
+    // cycle-to-cycle edge jitter), while pll_usb keeps USB and ADC at 48.000 MHz exact.
+    set_sys_clock_khz(128000, true);
+
+#ifdef CYW43_WL_GPIO_SMPS_PIN
+    // Force onboard SMPS regulator into low-ripple PWM mode (WL_GPIO1 = 1) to lower ADC noise floor.
+    // Run before tusb_init() so CYW43 firmware upload does not delay USB enumeration.
+    if (cyw43_arch_init() == 0) {
+        cyw43_arch_gpio_put(CYW43_WL_GPIO_SMPS_PIN, 1);
+    }
+#endif
+
     tusb_init();
 
     gpio_init(kStatusLedGpio);

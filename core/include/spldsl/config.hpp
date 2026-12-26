@@ -40,7 +40,7 @@
 namespace spldsl {
 
 // Baseband sample rate for both PIO1 Sigma-Delta DAC TX and ADC DMA RX.
-// 48 MHz / 192 = 250,000 Hz exact (0 ppm ADC error); PIO1 Sigma-Delta @ 32 MHz (OSR=128, 0 ppm on RP2040 & RP2350).
+// 48 MHz / 192 = 250,000 Hz exact (0 ppm ADC error); PIO1 DAC @ 32 MHz (128 MHz / 4 exact, 1 MHz 4x noise shaping).
 constexpr uint32_t kSampleRateHz = 250000;
 
 // DMT / OFDM parameters (real baseband DMT via 64-point conjugate-symmetric Q15 FFT/IFFT).

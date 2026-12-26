@@ -11,7 +11,8 @@ namespace spldsl::pico {
 // Differential TDD Copper Line HAL for Pico W (RP2040) & Pico 2 W (RP2350):
 // - TX+: GPIO20 -> 10 kOhm -> Line+ node -> 44 pF -> GND
 // - TX-: GPIO21 -> 10 kOhm -> Line- node -> 44 pF -> GND
-//        Driven in lockstep by 32.000 MHz DMA-fed PIO1 complementary 1-bit Sigma-Delta DAC (OSR=128 @ 250 kHz);
+//        Driven in lockstep by 32.000 MHz DMA-fed PIO1 complementary 1-bit Sigma-Delta DAC
+//        (128 MHz clk_sys / 4 exact; 1 MHz 4x 2nd-order noise shaping -> 32-bit PDM LUT, 128 bits/sample);
 //        both TX pins are switched to High-Z during RX.
 // - RX+: GPIO26 (ADC0) directly on Line+ node
 // - RX-: GPIO27 (ADC1) directly on Line- node
@@ -53,6 +54,7 @@ private:
     int tx_dma_chan_ = -1;
     bool dma_active_ = false;
     uint64_t blank_until_us_ = 0;
+    uint64_t last_rx_end_us_ = 0;
     size_t last_checked_written_ = 0;
     uint16_t wake_vpp_ = 0;
     uint8_t quiet_chunks_ = 0;
