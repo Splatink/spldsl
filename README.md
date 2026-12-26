@@ -12,7 +12,7 @@ SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`
   - `GPIO26` (Pin 31, `ADC0`) connected to the local **`X+`** mid node.
   - `GPIO27` (Pin 32, `ADC1`) connected to the local **`X-`** mid node.
   - Sampled in hardware round-robin ADC DMA at **500.000 kS/s** (`48 MHz / 96`, 250.000 kS/s per wire, 0 ppm) and combined differentially (`2048 + (ADC0 - ADC1) / 2`) with early silence stop.
-- **Twisted Pair & Ground**: Connect Pico A `Line+` ↔ Pico B `Line+`, Pico A `Line-` ↔ Pico B `Line-` (e.g. twisted 30 cm leads for bench testing, or twisted pair with optional matched inline series resistors to simulate cable loss), plus shared `GND`.
+- **Twisted pair**: Connect Pico A `Line+` to Pico B `Line+` and Pico A `Line−` to Pico B `Line−`. Hardware testing confirmed operation over the pair without a shared ground. For bench testing, try 30 cm twisted leads with optional matched inline series resistors to simulate cable loss.
 - **Status LED (`GPIO15`, Pin 20)**:
   - **Offline** (`Idle`): off
   - **Dialing**: slow blink (1 Hz)
@@ -21,13 +21,13 @@ SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`
 - **Passive Piezo Buzzer (`GPIO14`, Pin 19, Master board)**:
   - Driven as a 50% duty-cycle PWM square wave (slice 7A, 1 MHz tick) on Core 0 — a square wave is louder on the passive piezo than a shaped sine. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE 425 Hz cadence (`1.0 s ON / 4.0 s OFF`).
 
-### Why the bench link uses a shared ground
+### How the two-wire link works
 
-During receive, `PicoLineHal::set_line_high_z()` disables both TX drivers and their pulls. The SDK's `adc_gpio_init()` also disables the ADC pin pulls. The 22 pF capacitors provide no DC bias. Without a common reference, the receiver has no controlled way to keep the pair's average voltage within its local ADC range.
+The transmitter drives opposite levels on GPIO20 and GPIO21 for every PDM bit. The two wires carry the differential signal and its return. At the receiver, the matched 22 pF capacitors on opposite legs provide an AC path through the receiver’s local ground node. This path does not require a ground wire between boards.
 
-ADC0 and ADC1 each measure voltage relative to the receiving board's ground. A steady offset cancels in the digital difference while both inputs stay in range. Clipping loses information before subtraction. For example, the native `test_common_mode_wake` models a 410-count peak-to-peak probe that falls to 305 counts near a rail, below the 400-count wake threshold. The modem can then miss a burst before DMA starts. The 2 µs stagger between DMA conversions also limits rejection of rapidly changing common-mode noise.
+During receive, the TX pins switch to high impedance. The wake detector subtracts ADC1 from ADC0. During burst reception, the firmware also compensates for the 2 µs sampling offset before subtraction. A steady voltage offset common to both inputs cancels as long as neither ADC clips.
 
-To diagnose a failed wake, inspect both raw ADC channels and their average during the peer's chirp, before subtraction. Check for readings pinned near 0 or 4095. USB cables to the same host can already connect the grounds. For an isolated two-wire design, use an isolated line interface with local midscale bias at each receiver and verify bandwidth and signal headroom in both directions.
+If wake detection fails, check both raw ADC readings during the peer’s chirp for clipping near 0 or 4095. The native `test_common_mode_wake` models how clipping can hide a weak chirp. It sets the input offset directly and does not model the boards’ ground connections.
 
 ## Dual-Core & DMT/OFDM Architecture
 - **Core 0**: Single-threaded TinyUSB device exposing **CDC-ACM 0** (`"SPLDSL CLI"`, Cisco IOS-like serial console) and `GPIO15` status LED.
