@@ -508,13 +508,130 @@ void Modem::tick() {
             }
         }
     } else {
-        // Drain any new ADC samples.
-        size_t n = line_hal_.receive_adc(rx_buf_.adc, kMaxBurstSamples);
-        if (n >= PhyDmt::kPreambleSamples + 2 * kDmtSymLen) {
-            rx_ok = process_rx_adc(rx_buf_.adc, n);
-            if (rx_ok && !is_master) {
-                slave_probe_digital_ = false;
-                slave_probe_switch_us_ = now_us;
+        // Streaming DMT RX: incrementally DC-block and demodulate symbols as ADC DMA fills RAM,
+        // hiding FFT/eq/pilot/soft-demap underneath wire airtime.
+        bool stream_handled = false;
+        if (mac_.phy_mode() == PhyMode::Dmt && line_hal_.capture_in_progress()) {
+            const size_t avail = std::min<size_t>(line_hal_.rx_available_samples(), kMaxBurstSamples);
+            if (avail > stream_read_pos_ && !stream_rx_.failed()) {
+                uint16_t chunk[256];
+                while (stream_read_pos_ < avail) {
+                    size_t want = std::min<size_t>(256u, avail - stream_read_pos_);
+                    size_t got = line_hal_.read_rx_samples(stream_read_pos_, chunk, want);
+                    if (got == 0) break;
+                    if (!stream_dc_init_) {
+                        uint32_t sum = 0;
+                        for (size_t i = 0; i < got; ++i) sum += chunk[i];
+                        stream_dc_px_ = static_cast<int32_t>(sum / static_cast<uint32_t>(got));
+                        stream_dc_py_ = 0;
+                        stream_dc_init_ = true;
+                    }
+                    int32_t px = stream_dc_px_;
+                    int32_t py = stream_dc_py_;
+                    for (size_t i = 0; i < got; ++i) {
+                        int32_t x = static_cast<int32_t>(chunk[i]);
+                        int32_t y = (x - px) + ((py * 31) >> 5);
+                        px = x;
+                        py = y;
+                        if (y > 4095) y = 4095;
+                        else if (y < -4095) y = -4095;
+                        rx_buf_.q12[stream_read_pos_ + i] = static_cast<int16_t>(y);
+                    }
+                    stream_dc_px_ = px;
+                    stream_dc_py_ = py;
+                    stream_read_pos_ += got;
+                }
+            }
+            if (!stream_rx_.active() && !stream_rx_.failed() && stream_read_pos_ > 0) {
+                stream_rx_.begin(rx_buf_.q12, stream_read_pos_,
+                                 mac_.rx_bits_per_tone(), line_hal_.max_sync_offset());
+            }
+            if (stream_rx_.state() == DmtStreamRx::State::Data) {
+                stream_rx_.step_symbols(rx_buf_.q12, stream_read_pos_, phy_ws_, 4);
+            }
+            if (stream_rx_.ready() && avail >= stream_rx_.expected_end_sample()) {
+                stream_handled = true;
+                const uint64_t rx_now = clock_hal_.now_us();
+                const uint32_t stats_interval_us = mac_.config().stats_interval_us;
+                if (last_waveform_us_ == 0 || (rx_now - last_waveform_us_) >= stats_interval_us) {
+                    last_waveform_us_ = rx_now;
+                    uint16_t wf_buf[256];
+                    const size_t wf_n = line_hal_.read_rx_samples(0, wf_buf, 256);
+                    if (wf_n >= 64) {
+                        LineMetrics lm = analyze_line_waveform(wf_buf, wf_n);
+                        stats_.dc_offset_mv = lm.dc_offset_mv;
+                        stats_.signal_vpp_mv = lm.signal_vpp_mv;
+                        stats_.rc_rise_time_us = lm.rc_rise_time_us;
+                        stats_.noise_floor_db = lm.noise_floor_db;
+                        size_t step = std::max<size_t>(1, wf_n / kScopeSamples);
+                        for (size_t i = 0; i < kScopeSamples; ++i) {
+                            size_t idx = std::min(i * step, wf_n - 1);
+                            int32_t centered = ((static_cast<int32_t>(wf_buf[idx]) - 2048) * 127) >> 11;
+                            stats_.scope[i] = static_cast<int8_t>(std::clamp<int32_t>(centered, -127, 127));
+                        }
+                    }
+                }
+                line_hal_.finish_rx_capture();
+                const uint64_t fin_t0 = clock_hal_.now_us();
+                DmtRxView res = stream_rx_.finalize(phy_ws_);
+                last_demod_us_ = static_cast<uint32_t>(clock_hal_.now_us() - fin_t0);
+                stream_read_pos_ = 0;
+                stream_dc_init_ = false;
+                stream_rx_.reset();
+
+                if (res.valid) {
+                    bool accepted = mac_.on_rx_frame(
+                        res.payload, res.payload_len, res.snr_per_tone_db, rx_now,
+                        [this](uint16_t seq, const uint8_t* txt, size_t tlen) {
+                            size_t pn = make_ble_text_packet(seq, txt, tlen, host_pkt_buf_, sizeof(host_pkt_buf_));
+                            if (pn > 0) ble_hal_.send_rx_notification(host_pkt_buf_, pn);
+                        },
+                        [this](uint16_t seq) {
+                            size_t pn = make_ble_text_ack_packet(seq, host_pkt_buf_, sizeof(host_pkt_buf_));
+                            if (pn > 0) ble_hal_.send_rx_notification(host_pkt_buf_, pn);
+                        },
+                        [this](uint8_t mode, uint8_t seq, const uint8_t* vdata, size_t vlen) {
+                            size_t pn = make_ble_voice_packet(mode, seq, vdata, vlen, host_pkt_buf_, sizeof(host_pkt_buf_));
+                            if (pn > 0) ble_hal_.send_rx_notification(host_pkt_buf_, pn);
+                        });
+                    stats_.snr_db = res.snr_db;
+                    stats_.attenuation_db = res.attenuation_db;
+                    stats_.preamble_noise_mv = res.preamble_noise_mv;
+                    stats_.clock_drift_ppm = res.clock_drift_ppm;
+                    stats_.fec_corrected_total += res.fec_corrected;
+                    std::memcpy(stats_.snr_per_tone, res.snr_per_tone_q2, kDmtNumTones);
+                    std::memcpy(stats_.spectrum, res.spectrum, sizeof(stats_.spectrum));
+                    sync_stats_from_mac();
+                    publish_stats_if_due(rx_now);
+                    rx_ok = accepted;
+                    if (rx_ok && !is_master) {
+                        slave_probe_digital_ = false;
+                        slave_probe_switch_us_ = rx_now;
+                    }
+                } else {
+                    if (res.fail_stage < 7) ++fail_stages_[res.fail_stage];
+                    mac_.on_rx_failure(clock_hal_.now_us());
+                    sync_stats_from_mac();
+                    publish_stats_if_due(clock_hal_.now_us());
+                }
+            }
+        }
+        if (!stream_handled) {
+            // Drain any new ADC samples.
+            size_t n = line_hal_.receive_adc(rx_buf_.adc, kMaxBurstSamples);
+            if (n >= PhyDmt::kPreambleSamples + 2 * kDmtSymLen) {
+                stream_read_pos_ = 0;
+                stream_dc_init_ = false;
+                stream_rx_.reset();
+                rx_ok = process_rx_adc(rx_buf_.adc, n);
+                if (rx_ok && !is_master) {
+                    slave_probe_digital_ = false;
+                    slave_probe_switch_us_ = now_us;
+                }
+            } else if (!line_hal_.capture_in_progress()) {
+                stream_read_pos_ = 0;
+                stream_dc_init_ = false;
+                stream_rx_.reset();
             }
         }
     }

@@ -146,4 +146,72 @@ public:
     }
 };
 
+// Incremental / streaming DMT receiver state so Core 1 can overlap symbol FFT,
+// equalization, pilot tracking, and soft demapping with ongoing ADC DMA capture.
+class DmtStreamRx {
+public:
+    enum class State : uint8_t { Idle, Data, Ready, Failed };
+
+    void reset() { state_ = State::Idle; }
+    State state() const { return state_; }
+    bool active() const { return state_ == State::Data || state_ == State::Ready; }
+    bool ready() const { return state_ == State::Ready; }
+    bool failed() const { return state_ == State::Failed; }
+    size_t expected_end_sample() const { return expected_end_; }
+    size_t symbols_done() const { return sym_idx_; }
+    size_t data_syms() const { return data_syms_; }
+
+    // Try to lock sync, estimate channel, and decode the 2-symbol BPSK PHY header.
+    // Returns true once transitioned to Data (or Failed if header/sync definitively failed).
+    // Returns false if more samples are needed before deciding.
+    bool begin(const int16_t* q12, size_t avail,
+               const uint8_t rx_bits_per_tone[kDmtNumTones],
+               size_t max_sync_offset);
+
+    // Demodulate any newly arrived complete data symbols into ws.rx.soft_llrs.
+    // Returns number of symbols processed this call.
+    size_t step_symbols(const int16_t* q12, size_t avail, PhyWorkspace& ws, size_t max_syms = 4);
+
+    // Descrambles LLRs, runs soft Viterbi FEC + CRC-16, and returns the decoded view.
+    DmtRxView finalize(PhyWorkspace& ws);
+
+private:
+    State state_ = State::Idle;
+    uint8_t fail_stage_ = 0;
+    size_t d_sync_ = 0;
+    size_t payload_len_ = 0;
+    bool use_bitload_ = false;
+    FecRate fec_rate_ = FecRate::R1_2;
+    size_t total_frame_bytes_ = 0;
+    size_t total_coded_bits_ = 0;
+    size_t data_syms_ = 0;
+    size_t sym_idx_ = 0;
+    size_t llr_pos_ = 0;
+    size_t expected_end_ = 0;
+    bool use_pilot_b_ = false;
+    uint8_t active_bits_[kDmtNumTones] = {};
+    float snr_db_ = 0.0f;
+    float attenuation_db_ = 0.0f;
+    float preamble_noise_mv_ = 0.0f;
+    float snr_per_tone_db_[kDmtNumTones] = {};
+    uint8_t snr_per_tone_q2_[kDmtNumTones] = {};
+    uint8_t spectrum_[kSpectrumBins] = {};
+#if SPLDSL_USE_FPU_DSP
+    float eq_re_[kDmtNumTones] = {};
+    float eq_im_[kDmtNumTones] = {};
+    float tone_llr_scale_[kDmtNumTones] = {};
+    float filt_slope_rad_ = 0.0f;
+    float slope0_ = 0.0f;
+    float last_slope_ = 0.0f;
+#else
+    int32_t rx_gain_q8_ = 256;
+    int16_t eq_re_q19_[kDmtNumTones] = {};
+    int16_t eq_im_q19_[kDmtNumTones] = {};
+    int32_t tone_llr_scale_[kDmtNumTones] = {};
+    int32_t filt_slope_q15_ = 0;
+    int32_t slope0_ = 0;
+    int32_t last_slope_ = 0;
+#endif
+};
+
 } // namespace spldsl

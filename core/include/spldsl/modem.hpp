@@ -68,6 +68,11 @@ private:
     };
     RxBuffer rx_buf_ = {};
     PhyWorkspace phy_ws_{};
+    DmtStreamRx stream_rx_{};
+    size_t stream_read_pos_ = 0;
+    int32_t stream_dc_px_ = 2048;
+    int32_t stream_dc_py_ = 0;
+    bool stream_dc_init_ = false;
     uint8_t host_pkt_buf_[256] = {};
     uint64_t last_tx_us_ = 0;
     uint64_t next_master_tx_us_ = 0;

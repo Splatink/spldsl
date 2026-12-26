@@ -44,6 +44,12 @@ public:
     virtual size_t max_sync_offset() const { return SIZE_MAX; }
     virtual bool capture_in_progress() const { return false; }
 
+    // Optional streaming RX hooks: allow Core 1 to read DMA samples as they arrive
+    // so DMT symbol FFT/demap overlaps with wire airtime instead of waiting for burst end.
+    virtual size_t rx_available_samples() const { return 0; }
+    virtual size_t read_rx_samples(size_t /*offset*/, uint16_t* /*dst*/, size_t /*count*/) const { return 0; }
+    virtual void finish_rx_capture() { set_line_high_z(); }
+
     // Optional hint to size the hardware DMA capture window.
     virtual void set_rx_window_samples(size_t /*samples*/) {}
 

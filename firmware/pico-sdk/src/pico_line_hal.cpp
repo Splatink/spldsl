@@ -461,6 +461,29 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
     return 0;
 }
 
+size_t PicoLineHal::rx_available_samples() const {
+    if (digital_mode_ || !dma_active_) return 0;
+    const size_t total_raw = rx_window_samples_ * 2;
+    const size_t remaining_raw = dma_hw->ch[dma_chan_].transfer_count;
+    return (remaining_raw <= total_raw) ? ((total_raw - remaining_raw) / 2) : 0;
+}
+
+size_t PicoLineHal::read_rx_samples(size_t offset, uint16_t* dst, size_t count) const {
+    if (!dst || count == 0 || digital_mode_ || !dma_active_) return 0;
+    const size_t avail = rx_available_samples();
+    if (offset >= avail) return 0;
+    const size_t n = (count < avail - offset) ? count : (avail - offset);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t idx = (offset + i) * 2;
+        dst[i] = combine_diff_sample(dma_buf_[idx], dma_buf_[idx + 1]);
+    }
+    return n;
+}
+
+void PicoLineHal::finish_rx_capture() {
+    set_line_high_z();
+}
+
 bool PicoLineHal::transmit_digital(const uint8_t* bytes, size_t count) {
     if (!bytes || count == 0 || count + 3 > kDigTxWords) return false;
 

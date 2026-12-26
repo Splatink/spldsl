@@ -36,6 +36,9 @@ public:
     bool capture_in_progress() const override {
         return digital_mode_ ? (dma_active_ && dig_rx_last_count_ > 0) : dma_active_;
     }
+    size_t rx_available_samples() const override;
+    size_t read_rx_samples(size_t offset, uint16_t* dst, size_t count) const override;
+    void finish_rx_capture() override;
     void set_rx_window_samples(size_t samples) override;
     uint32_t tx_stall_count() const { return tx_stalls_; }
     uint32_t adc_over_count() const { return adc_overs_; }
