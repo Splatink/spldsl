@@ -43,6 +43,7 @@ struct DmtRxView {
     uint32_t fec_corrected = 0;
     float snr_per_tone_db[kDmtNumTones] = {};
     uint8_t snr_per_tone_q2[kDmtNumTones] = {};
+    uint8_t spectrum[kSpectrumBins] = {};
 };
 
 // Pre-allocated scratch workspace for zero-allocation TDD TX/RX on Core 1.

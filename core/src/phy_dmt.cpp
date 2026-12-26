@@ -518,16 +518,23 @@ static bool SPLDSL_RAM_FUNC(demod_symbol_f32_ram)(const int16_t* samples_q12, si
         out_im[k] = std::clamp(yr * ei + yi * er, -8.0f, 8.0f);
     }
 
-    // Exact FPU baseband SCO pilot tracking: phi(k) = slope * k.
+    // Fast in-SRAM baseband SCO pilot tracking: phi(k) = slope * k (avoids Flash libm calls).
+    constexpr float kQ15ToRad = kPi / 32768.0f;
+    constexpr float kRadToQ15 = 32768.0f / kPi;
+    constexpr float kQ14ToF32 = 1.0f / 16384.0f;
     const bool neg_p = (sym_idx & 1u) != 0;
     const float pa_re = neg_p ? -out_re[kDmtPilotToneA] : out_re[kDmtPilotToneA];
     const float pa_im = neg_p ? -out_im[kDmtPilotToneA] : out_im[kDmtPilotToneA];
-    const float theta_a = std::atan2(pa_im, pa_re);
+    const float theta_a = static_cast<float>(atan2_q15(
+        static_cast<int32_t>(pa_im * 4096.0f),
+        static_cast<int32_t>(pa_re * 4096.0f))) * kQ15ToRad;
     float slope_rad = theta_a * (1.0f / static_cast<float>(kDmtPilotToneA));
     if (use_pilot_b) {
         const float pb_re = neg_p ? -out_re[kDmtPilotToneB] : out_re[kDmtPilotToneB];
         const float pb_im = neg_p ? -out_im[kDmtPilotToneB] : out_im[kDmtPilotToneB];
-        float theta_b = std::atan2(pb_im, pb_re);
+        float theta_b = static_cast<float>(atan2_q15(
+            static_cast<int32_t>(pb_im * 4096.0f),
+            static_cast<int32_t>(pb_re * 4096.0f))) * kQ15ToRad;
         const float expected_b = 3.0f * theta_a;
         constexpr float kTwoPi = 2.0f * kPi;
         while (theta_b - expected_b > kPi) theta_b -= kTwoPi;
@@ -535,17 +542,20 @@ static bool SPLDSL_RAM_FUNC(demod_symbol_f32_ram)(const int16_t* samples_q12, si
         slope_rad = (theta_a + 3.0f * theta_b) * (1.0f / 80.0f);
     }
 
-    constexpr float kMaxSlopeStep = 16.0f * (kPi / 32768.0f);
+    constexpr float kMaxSlopeStep = 16.0f * kQ15ToRad;
     const float delta = (slope_rad - filt_slope_rad) * (90.0f / 256.0f);
     filt_slope_rad += std::clamp(delta, -kMaxSlopeStep, kMaxSlopeStep);
     out_pilot_slope_rad = filt_slope_rad;
 
-    // Hardware FPU phase rotation across tones 2..29.
-    const float ang0 = filt_slope_rad * static_cast<float>(kDmtFirstTone);
-    float cp = std::cos(ang0);
-    float sp = std::sin(ang0);
-    const float dc = std::cos(filt_slope_rad);
-    const float ds = std::sin(filt_slope_rad);
+    // In-SRAM phase rotation across tones 2..29.
+    const int32_t slope_q15 = static_cast<int32_t>(filt_slope_rad * kRadToQ15);
+    int32_t cp_q14, sp_q14, dc_q14, ds_q14;
+    cos_sin_q14(slope_q15 * static_cast<int32_t>(kDmtFirstTone), cp_q14, sp_q14);
+    cos_sin_q14(slope_q15, dc_q14, ds_q14);
+    float cp = static_cast<float>(cp_q14) * kQ14ToF32;
+    float sp = static_cast<float>(sp_q14) * kQ14ToF32;
+    const float dc = static_cast<float>(dc_q14) * kQ14ToF32;
+    const float ds = static_cast<float>(ds_q14) * kQ14ToF32;
     for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
         const float r = out_re[k];
         const float im = out_im[k];
@@ -1474,6 +1484,8 @@ DmtRxView PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
     const float inv_max_w = 1.0f / max_w;
     for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
         tone_weight[k] *= inv_max_w;
+        float db = fast_10log10(std::max(tone_weight[k], 1e-4f));
+        res.spectrum[k] = static_cast<uint8_t>(std::clamp<int32_t>(fast_lround((db + 36.0f) * (240.0f / 36.0f)), 0, 240));
     }
 
     const bool use_pilot_b = (res.snr_per_tone_db[kDmtPilotToneB] >= 6.0f && tone_weight[kDmtPilotToneB] >= 0.08f);
@@ -1662,6 +1674,8 @@ DmtRxView PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
     for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
         tone_weight[k] /= max_w;
         tone_weight_q10[k] = fast_lround(tone_weight[k] * 1024.0f);
+        float db = fast_10log10(std::max(tone_weight[k], 1e-4f));
+        res.spectrum[k] = static_cast<uint8_t>(std::clamp<int32_t>(fast_lround((db + 36.0f) * (240.0f / 36.0f)), 0, 240));
     }
 
     const bool use_pilot_b = (res.snr_per_tone_db[kDmtPilotToneB] >= 6.0f && tone_weight[kDmtPilotToneB] >= 0.08f);

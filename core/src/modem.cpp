@@ -298,6 +298,8 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     uint32_t rx_fec_corr = 0;
     float rx_snr_per_tone[kDmtNumTones] = {};
     uint8_t rx_snr_per_tone_q2[kDmtNumTones] = {};
+    uint8_t rx_spectrum[kSpectrumBins] = {};
+    bool have_dmt_spectrum = false;
     const float* snr_tone_ptr = nullptr;
 
     auto try_dmt = [&]() {
@@ -316,6 +318,8 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
             rx_fec_corr = res.fec_corrected;
             std::memcpy(rx_snr_per_tone, res.snr_per_tone_db, sizeof(rx_snr_per_tone));
             std::memcpy(rx_snr_per_tone_q2, res.snr_per_tone_q2, sizeof(rx_snr_per_tone_q2));
+            std::memcpy(rx_spectrum, res.spectrum, sizeof(rx_spectrum));
+            have_dmt_spectrum = true;
             snr_tone_ptr = rx_snr_per_tone;
             return true;
         }
@@ -345,9 +349,12 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
 
     const bool css_first = cur_phy == PhyMode::Css;
     const bool decoded = css_first ? try_css() : try_dmt();
-    if (!decoded && !is_master) {
+    if (!decoded && !is_master &&
+        (fail_stage <= 2 || mac_.link_state() == LinkState::Idle ||
+         mac_.link_state() == LinkState::Dialing)) {
         // An unsuccessful probe must not replace the active decoder's CRC
         // or truncation diagnosis with the other PHY's expected no-sync.
+        // Skip the full alternate-PHY scan when the active PHY already synced in Showtime/Training.
         const uint8_t primary_failure = fail_stage;
         const bool alternate = css_first ? try_dmt() : try_css();
         const bool dial = alternate && rx_payload_len &&
@@ -396,6 +403,9 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     stats_.fec_corrected_total += rx_fec_corr;
     if (rx_phy == PhyMode::Dmt) {
         std::memcpy(stats_.snr_per_tone, rx_snr_per_tone_q2, kDmtNumTones);
+        if (have_dmt_spectrum) {
+            std::memcpy(stats_.spectrum, rx_spectrum, sizeof(stats_.spectrum));
+        }
     } else {
         std::memset(stats_.snr_per_tone, 0, kDmtNumTones);
     }
