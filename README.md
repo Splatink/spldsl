@@ -130,3 +130,7 @@ cmake -B build-rp2040 -DPICO_BOARD=pico_w -DSPLDSL_NODE_ROLE=SLAVE
 cmake --build build-rp2040 -j
 # Copy build-rp2040/spldsl_pico.uf2 to the RPI-RP2 drive
 ```
+
+## License
+
+SPLDSL is open-source software licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
