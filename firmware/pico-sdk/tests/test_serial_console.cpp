@@ -96,9 +96,9 @@ void test_ios_workflows() {
     expect("show version brief extra\r", "Invalid input");
     assert(c.cli_mode() == SerialConsole::CliMode::User);
     expect("\032en\rsh priv\r", "level is 15\r\nR#");
-    expect("sh i\r", "Ambiguous command");
-    expect("sh ip int\r", "Incomplete command");
-    expect("sh ip int br extra\r", "               ^\r\n% Invalid input");
+    expect("sh d\r", "Incomplete command");
+    expect("sh int br extra\r", "            ^\r\n% Invalid input");
+    expect("sh ip int br\r", "Invalid input");
     expect("ping 10.0.0.1\r", "Invalid input");
     expect("test dsl ping 10.0.0.1\r", "Invalid input");
     expect("test dsl ping 2 more\r", "Invalid input");
@@ -110,12 +110,12 @@ void test_ios_workflows() {
     expect("\r", "--More--");
     expect(" ", "--More--");
     expect("q", "R#");
-    expect("term len 0\rsh run | i ^interface\r", "interface DSL0\r\ninterface Ethernet0\r\nR#");
+    expect("term len 0\rsh run | i ^interface\r", "interface DSL0\r\nR#");
     assert(run("sh run | ex ^interface\r").find("interface DSL0") == std::string::npos);
-    expect("sh run | b ^interface Ethernet0\r", "\r\ninterface Ethernet0\r\n ip address");
-    expect("sh run int e0\r", "interface Ethernet0");
-    assert(h.out.find("interface DSL0") == std::string::npos);
-    expect("sh history\r", "sh run int e0");
+    expect("sh run | b ^interface DSL0\r", "\r\ninterface DSL0\r\n dsl role");
+    expect("sh run int d0\r", "interface DSL0");
+    expect("sh run int e0\r", "Invalid input");
+    expect("sh history\r", "sh run int d0");
     expect("sh term\r", "Length: 0 lines");
     expect("conf\r", "[terminal]?");
     expect("\rhostname ?", "WORD");
@@ -123,6 +123,9 @@ void test_ios_workflows() {
     expect("Edge ?","<cr>");
     expect("\r", "Edge(config)#");
     expect("int dsl 1\r", "Invalid input");
+    expect("int e0\r", "Invalid input");
+    expect("service dhcp\r", "Invalid input");
+    expect("ip default-gateway 192.168.10.1\r", "Invalid input");
     expect("int d0\r", "Edge(config-if)#");
     for (auto cmd : {"shutdown extra\r", "dsl target-snr-margin 6junk\r",
                      "dsl tone-range 2 28 extra\r", "dsl stats-interval 999999999999\r",
@@ -130,15 +133,12 @@ void test_ios_workflows() {
         expect(cmd, "Invalid input");
     }
     assert(c.dsl_config().admin_up && h.tx_packets.empty());
-    expect("dsl target-snr-margin 5\rno dsl tone 29\r!\rint e0\rshut\r", "Edge(config-if)#");
-    assert(c.dsl_config().admin_up && !c.net_config().admin_up);
-    expect("ip addr 192.168.10.2//24\r", "Invalid input");
-    expect("ip addr 192.168.10.2/24\rdo sh ip int br\r", "192.168.10.2");
-    expect("ip default-gateway 192.168.10.1\r", "Edge(config)#");
+    expect("dsl target-snr-margin 5\rno dsl tone 29\r!\rdo sh int br\r", "DSL0");
+    assert(c.dsl_config().admin_up);
     expect("end\rsh run\r", "end\r\nEdge#");
     const auto body = h.out.substr(h.out.find("!\r\n"));
     const auto config = body.substr(0, body.find("end\r\n")+5);
-    run("conf t\rno hostname\rint d0\rdefault\rno dsl tone 4\rint e0\rdefault\rno ip default-gateway\r");
+    run("conf t\rno hostname\rint d0\rdefault\rno dsl tone 4\r");
     assert(run(config.c_str()).find('%') == std::string::npos);
     assert(c.cli_mode() == SerialConsole::CliMode::Exec);
     assert(run("sh run\r").find(config) != std::string::npos);
@@ -916,160 +916,6 @@ void test_eu_greece_audio_and_dialer() {
     std::printf("  [PASS] Master handshake audio & Slave-to-Master OTE dial ring\n");
 }
 
-void test_ip_config_and_usb_net_cli() {
-    Harness hm, hs;
-    NetConfig last_net_cfg{};
-    int net_cb_count = 0;
-    struct NetCtx { NetConfig* last; int* count; } ctx{&last_net_cfg, &net_cb_count};
-
-    SerialConsole master("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm);
-    SerialConsole slave("SPLDSL-RP2040-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
-    master.set_net_config_handler([](const NetConfig& cfg, void* u) {
-        auto* c = static_cast<NetCtx*>(u);
-        *c->last = cfg;
-        ++(*c->count);
-    }, &ctx);
-
-    // Role defaults: Master = 10.77.0.1/24, Slave = 10.77.0.2/24, DHCP enabled.
-    assert(master.net_config().ip_addr == 0x0A4D0001u);
-    assert(slave.net_config().ip_addr == 0x0A4D0002u);
-    assert(master.net_config().dhcp_enabled && slave.net_config().dhcp_enabled);
-
-    uint64_t t = 1000000;
-    auto snap = make_showtime_stats();
-    PhyCounters phy;
-    phy.eth_tx_frames = 12;
-    phy.eth_rx_frames = 34;
-    phy.eth_tx_bytes = 1200;
-    phy.eth_rx_bytes = 5600;
-    phy.eth_drops = 1;
-    phy.usb_mac[0] = 0x02;
-    phy.usb_mac[1] = 0x53;
-    phy.usb_mac[2] = 0x50;
-    phy.usb_mac[3] = 0xAA;
-    phy.usb_mac[4] = 0xBB;
-    phy.usb_mac[5] = 0xCC;
-    phy.usb_net_connected = true;
-    phy.dhcp_lease_active = true;
-    master.on_stats_update(snap, phy, t);
-    master.on_rx_byte('\r', t += 1000);
-    feed_str(master, "enable\rterminal length 0\r", t);
-
-    hm.clear_out();
-    feed_str(master, "conf t\r", t);
-    // `ip` commands are rejected under `interface DSL0`
-    feed_str(master, "int DSL0\r", t);
-    feed_str(master, "ip address 192.168.50.10/24\r", t);
-    assert(hm.out.find("Invalid input") != std::string::npos);
-    assert(master.net_config().ip_addr == 0x0A4D0001u);
-
-    // `dsl` commands are rejected under `interface Ethernet0`
-    hm.clear_out();
-    feed_str(master, "exit\r", t);
-    feed_str(master, "int e0\r", t);
-    feed_str(master, "dsl role slave\r", t);
-    assert(hm.out.find("Invalid input") != std::string::npos);
-    assert(master.dsl_config().role == NodeRole::Master);
-
-    // Valid IP configuration and shutdown/no shutdown under `interface Ethernet0`
-    hm.clear_out();
-    feed_str(master, "ip address 192.168.50.10 255.255.255.0\r", t);
-    assert(master.net_config().ip_addr == 0xC0A8320Au);
-    assert(master.net_config().netmask == 0xFFFFFF00u);
-    assert(net_cb_count == 1 && last_net_cfg.ip_addr == 0xC0A8320Au);
-
-    feed_str(master, "shutdown\r", t);
-    assert(!master.net_config().admin_up);
-    feed_str(master, "no shutdown\r", t);
-    assert(master.net_config().admin_up);
-
-    // Non-IOS `ip gateway` / `ip dhcp` rejected in interface mode
-    hm.clear_out();
-    feed_str(master, "ip gateway 192.168.50.1\r", t);
-    assert(hm.out.find("Invalid input") != std::string::npos);
-
-    // Authentic global config: `ip default-gateway` and `[no] service dhcp`
-    feed_str(master, "exit\r", t);
-    feed_str(master, "ip default-gateway 192.168.50.1\r", t);
-    assert(master.net_config().gateway == 0xC0A83201u);
-
-    feed_str(master, "no service dhcp\r", t);
-    assert(!master.net_config().dhcp_enabled);
-    feed_str(master, "service dhcp\r", t);
-    assert(master.net_config().dhcp_enabled);
-
-    // Invalid netmask rejected without mutating state
-    feed_str(master, "int Ethernet0\r", t);
-    hm.clear_out();
-    feed_str(master, "ip address 192.168.50.99 255.0.255.0\r", t);
-    assert(hm.out.find("Invalid") != std::string::npos);
-    assert(master.net_config().ip_addr == 0xC0A8320Au);
-
-    // running-config emits authentic pasteable Cisco IOS blocks
-    hm.clear_out();
-    feed_str(master, "do show running-config brief\r", t);
-    assert(hm.out.find("interface DSL0") != std::string::npos);
-    assert(hm.out.find("interface Ethernet0") != std::string::npos);
-    assert(hm.out.find("ip address 192.168.50.10 255.255.255.0") != std::string::npos);
-    assert(hm.out.find("ip default-gateway 192.168.50.1") != std::string::npos);
-
-    // `show ip interface brief`, `show ip dhcp binding`, `show interfaces Ethernet0`, `show interfaces DSL0`
-    feed_str(master, "end\r", t);
-    hm.clear_out();
-    feed_str(master, "sh ip int br\r", t);
-    assert(hm.out.find("DSL0") != std::string::npos);
-    assert(hm.out.find("Ethernet0") != std::string::npos);
-    assert(hm.out.find("192.168.50.10") != std::string::npos);
-
-    hm.clear_out();
-    feed_str(master, "sh ip dhcp bind\r", t);
-    assert(hm.out.find("192.168.50.10") != std::string::npos);
-    assert(hm.out.find("Automatic") != std::string::npos);
-
-    hm.clear_out();
-    feed_str(master, "show interfaces Ethernet0\r", t);
-    assert(hm.out.find("Ethernet0 is up, line protocol is up") != std::string::npos);
-    assert(hm.out.find("DSL0 is") == std::string::npos);
-    assert(hm.out.find("0253.50aa.bbcc") != std::string::npos);
-    assert(hm.out.find("192.168.50.10/24") != std::string::npos);
-    assert(hm.out.find("34 packets input, 5600 bytes") != std::string::npos);
-    assert(hm.out.find("12 packets output, 1200 bytes, 1 drops") != std::string::npos);
-
-    hm.clear_out();
-    feed_str(master, "show interfaces DSL0\r", t);
-    assert(hm.out.find("DSL0 is") != std::string::npos);
-    assert(hm.out.find("Ethernet0 is") == std::string::npos);
-
-    // `copy running-config startup-config` persists cleanly
-    bool copied = false;
-    ConfigStoreOps ops{};
-    ops.user = &copied;
-    ops.save = [](const PersistedConfig& cfg, void* u) {
-        if (!cfg.is_valid() || cfg.ip_addr != 0xC0A8320Au) return false;
-        *static_cast<bool*>(u) = true;
-        return true;
-    };
-    master.set_config_store(ops);
-    hm.clear_out();
-    feed_str(master, "copy running-config startup-config\r\n", t);
-    assert(!copied && hm.out.find("Destination filename") != std::string::npos);
-    feed_str(master, "\r", t);
-    assert(copied && hm.out.find("[OK]") != std::string::npos);
-
-    // PersistedConfig round-trip includes IPv4, mask, gateway & DHCP flag
-    PersistedConfig saved = PersistedConfig::from_state("TEST-NODE", master.dsl_config(), master.net_config());
-    assert(saved.is_valid());
-    NetConfig restored = saved.to_net_config();
-    assert(restored == master.net_config());
-
-    // Removed legacy voice commands are rejected
-    hm.clear_out();
-    feed_str(master, "show voice\r", t);
-    assert(hm.out.find("Invalid input") != std::string::npos);
-
-    std::printf("  [PASS] USB Ethernet IP/DHCP CLI & persistence\n");
-}
-
 } // namespace
 
 int main() {
@@ -1080,7 +926,6 @@ int main() {
     test_cli_diagnostics_and_monitor();
     test_slave_profile_honesty_and_flash_persistence();
     test_eu_greece_audio_and_dialer();
-    test_ip_config_and_usb_net_cli();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;
 }

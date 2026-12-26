@@ -49,9 +49,8 @@ SerialConsole::SerialConsole(const char* default_node_name, NodeRole default_rol
     std::snprintf(default_node_name_, sizeof(default_node_name_), "%s", name);
     std::snprintf(hostname_, sizeof(hostname_), "%s", name);
     dsl_cfg_.role = default_role;
-    net_cfg_ = NetConfig::default_for_role(default_role);
     phy_.live_cfg = dsl_cfg_;
-    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_).crc32;
+    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_).crc32;
 }
 
 void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
@@ -60,12 +59,8 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
         std::snprintf(hostname_, sizeof(hostname_), "%s", cfg.hostname);
     }
     dsl_cfg_ = cfg.to_modem_config();
-    net_cfg_ = cfg.to_net_config();
     phy_.live_cfg = dsl_cfg_;
-    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_).crc32;
-    if (net_cfg_fn_) {
-        net_cfg_fn_(net_cfg_, net_cfg_user_);
-    }
+    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_).crc32;
 }
 
 void SerialConsole::write_raw(const uint8_t* data, size_t len) {
@@ -249,15 +244,6 @@ bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason)
         add_log(now_us, "%s", log_reason);
     }
     return ok;
-}
-
-void SerialConsole::apply_net_config(uint64_t now_us, const char* log_reason) {
-    if (net_cfg_fn_) {
-        net_cfg_fn_(net_cfg_, net_cfg_user_);
-    }
-    if (log_reason) {
-        add_log(now_us, "%s", log_reason);
-    }
 }
 
 bool SerialConsole::action_speedtest(bool start, uint64_t now_us) {

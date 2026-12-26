@@ -663,7 +663,6 @@ CssRxView PhyCss::demodulate_q12(const int16_t* samples_q12, size_t count,
     size_t dec_len = fec_decode_soft_into(
         ws.rx.soft_llrs, expected_coded, payload_len + 2,
         ws.rx.decoded, sizeof(ws.rx.decoded),
-        ws.rx.fec_deint, sizeof(ws.rx.fec_deint),
         ws.rx.fec_traceback, sizeof(ws.rx.fec_traceback) / sizeof(ws.rx.fec_traceback[0]),
         &fec_corr, FecRate::R1_2);
     if (dec_len != payload_len + 2) {

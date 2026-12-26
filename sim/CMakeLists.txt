@@ -26,27 +26,18 @@ add_executable(test_serial_console
     ../firmware/pico-sdk/src/modem_audio.cpp
     ../firmware/pico-sdk/src/serial_console.cpp
     ../firmware/pico-sdk/src/serial_cli.cpp
-    ../firmware/pico-sdk/src/usb_net.cpp
 )
 target_include_directories(test_serial_console PRIVATE ../firmware/pico-sdk/src)
 spldsl_add_version(test_serial_console)
 target_link_libraries(test_serial_console PRIVATE spldsl_core)
 add_test(NAME test_serial_console COMMAND test_serial_console)
 
-add_executable(test_usb_net
-    ../firmware/pico-sdk/tests/test_usb_net.cpp
-    ../firmware/pico-sdk/src/usb_net.cpp
-)
-target_include_directories(test_usb_net PRIVATE ../firmware/pico-sdk/src)
-target_link_libraries(test_usb_net PRIVATE spldsl_core)
-add_test(NAME test_usb_net COMMAND test_usb_net)
-
 add_executable(pdm_sweep pdm_sweep.cpp)
 target_include_directories(pdm_sweep PRIVATE ../firmware/pico-sdk/src)
 target_link_libraries(pdm_sweep PRIVATE spldsl_core)
 
 # These tests use assert for both checks and calls that exercise the code.
-foreach(test_target test_phy_tiers test_e2e_modem test_mac test_sigma_delta test_serial_console test_usb_net)
+foreach(test_target test_phy_tiers test_e2e_modem test_mac test_sigma_delta test_serial_console)
     if(MSVC)
         target_compile_options(${test_target} PRIVATE /UNDEBUG)
     else()

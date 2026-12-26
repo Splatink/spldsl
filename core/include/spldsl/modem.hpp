@@ -16,19 +16,7 @@ namespace spldsl {
 // Top-level SPLDSL (TDD-DMT / OFDM) Modem tying together HAL, DMT PHY, TDD MAC, and BLE GATT.
 class Modem {
 public:
-    using EthRxFn = void (*)(const uint8_t* frame, size_t len, void* user);
-
     Modem(ILineHal& line_hal, IBleHal& ble_hal, IClockHal& clock_hal, const ModemConfig& cfg = {});
-
-    // Attach optional zero-alloc callback for decoded L2 Ethernet frames from the wire.
-    void set_eth_rx_handler(EthRxFn fn, void* user = nullptr) {
-        eth_rx_fn_ = fn;
-        eth_rx_user_ = user;
-    }
-
-    // Enqueue one L2 Ethernet frame for fragmented transmission over the DSL link.
-    bool enqueue_eth_tx(const uint8_t* frame, size_t len);
-    bool eth_tx_busy() const { return mac_.eth_tx_busy(); }
 
     // Handle an incoming write to host TX from the host bridge.
     void on_ble_tx_write(const uint8_t* data, size_t len);
@@ -58,11 +46,6 @@ public:
     uint32_t voice_tx_frames_total() const { return mac_.voice_tx_frames_total(); }
     uint32_t voice_rx_frames_total() const { return mac_.voice_rx_frames_total(); }
     uint32_t voice_drops_total() const { return mac_.voice_drops_total(); }
-    uint32_t eth_tx_frames_total() const { return mac_.eth_tx_frames_total(); }
-    uint32_t eth_rx_frames_total() const { return mac_.eth_rx_frames_total(); }
-    uint32_t eth_tx_bytes_total() const { return mac_.eth_tx_bytes_total(); }
-    uint32_t eth_rx_bytes_total() const { return mac_.eth_rx_bytes_total(); }
-    uint32_t eth_drops_total() const { return mac_.eth_drops_total(); }
     void set_config(const ModemConfig& cfg);
     void retrain();
 
@@ -74,15 +57,16 @@ private:
     ILineHal& line_hal_;
     IBleHal& ble_hal_;
     IClockHal& clock_hal_;
-    EthRxFn eth_rx_fn_ = nullptr;
-    void* eth_rx_user_ = nullptr;
     MacTdd mac_;
     DcBlocker dc_blocker_;
     StatsSnapshot stats_;
 
-    std::array<uint16_t, kMaxBurstSamples> rx_adc_buf_ = {};
-    std::array<int16_t, kMaxBurstSamples> rx_q12_buf_ = {};
-    std::array<uint8_t, PhyDigital::kMaxWireBytes + 16> rx_dig_buf_ = {};
+    union RxBuffer {
+        uint16_t adc[kMaxBurstSamples];
+        int16_t q12[kMaxBurstSamples];
+        uint8_t dig[PhyDigital::kMaxWireBytes + 16];
+    };
+    RxBuffer rx_buf_ = {};
     PhyWorkspace phy_ws_{};
     uint8_t host_pkt_buf_[256] = {};
     uint64_t last_tx_us_ = 0;

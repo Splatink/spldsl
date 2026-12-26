@@ -19,11 +19,10 @@
 #define CFG_TUD_ENDPOINT0_SIZE  (64)
 #endif
 
-// Composite USB device:
+// USB device:
 // - CDC 0 (ACM): "SPLDSL CLI" (Cisco IOS-like serial console)
-// - CDC-NCM:     "SPLDSL Ethernet" (L2 Ethernet bridge over copper DSL)
 #define CFG_TUD_CDC             (1)
-#define CFG_TUD_NCM             (1)
+#define CFG_TUD_NCM             (0)
 #define CFG_TUD_ECM_RNDIS       (0)
 #define CFG_TUD_VENDOR          (0)
 
@@ -36,12 +35,5 @@
 #ifndef CFG_TUD_CDC_EP_BUFSIZE
 #define CFG_TUD_CDC_EP_BUFSIZE  (64)
 #endif
-
-// CDC-NCM Ethernet buffers (single NTB per direction to keep RP2040 SRAM lean).
-#define CFG_TUD_NET_MTU             (1514)
-#define CFG_TUD_NCM_IN_NTB_MAX_SIZE (2048)
-#define CFG_TUD_NCM_OUT_NTB_MAX_SIZE (2048)
-#define CFG_TUD_NCM_IN_NTB_N        (1)
-#define CFG_TUD_NCM_OUT_NTB_N       (1)
 
 #endif

@@ -61,7 +61,6 @@ struct PhyWorkspace {
         } tx;
         struct {
             int8_t soft_llrs[kMaxSoftLlrs];
-            int8_t fec_deint[kMaxCodedBits];
             uint16_t fec_traceback[kMaxFecSteps];
             uint8_t decoded[kMaxFrameWithCrc];
         } rx;

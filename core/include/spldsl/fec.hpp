@@ -34,13 +34,12 @@ constexpr size_t fec_trellis_steps(size_t num_bytes) {
 std::vector<uint8_t> fec_decode_bits(const uint8_t* coded_bits, size_t num_coded_bits,
                                      size_t expected_bytes, uint32_t* out_corrected_bits = nullptr);
 
-// Zero-allocation Viterbi soft-decision decoder + de-interleaver (Rate-1/2, 2/3, 3/4, 5/6).
+// Zero-allocation Viterbi soft-decision decoder with fused de-interleaver + depuncturer
+// (Rate-1/2, 2/3, 3/4, 5/6).
 // `soft_bits` contains signed LLRs in [-127 .. +127] (positive = bit 1, negative = bit 0).
-// `scratch_deint` must hold at least 2 * fec_trellis_steps(expected_bytes) bytes;
 // `scratch_traceback` must hold at least fec_trellis_steps(expected_bytes) uint16_t entries.
 size_t fec_decode_soft_into(const int8_t* soft_bits, size_t num_coded_bits,
                             size_t expected_bytes, uint8_t* out, size_t max_out,
-                            int8_t* scratch_deint, size_t scratch_deint_cap,
                             uint16_t* scratch_traceback, size_t scratch_traceback_cap,
                             uint32_t* out_corrected_bits = nullptr,
                             FecRate rate = FecRate::R1_2);

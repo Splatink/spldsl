@@ -1223,7 +1223,6 @@ DmtRxView PhyDmt::demodulate_q12(const int16_t* samples_q12, size_t count,
     const size_t dec_len = fec_decode_soft_into(
         soft_llrs, total_coded_bits, total_frame_bytes,
         decoded, PhyWorkspace::kMaxFrameWithCrc,
-        ws.rx.fec_deint, PhyWorkspace::kMaxCodedBits,
         ws.rx.fec_traceback, PhyWorkspace::kMaxFecSteps,
         &fec_corr, fec_rate);
     if (dec_len != total_frame_bytes) return res;

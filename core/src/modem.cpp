@@ -36,11 +36,6 @@ void Modem::reset_line() {
     next_master_tx_us_ = 0;
 }
 
-bool Modem::enqueue_eth_tx(const uint8_t* frame, size_t len) {
-    if (mac_.link_state() != LinkState::Showtime) return false;
-    return mac_.enqueue_eth(frame, len);
-}
-
 void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     auto type = static_cast<BleMsgType>(data[0]);
@@ -228,7 +223,7 @@ size_t Modem::transmit_burst() {
 
 bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     if (!adc_samples || count < PhyDmt::kPreambleSamples + 2 * kDmtSymLen) return false;
-    if (count > rx_q12_buf_.size()) count = rx_q12_buf_.size();
+    if (count > kMaxBurstSamples) count = kMaxBurstSamples;
 
     uint64_t now_us = clock_hal_.now_us();
     const bool stats_due = (now_us - last_waveform_us_) >= mac_.config().stats_interval_us || stats_.signal_vpp_mv == 0.0f;
@@ -255,11 +250,7 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
         return false;
     }
 
-    // 2. Pure-integer DC-block directly into Q12 [-4095..+4095] (zero soft-float on RP2040!).
-    float dc_mv = 1650.0f;
-    dc_blocker_.process_block_q12(adc_samples, rx_q12_buf_.data(), count, dc_mv);
-
-    // 3. Heavy waveform metrics, scope & spectrum only when 4 Hz BLE stats are due.
+    // 2. Capture raw ADC waveform metrics & scope BEFORE in-place ADC-to-Q12 conversion.
     if (stats_due) {
         last_waveform_us_ = now_us;
         LineMetrics lm = analyze_line_waveform(adc_samples, count);
@@ -274,11 +265,19 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
             int32_t centered = ((static_cast<int32_t>(adc_samples[idx]) - 2048) * 127) >> 11;
             stats_.scope[i] = static_cast<int8_t>(std::clamp<int32_t>(centered, -127, 127));
         }
+    }
+
+    // 3. Pure-integer DC-block directly into Q12 [-4095..+4095] (in-place when aliasing rx_buf_.adc).
+    float dc_mv = 1650.0f;
+    dc_blocker_.process_block_q12(adc_samples, rx_buf_.q12, count, dc_mv);
+
+    // 4. Spectrum update from Q12 samples when stats are due.
+    if (stats_due) {
         float spec_win[64];
         size_t start = (count > 64) ? (count / 3) : 0;
         if (start + 64 > count) start = (count >= 64) ? (count - 64) : 0;
         for (size_t i = 0; i < 64; ++i) {
-            spec_win[i] = (start + i < count) ? (static_cast<float>(rx_q12_buf_[start + i]) * (1.0f / 2048.0f)) : 0.0f;
+            spec_win[i] = (start + i < count) ? (static_cast<float>(rx_buf_.q12[start + i]) * (1.0f / 2048.0f)) : 0.0f;
         }
         compute_spectrum_32(spec_win, 64, stats_.spectrum);
     }
@@ -302,7 +301,7 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     const float* snr_tone_ptr = nullptr;
 
     auto try_dmt = [&]() {
-        DmtRxView res = PhyDmt::demodulate_q12(rx_q12_buf_.data(), count,
+        DmtRxView res = PhyDmt::demodulate_q12(rx_buf_.q12, count,
                                                mac_.rx_bits_per_tone(), phy_ws_,
                                                line_hal_.max_sync_offset());
         if (res.valid) {
@@ -325,7 +324,7 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     };
 
     auto try_css = [&]() {
-        CssRxView res = PhyCss::demodulate_q12(rx_q12_buf_.data(), count,
+        CssRxView res = PhyCss::demodulate_q12(rx_buf_.q12, count,
                                                phy_ws_, line_hal_.max_sync_offset());
         if (res.valid) {
             rx_valid = true;
@@ -388,9 +387,6 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
         [this](uint8_t mode, uint8_t seq, const uint8_t* vdata, size_t vlen) {
             size_t n = make_ble_voice_packet(mode, seq, vdata, vlen, host_pkt_buf_, sizeof(host_pkt_buf_));
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
-        },
-        [this](const uint8_t* eth_frame, size_t eth_len) {
-            if (eth_rx_fn_) eth_rx_fn_(eth_frame, eth_len, eth_rx_user_);
         });
 
     stats_.snr_db = rx_snr_db;
@@ -456,9 +452,6 @@ bool Modem::process_rx_digital(const uint8_t* wire_bytes, size_t count) {
         [this](uint8_t mode, uint8_t seq, const uint8_t* vdata, size_t vlen) {
             size_t n = make_ble_voice_packet(mode, seq, vdata, vlen, host_pkt_buf_, sizeof(host_pkt_buf_));
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
-        },
-        [this](const uint8_t* eth_frame, size_t eth_len) {
-            if (eth_rx_fn_) eth_rx_fn_(eth_frame, eth_len, eth_rx_user_);
         });
 
     sync_stats_from_mac();
@@ -496,9 +489,9 @@ void Modem::tick() {
 
     bool rx_ok = false;
     if (want_digital) {
-        size_t dn = line_hal_.receive_digital(rx_dig_buf_.data(), rx_dig_buf_.size());
+        size_t dn = line_hal_.receive_digital(rx_buf_.dig, sizeof(rx_buf_.dig));
         if (dn > 0) {
-            rx_ok = process_rx_digital(rx_dig_buf_.data(), dn);
+            rx_ok = process_rx_digital(rx_buf_.dig, dn);
             if (rx_ok && !is_master) {
                 slave_probe_digital_ = true;
                 slave_probe_switch_us_ = now_us;
@@ -506,9 +499,9 @@ void Modem::tick() {
         }
     } else {
         // Drain any new ADC samples.
-        size_t n = line_hal_.receive_adc(rx_adc_buf_.data(), rx_adc_buf_.size());
+        size_t n = line_hal_.receive_adc(rx_buf_.adc, kMaxBurstSamples);
         if (n >= PhyDmt::kPreambleSamples + 2 * kDmtSymLen) {
-            rx_ok = process_rx_adc(rx_adc_buf_.data(), n);
+            rx_ok = process_rx_adc(rx_buf_.adc, n);
             if (rx_ok && !is_master) {
                 slave_probe_digital_ = false;
                 slave_probe_switch_us_ = now_us;

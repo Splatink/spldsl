@@ -21,7 +21,7 @@ SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`
   - Driven via hardware PWM (slice 7A) on Core 0. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE 425 Hz cadence (`1.0 s ON / 4.0 s OFF`).
 
 ## Dual-Core & DMT/OFDM Architecture
-- **Core 0**: Single-threaded TinyUSB composite device exposing **CDC-ACM 0** (`"SPLDSL CLI"`, Cisco IOS-like serial console) and **CDC-NCM** (`"SPLDSL Ethernet"`, standard L2 USB Ethernet adapter with MS OS 2.0 `WINNCM` auto-binding on Windows), minimal built-in RFC 2131 DHCPv4 server, and `GPIO15` status LED.
+- **Core 0**: Single-threaded TinyUSB device exposing **CDC-ACM 0** (`"SPLDSL CLI"`, Cisco IOS-like serial console) and `GPIO15` status LED.
 - **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 differential Sigma-Delta TX, 500 kS/s round-robin (250 kS/s/wire) differential ADC DMA RX (`48 MHz / 96`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
 - **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
 - **SPLDSL Handshake & Master-Selected PHYs**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, Master-authoritative line profile & per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged. There is **no automatic PHY picking or fallback**: the default PHY is **DMT**, and the **Master** can explicitly select **Chirp Spread Spectrum (`CSS-SF4`)** (for extreme low-SNR / high-RC lines, `7.8 kbps` raw) or **Direct PIO Digital** (`3.125 Mbps` 8N1 complementary differential UART-framed bytes over `pio1`, driving `GPIO26`/`GPIO27` directly at `2 mA` on the line side of the `10 kΩ` DAC resistors to bypass the RC filter and RP2350-E9 for ultra-fast speeds over a clean link) via `dsl phy <dmt|css|digital>`. The Slave automatically detects and locks onto whichever PHY the Master dials with.
@@ -55,12 +55,11 @@ A typical session on the Master looks like this. The Slave uses the same command
 ```text
 SPLDSL-RP2350-A>enable
 SPLDSL-RP2350-A#term len 0
-SPLDSL-RP2350-A#sh ip int br
+SPLDSL-RP2350-A#sh int br
 SPLDSL-RP2350-A#conf t
 Enter configuration commands, one per line.  End with CNTL/Z.
 SPLDSL-RP2350-A(config)#int d0
 SPLDSL-RP2350-A(config-if)#do sh run int d0
-SPLDSL-RP2350-A(config-if)#int e0
 SPLDSL-RP2350-A(config-if)#end
 SPLDSL-RP2350-A#sh run | include ^interface
 SPLDSL-RP2350-A#test dsl ping 4
@@ -68,17 +67,12 @@ SPLDSL-RP2350-A#test dsl ping 4
 
 - **Editing and help**. Use `sh?` for matching keywords, `show ?` for continuations, Tab for completion and arrows or Ctrl-P/N for history. Inspect the session with `show history`, `show terminal` and `show privilege`. Use `exit` to go up one configuration level, or `end` / Ctrl-Z to return to privileged EXEC. Paste the configuration body from the first `!` through `end` under `configure terminal`.
 - **Display**. The default length is 24 lines. At `--More--`, Space advances a page, Enter advances one line and `q` quits. Use `terminal length 0` for automation. A single `show` pipe supports `include`, `exclude` and `begin` with case-sensitive literal text and optional `^` and `$` anchors. Full IOS regular expressions are outside this subset. Use `terminal [no] monitor` for asynchronous notifications.
-- **Diagnostics**. Try `show interfaces [DSL0|Ethernet0] [brief|counters]`, `show dsl tones [brief]`, `show dsl scope [16|32|64]`, `show dsl spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]` and `show version [brief]`. Use `clear counters` to reset relative counters after confirmation. `clear logging` asks before clearing the log buffer. `clear dsl` retrains the link.
-- **SPLDSL extensions**. `test dsl ping [1-20]` checks ARQ acknowledgements from the opposite modem. The default is five probes. Run ICMP ping from the attached computer. The Ethernet0 address is leased to that computer. `send <text>` sends up to 64 bytes to the peer.
-- **Configuration**. Inspect `show running-config [brief]`, `show running-config interface Ethernet0` and `show startup-config [brief]`. `copy running-config startup-config` asks for the destination filename. Enter accepts the default. `reload` offers to save modified settings before confirmation. `erase startup-config` requires confirmation. Ctrl-C cancels a dialog.
-  - **Flash persistence**: `write memory` saves `running-config` (hostname, DSL profile, Ethernet and DHCP settings) to the last 4 KB flash sector (CRC-32 verified and loaded automatically at boot); `show startup-config` inspects it and `erase startup-config` clears it.
+- **Diagnostics**. Try `show interfaces [DSL0] [brief|counters]`, `show dsl tones [brief]`, `show dsl scope [16|32|64]`, `show dsl spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]` and `show version [brief]`. Use `clear counters` to reset relative counters after confirmation. `clear logging` asks before clearing the log buffer. `clear dsl` retrains the link.
+- **SPLDSL extensions**. `test dsl ping [1-20]` checks ARQ acknowledgements from the opposite modem. The default is five probes. `send <text>` sends up to 64 bytes to the peer.
+- **Configuration**. Inspect `show running-config [brief]`, `show running-config interface DSL0` and `show startup-config [brief]`. `copy running-config startup-config` asks for the destination filename. Enter accepts the default. `reload` offers to save modified settings before confirmation. `erase startup-config` requires confirmation. Ctrl-C cancels a dialog.
+  - **Flash persistence**: `write memory` saves `running-config` (hostname and DSL profile) to the last 4 KB flash sector (CRC-32 verified and loaded automatically at boot); `show startup-config` inspects it and `erase startup-config` clears it.
   - **Diagnostic `test` suite**: `test bandwidth [start|stop]` (12 s bidirectional wire bandwidth test), `test line` (differential copper-line electrical/SNR qualification check), `test retrain` (timed DMT channel-sounding retrain verification), and `test tones` (per-tone SNR margin & active-carrier check).
   - **Dialing (OTE Ring)**: On the Slave in Showtime, `dial` sends an ARQ ring over the copper line to ring the Master's `GPIO14` piezo with the Greek OTE ring cadence.
-  - **USB Ethernet IP & DHCP configuration (Cisco IOS)**:
-    - Under `interface Ethernet0` (`int e0` / `int eth0`): `ip address <a.b.c.d> <mask>` (or `<a.b.c.d>/<1-30>`), `no ip address`, `shutdown` / `no shutdown`, and `default`.
-    - In global config `(config)#`: `ip default-gateway <a.b.c.d>` / `no ip default-gateway` (DHCP Option 3) and `service dhcp` / `no service dhcp`.
-    - Inspection & persistence: `show ip interface brief` (`sh ip int br`), `show ip dhcp binding`, `show interfaces Ethernet0`, `copy running-config startup-config` (or `write memory`), and `reload`.
-    - Defaults are `10.77.0.1 255.255.255.0` (Master) and `10.77.0.2 255.255.255.0` (Slave) with `service dhcp` enabled.
   - **SPLDSL live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
   - **Live `interface dsl 0` line configuration**: `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl sra` / `no dsl sra`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, `default`, and Master-authoritative line profile settings (`dsl phy <dmt|css|digital>` — default `dmt`, no auto-picking; `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>` — rejected on Slave so only real effective settings are accepted).
 
@@ -88,16 +82,9 @@ Line attenuation compares the received power shared by both preamble copies with
 
 The original 214-byte telemetry packet is still readable. New firmware appends 16 bytes for attenuation, preamble noise and TX and demodulation times. The desktop diagnostic `build/sim/pdm_sweep` runs the firmware pulse generator through a one-pole 10 kΩ RC model, then sweeps ADC sampling phase and clock offset without adding cable noise. Capacitance is the total at the shared node. This model omits ADC aperture and nonlinearity, GPIO jitter and supply noise.
 
-## USB Ethernet Adapter (CDC-NCM)
-
-Each Pico enumerates as a composite **CDC-ACM + CDC-NCM** USB device (no host companion app required):
-- **CDC 0 (`"SPLDSL CLI"`)**: Cisco IOS-like serial console (`screen`/`picocom` stays usable while Ethernet traffic flows).
-- **CDC-NCM (`"SPLDSL Ethernet"`)**: Standard L2 Ethernet interface (1500-byte MTU / 1514-byte Ethernet II frames) bridged over the copper DSL link (`MacFrameType::EthData` with fragmentation and stop-and-wait ARQ). Any IP traffic (ping, SSH, HTTP, TCP/UDP, custom apps) works directly over the OS network interface.
-- **Built-in DHCPv4 Server**: Each Pico assigns its configured IPv4 address (default `10.77.0.1/24` on Master, `10.77.0.2/24` on Slave) and netmask/gateway to the attached computer, while filtering remote DHCP server replies (`UDP 67 → 68`) so both ends remain independently configured. Disable with `no service dhcp` in global configuration mode to use static host IPs or bridge DHCP across the wire.
-
 ## Tests
 
-From the repository root, run the native C++ test suites (`test_phy_tiers`, `test_e2e_modem`, `test_mac`, `test_sigma_delta`, `test_serial_console`, `test_usb_net`):
+From the repository root, run the native C++ test suites (`test_phy_tiers`, `test_e2e_modem`, `test_mac`, `test_sigma_delta`, `test_serial_console`):
 
 ```bash
 cmake -S . -B build

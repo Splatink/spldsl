@@ -49,7 +49,6 @@ add_executable(spldsl_pico
     src/serial_console.cpp
     src/serial_cli.cpp
     src/usb_descriptors.c
-    src/usb_net.cpp
 )
 
 pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio")

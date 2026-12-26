@@ -6,7 +6,6 @@
 #include "modem_audio.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
-#include "usb_net.hpp"
 
 namespace spldsl {
 
@@ -16,15 +15,6 @@ struct PhyCounters {
     uint32_t tx_stalls = 0;
     uint32_t tx_dur_us = 0;
     uint32_t demod_us = 0;
-    uint32_t eth_tx_frames = 0;
-    uint32_t eth_rx_frames = 0;
-    uint32_t eth_tx_bytes = 0;
-    uint32_t eth_rx_bytes = 0;
-    uint32_t eth_drops = 0;
-    uint8_t usb_mac[6] = {};
-    bool usb_net_connected = false;
-    bool dhcp_lease_active = false;
-    uint8_t dhcp_leased_mac[6] = {};
     ModemConfig live_cfg = {};
 };
 
@@ -41,11 +31,10 @@ struct SpeedTestSample {
 class SerialConsole {
 public:
     enum class CliMode : uint8_t {
-        User,            // hostname>
-        Exec,        // hostname#
-        Config,      // hostname(config)#
-        ConfigIf,    // hostname(config-if)#  (dsl 0)
-        ConfigIfEth, // hostname(config-if)#  (ethernet 0)
+        User,     // hostname>
+        Exec,     // hostname#
+        Config,   // hostname(config)#
+        ConfigIf, // hostname(config-if)#  (dsl 0)
     };
 
     enum class MonitorView : uint8_t {
@@ -60,7 +49,6 @@ public:
     using OutputFn = void (*)(const uint8_t* data, size_t len, void* user);
     using TxPacketFn = bool (*)(const uint8_t* data, size_t len, void* user);
     using RebootFn = void (*)(void* user);
-    using NetConfigFn = void (*)(const NetConfig& cfg, void* user);
 
     SerialConsole(const char* default_node_name, NodeRole default_role,
                   OutputFn output_fn, TxPacketFn tx_fn, void* user = nullptr);
@@ -89,12 +77,6 @@ public:
         reboot_user_ = user;
     }
 
-    // Attach optional USB Ethernet / DHCP config change callback (Core 0).
-    void set_net_config_handler(NetConfigFn fn, void* user = nullptr) {
-        net_cfg_fn_ = fn;
-        net_cfg_user_ = user;
-    }
-
     // Attach optional tone output callback (e.g. GPIO14 passive piezo PWM on Master).
     void set_audio_output(ModemAudio::ToneOutputFn fn, void* user = nullptr) {
         audio_.set_output(fn, user);
@@ -118,7 +100,6 @@ public:
     bool dial_running() const { return dial_active_; }
     bool retrain_test_running() const { return retrain_test_active_; }
     const ModemConfig& dsl_config() const { return dsl_cfg_; }
-    const NetConfig& net_config() const { return net_cfg_; }
     const char* hostname() const { return hostname_; }
     bool speedtest_running() const { return st_running_; }
     size_t event_count() const { return log_count_; }
@@ -182,7 +163,6 @@ private:
     bool action_apply_config(uint64_t now_us, const char* log_reason);
     bool action_speedtest(bool start, uint64_t now_us);
     bool action_send_text(const char* text, uint64_t now_us, uint16_t* out_seq = nullptr);
-    void apply_net_config(uint64_t now_us, const char* log_reason);
 
     // CLI methods (Cisco IOS-like)
     void handle_cli_byte(uint8_t b, uint64_t now_us);
@@ -192,9 +172,8 @@ private:
     void cli_execute_line(const char* line, uint64_t now_us, size_t indent);
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, CliMode mode);
-    void cli_print_interfaces(const ModemConfig& cfg, const NetConfig& net_cfg, bool brief, int kind);
-    void cli_print_config_block(const char* host, const ModemConfig& cfg,
-                                const NetConfig& net_cfg, bool brief);
+    void cli_print_interfaces(const ModemConfig& cfg, bool brief);
+    void cli_print_config_block(const char* host, const ModemConfig& cfg, bool brief);
     void cli_execute_dial(uint64_t now_us);
     void cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us);
@@ -232,13 +211,10 @@ private:
     ConfigStoreOps store_ops_ = {};
     RebootFn reboot_fn_ = nullptr;
     void* reboot_user_ = nullptr;
-    NetConfigFn net_cfg_fn_ = nullptr;
-    void* net_cfg_user_ = nullptr;
     char default_node_name_[kMaxHostname + 1] = {};
     char hostname_[kMaxHostname + 1] = {};
     NodeRole default_role_ = NodeRole::Master;
     ModemConfig dsl_cfg_ = {};
-    NetConfig net_cfg_ = {};
 
     // Session & timing
     bool session_active_ = false;
