@@ -21,6 +21,14 @@ SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`
 - **Passive Piezo Buzzer (`GPIO14`, Pin 19, Master board)**:
   - Driven via hardware PWM (slice 7A) on Core 0. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE 425 Hz cadence (`1.0 s ON / 4.0 s OFF`).
 
+### Why the bench link uses a shared ground
+
+During receive, `PicoLineHal::set_line_high_z()` disables both TX drivers and their pulls. The SDK's `adc_gpio_init()` also disables the ADC pin pulls. The 22 pF capacitors provide no DC bias. Without a common reference, the receiver has no controlled way to keep the pair's average voltage within its local ADC range.
+
+ADC0 and ADC1 each measure voltage relative to the receiving board's ground. A steady offset cancels in the digital difference while both inputs stay in range. Clipping loses information before subtraction. For example, the native `test_common_mode_wake` models a 410-count peak-to-peak probe that falls to 305 counts near a rail, below the 400-count wake threshold. The modem can then miss a burst before DMA starts. The 2 µs stagger between DMA conversions also limits rejection of rapidly changing common-mode noise.
+
+To diagnose a failed wake, inspect both raw ADC channels and their average during the peer's chirp, before subtraction. Check for readings pinned near 0 or 4095. USB cables to the same host can already connect the grounds. For an isolated two-wire design, use an isolated line interface with local midscale bias at each receiver and verify bandwidth and signal headroom in both directions.
+
 ## Dual-Core & DMT/OFDM Architecture
 - **Core 0**: Single-threaded TinyUSB device exposing **CDC-ACM 0** (`"SPLDSL CLI"`, Cisco IOS-like serial console) and `GPIO15` status LED.
 - **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 differential Sigma-Delta TX, 500 kS/s round-robin (250 kS/s/wire) differential ADC DMA RX (`48 MHz / 96`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.

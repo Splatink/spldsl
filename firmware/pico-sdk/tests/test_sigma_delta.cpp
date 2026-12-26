@@ -24,6 +24,23 @@ static std::vector<uint32_t> render(const std::vector<int16_t>& samples, size_t 
     return words;
 }
 
+static void test_common_mode_wake() {
+    // Ideal 12-bit conversion of an alternating weak signal, ignoring ADC skew.
+    auto probe = [](int common) {
+        auto adc = [](int v) { return static_cast<uint16_t>(std::clamp(v, 0, 4095)); };
+        const auto high = adc(common + 205);
+        const auto low = adc(common - 205);
+        const int span = combine_diff_sample(high, low) - combine_diff_sample(low, high);
+        return wake_detected(span, 7 * span);
+    };
+    CHECK(probe(2048));
+    CHECK(probe(512));
+    CHECK(probe(3584));
+    // Clipping either peak reduces the span below the 400-count wake threshold.
+    CHECK(!probe(100));
+    CHECK(!probe(3995));
+}
+
 static void test_weak_css_capture() {
     // At 1/10 amplitude the full-swing wake is ~410 ADC counts p-p.
     CHECK(wake_detected(410, 3 * 410));
@@ -49,6 +66,7 @@ static void test_weak_css_capture() {
 }
 
 int main() {
+    test_common_mode_wake();
     test_weak_css_capture();
     std::vector<int16_t> samples(1024);
     for (size_t i = 0; i < samples.size(); ++i)

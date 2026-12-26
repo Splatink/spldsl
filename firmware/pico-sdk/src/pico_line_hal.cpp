@@ -15,15 +15,6 @@ namespace spldsl::pico {
 
 namespace {
 
-inline uint16_t combine_diff_sample(uint16_t raw_pos, uint16_t raw_neg) {
-    int32_t p = static_cast<int32_t>(raw_pos & 0x0FFFu);
-    int32_t n = static_cast<int32_t>(raw_neg & 0x0FFFu);
-    int32_t v = 2048 + ((p - n) >> 1);
-    if (v < 0) v = 0;
-    else if (v > 4095) v = 4095;
-    return static_cast<uint16_t>(v);
-}
-
 // RP2040-E11 ADC nonlinearity compensation (DNL spikes of ~8 LSB at codes 512, 1536, 2560, 3584).
 // Re-centers the 4-step INL staircase symmetrically around midscale (2048); compiled out on RP2350.
 inline int32_t correct_adc_e11(uint16_t raw) {
