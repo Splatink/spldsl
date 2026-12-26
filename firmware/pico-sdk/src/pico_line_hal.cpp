@@ -26,6 +26,29 @@ inline uint16_t combine_diff_sample(uint16_t raw_pos, uint16_t raw_neg) {
     return static_cast<uint16_t>(v);
 }
 
+// 2nd-order Thiran all-pass half-sample delay (d = 1.5 samples, a = [1, 2/5, -1/35])
+// on ADC0 (RX+) paired with an exact 2-sample delay on ADC1 (RX-).
+// Compensates the 2 us round-robin ADC stagger at 500 kS/s (250 kS/s per wire):
+// restores +1.3..1.6 dB differential gain at 94-113 kHz and boosts CMR by 25-95 dB.
+template <typename StateT>
+inline uint16_t combine_diff_skew(uint16_t raw_pos, uint16_t raw_neg, StateT& st) {
+    constexpr int32_t kA1Q16 = 26214;  //  2/5  * 65536
+    constexpr int32_t kA2Q16 = -1872;  // -1/35 * 65536
+    const int32_t xp = static_cast<int32_t>(raw_pos & 0x0FFFu) - 2048;
+    const int32_t xn = static_cast<int32_t>(raw_neg & 0x0FFFu) - 2048;
+    int32_t yp = ((kA2Q16 * xp + kA1Q16 * st.xp1 - kA1Q16 * st.yp1 - kA2Q16 * st.yp2 + 32768) >> 16) + st.xp2;
+    if (yp < -4096) yp = -4096;
+    else if (yp > 4096) yp = 4096;
+    const int32_t yn = st.xn2;
+    st.xp2 = st.xp1; st.xp1 = xp;
+    st.yp2 = st.yp1; st.yp1 = yp;
+    st.xn2 = st.xn1; st.xn1 = xn;
+    int32_t v = 2048 + ((yp - yn) >> 1);
+    if (v < 0) v = 0;
+    else if (v > 4095) v = 4095;
+    return static_cast<uint16_t>(v);
+}
+
 } // namespace
 
 uint64_t PicoClockHal::now_us() const {
@@ -120,6 +143,8 @@ void PicoLineHal::start_adc_dma() {
     dma_active_ = true;
     last_checked_written_ = 0;
     quiet_chunks_ = 0;
+    stream_skew_ = {};
+    stream_skew_pos_ = 0;
     adc_run(true);
 }
 
@@ -409,8 +434,9 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
                     adc_set_round_robin(0);
                     dma_active_ = false;
                     size_t n = (max_count < written) ? max_count : written;
+                    DiffSkewState sk = {};
                     for (size_t i = 0; i < n; ++i) {
-                        out_adc[i] = combine_diff_sample(dma_buf_[i * 2], dma_buf_[i * 2 + 1]);
+                        out_adc[i] = combine_diff_skew(dma_buf_[i * 2], dma_buf_[i * 2 + 1], sk);
                     }
                     return n;
                 }
@@ -421,8 +447,9 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
         adc_run(false);
         adc_set_round_robin(0);
         size_t n = (max_count < rx_window_samples_) ? max_count : rx_window_samples_;
+        DiffSkewState sk = {};
         for (size_t i = 0; i < n; ++i) {
-            out_adc[i] = combine_diff_sample(dma_buf_[i * 2], dma_buf_[i * 2 + 1]);
+            out_adc[i] = combine_diff_skew(dma_buf_[i * 2], dma_buf_[i * 2 + 1], sk);
         }
         return n;
     }
@@ -473,9 +500,18 @@ size_t PicoLineHal::read_rx_samples(size_t offset, uint16_t* dst, size_t count) 
     const size_t avail = rx_available_samples();
     if (offset >= avail) return 0;
     const size_t n = (count < avail - offset) ? count : (avail - offset);
-    for (size_t i = 0; i < n; ++i) {
-        const size_t idx = (offset + i) * 2;
-        dst[i] = combine_diff_sample(dma_buf_[idx], dma_buf_[idx + 1]);
+    if (offset == stream_skew_pos_) {
+        for (size_t i = 0; i < n; ++i) {
+            const size_t idx = (offset + i) * 2;
+            dst[i] = combine_diff_skew(dma_buf_[idx], dma_buf_[idx + 1], stream_skew_);
+        }
+        stream_skew_pos_ = offset + n;
+    } else {
+        DiffSkewState tmp = {};
+        for (size_t i = 0; i < n; ++i) {
+            const size_t idx = (offset + i) * 2;
+            dst[i] = combine_diff_skew(dma_buf_[idx], dma_buf_[idx + 1], tmp);
+        }
     }
     return n;
 }

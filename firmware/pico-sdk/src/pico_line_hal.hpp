@@ -75,6 +75,14 @@ private:
     uint32_t tx_stalls_ = 0;
     uint32_t adc_overs_ = 0;
 
+    struct DiffSkewState {
+        int32_t xp1 = 0, xp2 = 0;
+        int32_t yp1 = 0, yp2 = 0;
+        int32_t xn1 = 0, xn2 = 0;
+    };
+    mutable DiffSkewState stream_skew_ = {};
+    mutable size_t stream_skew_pos_ = 0;
+
     static constexpr size_t kTxChunkWords = 1024; // 128 baseband samples (8 diff words/sample) = 0.512 ms per chunk
     uint32_t tx_pdm_buf_[2][kTxChunkWords] = {};
 
