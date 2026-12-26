@@ -19,7 +19,7 @@ SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`
   - **Training**: fast blink (5 Hz)
   - **Showtime**: solid on
 - **Passive Piezo Buzzer (`GPIO14`, Pin 19, Master board)**:
-  - Driven via hardware PWM (slice 7A) on Core 0. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE 425 Hz cadence (`1.0 s ON / 4.0 s OFF`).
+  - Driven as a 50% duty-cycle PWM square wave (slice 7A, 1 MHz tick) on Core 0 — a square wave is louder on the passive piezo than a shaped sine. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE 425 Hz cadence (`1.0 s ON / 4.0 s OFF`).
 
 ### Why the bench link uses a shared ground
 
