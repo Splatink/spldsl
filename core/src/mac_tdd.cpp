@@ -1,6 +1,5 @@
 #include "spldsl/mac_tdd.hpp"
 #include "spldsl/phy_css.hpp"
-#include "spldsl/phy_digital.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -273,9 +272,6 @@ bool MacTdd::propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency)
 }
 
 VoiceCodec MacTdd::select_auto_voice_codec(uint64_t now_us, bool crc_stress) const {
-    if (phy_mode_ == PhyMode::Digital) {
-        return VoiceCodec::Opus48;
-    }
     if (phy_mode_ == PhyMode::Css) {
         return VoiceCodec::Codec2_450;
     }
@@ -346,11 +342,7 @@ bool MacTdd::update_active_voice_codec(uint64_t now_us, bool crc_stress) {
 
     VoiceCodec target = VoiceCodec::None;
     if (cfg_.role == NodeRole::Slave) {
-        if (phy_mode_ == PhyMode::Digital) {
-            target = (peer_voice_policy_ == VoiceCodecPolicy::Auto)
-                         ? VoiceCodec::Opus48
-                         : static_cast<VoiceCodec>(peer_voice_policy_);
-        } else if (phy_mode_ == PhyMode::Css) {
+        if (phy_mode_ == PhyMode::Css) {
             target = (peer_voice_policy_ == VoiceCodecPolicy::Auto)
                          ? VoiceCodec::Codec2_450
                          : static_cast<VoiceCodec>(peer_voice_policy_);
@@ -599,19 +591,15 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
         // Reserve room for the wake chirp, trigger offset and quiet tail. Compute
         // one budget for all three streams, including their subheaders.
         size_t max_payload = kMacHeaderBytes;
-        if (phy_mode_ == PhyMode::Digital) {
-            max_payload = std::min(frame_cap, PhyDigital::kMaxPayloadBytes);
-        } else {
-            size_t hi = is_css ? std::min(frame_cap, PhyCss::kMaxPayloadBytes) : frame_cap;
-            while (max_payload < hi) {
-                size_t mid = (max_payload + hi + 1) / 2;
-                size_t est = is_css ? PhyCss::estimate_burst_samples(mid)
-                                    : PhyDmt::estimate_burst_samples(mid, tx_bits_, true);
-                if (est > 0 && est <= kMaxBurstSamples - 400)
-                    max_payload = mid;
-                else
-                    hi = mid - 1;
-            }
+        size_t hi = is_css ? std::min(frame_cap, PhyCss::kMaxPayloadBytes) : frame_cap;
+        while (max_payload < hi) {
+            size_t mid = (max_payload + hi + 1) / 2;
+            size_t est = is_css ? PhyCss::estimate_burst_samples(mid)
+                                : PhyDmt::estimate_burst_samples(mid, tx_bits_, true);
+            if (est > 0 && est <= kMaxBurstSamples - 400)
+                max_payload = mid;
+            else
+                hi = mid - 1;
         }
         size_t voice_limit = max_payload;
         if (!text_queue_.empty()) {
@@ -806,8 +794,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     const bool is_master = (cfg_.role != NodeRole::Slave);
     const bool is_dmt = (phy_mode_ == PhyMode::Dmt);
     const bool is_css = (phy_mode_ == PhyMode::Css);
-    const uint8_t max_train_steps = is_dmt ? kTrainingSteps
-                                           : (is_css ? kCssTrainingSteps : kDigitalTrainingSteps);
+    const uint8_t max_train_steps = is_dmt ? kTrainingSteps : kCssTrainingSteps;
 
     // Validate framing before mutating state.
     if (ftype == MacFrameType::Dial || ftype == MacFrameType::DialAck) {

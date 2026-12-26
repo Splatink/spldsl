@@ -7,11 +7,9 @@
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
 #include "hardware/sync.h"
-#include "digital_line.pio.h"
 #include "line_tx.pio.h"
 #include "pico/stdlib.h"
 #include "spldsl/config.hpp"
-#include "spldsl/phy_digital.hpp"
 
 namespace spldsl::pico {
 
@@ -83,30 +81,6 @@ bool PicoLineHal::init() {
     sm_config_set_clkdiv(&c, div);
     pio_sm_init(pio_, sm_, pio_offset_, &c);
 
-    // Direct PIO digital UART-framed TX/RX state machines (8x oversampled @ 3.125 Mbps on GPIO26/27).
-    dig_tx_offset_ = pio_add_program(pio_, &digital_tx_program);
-    dig_tx_sm_ = pio_claim_unused_sm(pio_, true);
-    dig_rx_offset_ = pio_add_program(pio_, &digital_rx_program);
-    dig_rx_sm_ = pio_claim_unused_sm(pio_, true);
-
-    const float dig_div = static_cast<float>(clock_get_hz(clk_sys)) /
-                          static_cast<float>(PhyDigital::kBaudRate * 8u);
-
-    pio_sm_config tx_c = digital_tx_program_get_default_config(dig_tx_offset_);
-    sm_config_set_out_pins(&tx_c, rx_pos_gpio_, 2);
-    sm_config_set_out_shift(&tx_c, true, false, 32);
-    sm_config_set_fifo_join(&tx_c, PIO_FIFO_JOIN_TX);
-    sm_config_set_clkdiv(&tx_c, dig_div);
-    pio_sm_init(pio_, dig_tx_sm_, dig_tx_offset_, &tx_c);
-
-    pio_sm_config rx_c = digital_rx_program_get_default_config(dig_rx_offset_);
-    sm_config_set_in_pins(&rx_c, rx_pos_gpio_);
-    sm_config_set_jmp_pin(&rx_c, rx_pos_gpio_);
-    sm_config_set_in_shift(&rx_c, true, false, 32);
-    sm_config_set_fifo_join(&rx_c, PIO_FIFO_JOIN_RX);
-    sm_config_set_clkdiv(&rx_c, dig_div);
-    pio_sm_init(pio_, dig_rx_sm_, dig_rx_offset_, &rx_c);
-
     // Initialize ADC0 (GPIO26, RX+) and ADC1 (GPIO27, RX-) @ 500.000 kS/s round-robin = 250.000 kS/s per wire (0 ppm).
     adc_init();
     adc_gpio_init(rx_pos_gpio_);
@@ -148,33 +122,8 @@ void PicoLineHal::start_adc_dma() {
     adc_run(true);
 }
 
-void PicoLineHal::set_digital_mode(bool enabled) {
-    if (enabled == digital_mode_) return;
-    if (dma_active_) {
-        dma_channel_abort(dma_chan_);
-        dma_active_ = false;
-    }
-    adc_run(false);
-    adc_set_round_robin(0);
-    pio_sm_set_enabled(pio_, dig_rx_sm_, false);
-    pio_sm_set_enabled(pio_, dig_tx_sm_, false);
-    dig_rx_last_count_ = 0;
-    dig_rx_last_change_us_ = 0;
-    digital_mode_ = enabled;
-    set_line_high_z();
-}
-
-void PicoLineHal::on_digital_sync_fail() {
-    dig_rx_inverted_ = !dig_rx_inverted_;
-    if (digital_mode_) {
-        gpio_set_inover(rx_pos_gpio_, dig_rx_inverted_ ? GPIO_OVERRIDE_INVERT : GPIO_OVERRIDE_NORMAL);
-    }
-}
-
 void PicoLineHal::set_line_high_z() {
     pio_sm_set_enabled(pio_, sm_, false);
-    pio_sm_set_enabled(pio_, dig_tx_sm_, false);
-    pio_sm_set_enabled(pio_, dig_rx_sm_, false);
     if (dma_active_) {
         // Safe per-channel abort BEFORE stopping ADC (avoids RP2040 DREQ abort stall; never write al1_ctrl = 0!).
         dma_channel_abort(dma_chan_);
@@ -182,8 +131,6 @@ void PicoLineHal::set_line_high_z() {
     }
     adc_run(false);
     adc_set_round_robin(0);
-    dig_rx_last_count_ = 0;
-    dig_rx_last_change_us_ = 0;
 
     // Switch both TX pins (GPIO20 TX+, GPIO21 TX-) to true High-Z so the differential pair is unloaded during RX.
     for (uint pin : {tx_pos_gpio_, tx_neg_gpio_}) {
@@ -193,26 +140,12 @@ void PicoLineHal::set_line_high_z() {
         gpio_set_input_enabled(pin, false);
     }
 
-    if (digital_mode_) {
-        // Direct PIO digital mode: RX+ (GPIO26) is digital input (no pulls), RX- (GPIO27) High-Z.
-        gpio_init(rx_pos_gpio_);
-        gpio_set_dir(rx_pos_gpio_, GPIO_IN);
-        gpio_disable_pulls(rx_pos_gpio_);
-        gpio_set_input_enabled(rx_pos_gpio_, true);
-        gpio_set_inover(rx_pos_gpio_, dig_rx_inverted_ ? GPIO_OVERRIDE_INVERT : GPIO_OVERRIDE_NORMAL);
-
-        gpio_init(rx_neg_gpio_);
-        gpio_set_dir(rx_neg_gpio_, GPIO_IN);
-        gpio_disable_pulls(rx_neg_gpio_);
-        gpio_set_input_enabled(rx_neg_gpio_, false);
-    } else {
-        // Analog DMT/CSS mode: keep RX pins as ADC0/ADC1 (IE=0).
-        gpio_set_inover(rx_pos_gpio_, GPIO_OVERRIDE_NORMAL);
-        adc_gpio_init(rx_pos_gpio_);
-        adc_gpio_init(rx_neg_gpio_);
-        adc_select_input(adc_pos_input_);
-        adc_fifo_drain();
-    }
+    // Analog DMT/CSS mode: keep RX pins as ADC0/ADC1 (IE=0).
+    gpio_set_inover(rx_pos_gpio_, GPIO_OVERRIDE_NORMAL);
+    adc_gpio_init(rx_pos_gpio_);
+    adc_gpio_init(rx_neg_gpio_);
+    adc_select_input(adc_pos_input_);
+    adc_fifo_drain();
 }
 
 static bool __not_in_flash_func(stream_sigma_delta_tx_dma)(PIO pio, uint sm, int tx_dma_chan,
@@ -395,7 +328,7 @@ bool PicoLineHal::transmit_analog_stream(size_t total_samples, TxSampleProducer 
 }
 
 size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
-    if (digital_mode_ || !out_adc || max_count == 0) return 0;
+    if (!out_adc || max_count == 0) return 0;
 
     if (dma_active_) {
         // Only count overflows while DMA is still consuming samples. After
@@ -489,14 +422,14 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
 }
 
 size_t PicoLineHal::rx_available_samples() const {
-    if (digital_mode_ || !dma_active_) return 0;
+    if (!dma_active_) return 0;
     const size_t total_raw = rx_window_samples_ * 2;
     const size_t remaining_raw = dma_hw->ch[dma_chan_].transfer_count;
     return (remaining_raw <= total_raw) ? ((total_raw - remaining_raw) / 2) : 0;
 }
 
 size_t PicoLineHal::read_rx_samples(size_t offset, uint16_t* dst, size_t count) const {
-    if (!dst || count == 0 || digital_mode_ || !dma_active_) return 0;
+    if (!dst || count == 0 || !dma_active_) return 0;
     const size_t avail = rx_available_samples();
     if (offset >= avail) return 0;
     const size_t n = (count < avail - offset) ? count : (avail - offset);
@@ -518,147 +451,6 @@ size_t PicoLineHal::read_rx_samples(size_t offset, uint16_t* dst, size_t count) 
 
 void PicoLineHal::finish_rx_capture() {
     set_line_high_z();
-}
-
-bool PicoLineHal::transmit_digital(const uint8_t* bytes, size_t count) {
-    if (!bytes || count == 0 || count + 3 > kDigTxWords) return false;
-
-    // 120 us TDD turnaround guard so peer's 50 us post-TX blanking has cleanly ended.
-    sleep_us(120);
-
-    if (dma_active_) {
-        if (dig_rx_last_count_ == 0) {
-            if (++dig_rx_empty_turns_ >= 2) {
-                dig_rx_inverted_ = !dig_rx_inverted_;
-                dig_rx_empty_turns_ = 0;
-            }
-        }
-        dma_channel_abort(dma_chan_);
-        dma_active_ = false;
-    }
-    pio_sm_set_enabled(pio_, dig_rx_sm_, false);
-    adc_run(false);
-    adc_set_round_robin(0);
-    dig_rx_last_count_ = 0;
-
-    // Encode 2 idle HIGH words, each payload byte as 10 complementary bit-pairs
-    // (start=0b10, 8 data bits, stop=0b01), and 1 trailing idle HIGH word.
-    constexpr uint32_t kIdleHighWord = 0x00055555u; // ten 0b01 pairs
-    auto encode_byte = [](uint8_t b) -> uint32_t {
-        uint32_t w = 0x2u; // start bit = 0b10 (Line+=0, Line-=1)
-        for (int bit = 0; bit < 8; ++bit) {
-            uint32_t pair = ((b >> bit) & 1u) ? 0x1u : 0x2u; // 1->0b01, 0->0b10
-            w |= pair << (2 * (bit + 1));
-        }
-        w |= 0x1u << 18; // stop bit = 0b01 (Line+=1, Line-=0)
-        return w;
-    };
-    size_t nw = 0;
-    dig_tx_words[nw++] = kIdleHighWord;
-    dig_tx_words[nw++] = kIdleHighWord;
-    for (size_t i = 0; i < count; ++i) {
-        dig_tx_words[nw++] = encode_byte(bytes[i]);
-    }
-    dig_tx_words[nw++] = kIdleHighWord;
-
-    // Drive GPIO26/GPIO27 directly (line side of the 10 kOhm DAC resistors) at safe 2 mA.
-    for (uint pin : {rx_pos_gpio_, rx_neg_gpio_}) {
-        pio_gpio_init(pio_, pin);
-        gpio_set_drive_strength(pin, GPIO_DRIVE_STRENGTH_2MA);
-        gpio_set_slew_rate(pin, GPIO_SLEW_RATE_FAST);
-    }
-    // Pre-drive idle HIGH (Line+=1, Line-=0) before enabling outputs so there is no startup glitch.
-    pio_sm_set_pins_with_mask(pio_, dig_tx_sm_, 1u << rx_pos_gpio_,
-                              (1u << rx_pos_gpio_) | (1u << rx_neg_gpio_));
-    pio_sm_set_consecutive_pindirs(pio_, dig_tx_sm_, rx_pos_gpio_, 2, true);
-    pio_sm_clear_fifos(pio_, dig_tx_sm_);
-    pio_sm_restart(pio_, dig_tx_sm_);
-    pio_sm_exec(pio_, dig_tx_sm_, pio_encode_jmp(dig_tx_offset_));
-
-    dma_channel_config cfg = dma_channel_get_default_config(tx_dma_chan_);
-    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
-    channel_config_set_read_increment(&cfg, true);
-    channel_config_set_write_increment(&cfg, false);
-    channel_config_set_dreq(&cfg, pio_get_dreq(pio_, dig_tx_sm_, true));
-    dma_channel_configure(tx_dma_chan_, &cfg, &pio_->txf[dig_tx_sm_], dig_tx_words, nw, true);
-
-    pio_sm_set_enabled(pio_, dig_tx_sm_, true);
-    dma_channel_wait_for_finish_blocking(tx_dma_chan_);
-    while (!pio_sm_is_tx_fifo_empty(pio_, dig_tx_sm_)) {
-        tight_loop_contents();
-    }
-    sleep_us(10); // Drain final bit-pairs from shift register (10 bits @ 3.125 Mbps = 3.2 us)
-
-    pio_sm_set_enabled(pio_, dig_tx_sm_, false);
-    pio_sm_set_consecutive_pindirs(pio_, dig_tx_sm_, rx_pos_gpio_, 2, false);
-    set_line_high_z();
-
-    blank_until_us_ = time_us_64() + 50;
-    return true;
-}
-
-size_t PicoLineHal::receive_digital(uint8_t* out_bytes, size_t max_count) {
-    if (!digital_mode_ || !out_bytes || max_count == 0) return 0;
-
-    const uint64_t now_us = time_us_64();
-    if (!dma_active_) {
-        if (now_us < blank_until_us_) return 0;
-
-        pio_sm_set_enabled(pio_, dig_rx_sm_, false);
-        pio_sm_clear_fifos(pio_, dig_rx_sm_);
-        pio_sm_restart(pio_, dig_rx_sm_);
-        pio_sm_exec(pio_, dig_rx_sm_, pio_encode_jmp(dig_rx_offset_));
-
-        dma_channel_config cfg = dma_channel_get_default_config(dma_chan_);
-        channel_config_set_transfer_data_size(&cfg, DMA_SIZE_8);
-        channel_config_set_read_increment(&cfg, false);
-        channel_config_set_write_increment(&cfg, true);
-        channel_config_set_dreq(&cfg, pio_get_dreq(pio_, dig_rx_sm_, false));
-        const volatile uint8_t* rxf_top =
-            reinterpret_cast<const volatile uint8_t*>(&pio_->rxf[dig_rx_sm_]) + 3;
-        dma_channel_configure(dma_chan_, &cfg, dig_rx_buf, rxf_top, kDigRxBufSize, true);
-
-        pio_sm_set_enabled(pio_, dig_rx_sm_, true);
-        dma_active_ = true;
-        dig_rx_last_count_ = 0;
-        dig_rx_last_change_us_ = now_us;
-        return 0;
-    }
-
-    const size_t remaining = dma_hw->ch[dma_chan_].transfer_count;
-    const size_t written = (remaining <= kDigRxBufSize) ? (kDigRxBufSize - remaining) : 0;
-    if (written != dig_rx_last_count_) {
-        dig_rx_last_count_ = written;
-        dig_rx_last_change_us_ = now_us;
-    }
-
-    bool done = !dma_channel_is_busy(dma_chan_);
-    if (!done) done = PhyDigital::capture_complete(dig_rx_buf, written);
-    if (!done && written > 0 && now_us >= dig_rx_last_change_us_ &&
-        (now_us - dig_rx_last_change_us_) >= 120) {
-        done = true;
-    }
-    if (!done && written == 0 && now_us >= dig_rx_last_change_us_ &&
-        (now_us - dig_rx_last_change_us_) >= 450000) {
-        // No valid bytes received at all (e.g., crossed pair keeps idle inverted): flip RX polarity.
-        dig_rx_inverted_ = !dig_rx_inverted_;
-        gpio_set_inover(rx_pos_gpio_, dig_rx_inverted_ ? GPIO_OVERRIDE_INVERT : GPIO_OVERRIDE_NORMAL);
-        dig_rx_last_change_us_ = now_us;
-        return 0;
-    }
-    if (!done) return 0;
-
-    pio_sm_set_enabled(pio_, dig_rx_sm_, false);
-    dma_channel_abort(dma_chan_);
-    dma_active_ = false;
-    dig_rx_last_count_ = 0;
-
-    size_t n = (written < max_count) ? written : max_count;
-    if (n > 0) dig_rx_empty_turns_ = 0;
-    for (size_t i = 0; i < n; ++i) {
-        out_bytes[i] = dig_rx_buf[i];
-    }
-    return n;
 }
 
 } // namespace spldsl::pico

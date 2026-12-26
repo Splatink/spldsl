@@ -100,7 +100,7 @@ constexpr CmdHelp kConfigIfNoDslCmds[] = {
 
 constexpr CmdHelp kDslSubCmds[] = {
     {"max-modulation",    "Cap max constellation per tone (bpsk|qpsk|16qam|64qam)"},
-    {"phy",               "Set PHY mode on Master (dmt|css|digital — default dmt)"},
+    {"phy",               "Set PHY mode on Master (dmt|css — default dmt)"},
     {"role",              "Set node role (master|slave)"},
     {"sra",               "Enable Showtime Seamless Rate Adaptation (bit-swap)"},
     {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
@@ -112,7 +112,6 @@ constexpr CmdHelp kDslSubCmds[] = {
 
 constexpr CmdHelp kPhyOptCmds[] = {
     {"css",     "Force Chirp Spread Spectrum (SF4)"},
-    {"digital", "Force direct PIO digital (3.125 Mbps, clean link)"},
     {"dmt",     "Use TDD-DMT / OFDM (default)"},
 };
 
@@ -1281,8 +1280,7 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
             dsl_cfg_.max_mod_bits = iequals(t[2], "bpsk") ? 1 : iequals(t[2], "qpsk") ? 2 :
                                     iequals(t[2], "16qam") ? 4 : 6;
         } else if (iequals(sub, "phy")) {
-            dsl_cfg_.phy_mode = iequals(t[2], "css") ? PhyMode::Css :
-                                iequals(t[2], "digital") ? PhyMode::Digital : PhyMode::Dmt;
+            dsl_cfg_.phy_mode = iequals(t[2], "css") ? PhyMode::Css : PhyMode::Dmt;
         } else if (iequals(sub, "tone-range") || iequals(sub, "tone")) {
             uint32_t mask = dsl_cfg_.tone_mask;
             if (iequals(sub, "tone-range")) {
@@ -1345,13 +1343,13 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       modulation_name(raw_stats_.max_mod_bits));
             return;
         }
-        write_fmt("SPLDSL Firmware " SPLDSL_BUILD_VERSION " (TDD-DMT / CSS / Direct PIO Digital)\r\n"
+        write_fmt("SPLDSL Firmware " SPLDSL_BUILD_VERSION " (TDD-DMT / CSS)\r\n"
                   "  Hostname     : %s (default: %s)\r\n"
                   "  Node Role    : %s\r\n"
                   "  Uptime       : %s\r\n"
                   "  Default PHY  : DMT 250 kHz, 64-pt Q15 FFT, 12-sample CP, 26 data tones + 2 pilots\r\n"
-                  "  Optional PHYs: CSS-SF4 (31.25 kHz chirps), Direct PIO Digital (3.125 Mbps, Master CLI)\r\n"
-                  "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM / CSS-SF4 / PIO-3.1M\r\n"
+                  "  Optional PHY : CSS-SF4 (31.25 kHz chirps, Master CLI)\r\n"
+                  "  Modulation   : Off / BPSK / QPSK / 16-QAM / 64-QAM / CSS-SF4\r\n"
                   "  Console      : USB CDC-ACM (Cisco IOS-like CLI)\r\n",
                   hostname_, default_node_name_, role_name(dsl_cfg_.role), up);
         return;
@@ -1377,15 +1375,12 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             const char* admin_s = !dsl_cfg_.admin_up ? "admin-down" : (linked ? "up" : "down");
             const char* proto_s = !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle);
             const bool is_css = has_stats_ && raw_stats_.phy_mode == PhyMode::Css;
-            const bool is_digital = has_stats_ && raw_stats_.phy_mode == PhyMode::Digital;
             char tones_col[12];
-            if (is_digital) std::snprintf(tones_col, sizeof(tones_col), "DIG");
-            else if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
+            if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
             else std::snprintf(tones_col, sizeof(tones_col), "%2u/26", static_cast<unsigned>(raw_stats_.active_tones));
-            write_fmt(is_digital ? "%-10s %-7s %-11s %-9s %6sk   %6sk   %7s %7s %s\r\n"
-                                 : "%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
+            write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
                       "DSL0", role_name(dsl_cfg_.role), admin_s, proto_s,
-                      tx_k, rx_k, is_digital ? "N/A" : snr, is_digital ? "N/A" : atten, tones_col);
+                      tx_k, rx_k, snr, atten, tones_col);
             return;
         }
 
@@ -1446,9 +1441,8 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
 
             const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
             const PhyMode active_phy = has_stats_ ? raw_stats_.phy_mode : PhyMode::Dmt;
-            const char* max_mod_s = (active_phy == PhyMode::Digital) ? "PIO-3.1M"
-                                    : (active_phy == PhyMode::Css)   ? "CSS-SF4"
-                                                                     : modulation_name(raw_stats_.max_mod_bits);
+            const char* max_mod_s = (active_phy == PhyMode::Css) ? "CSS-SF4"
+                                                                 : modulation_name(raw_stats_.max_mod_bits);
             write_fmt("DSL0 is %s, line protocol is %s (%s, %s, PHY: %s)\r\n",
                       !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
                       dsl_cfg_.admin_up && linked ? "up" : "down",
@@ -1463,17 +1457,13 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       dsl_cfg_.sra_enabled ? "on" : "off",
                       static_cast<unsigned>(count_enabled_data_tones(eff.tone_mask)),
                       static_cast<unsigned long>(dsl_cfg_.tdd_slot_us / 1000u));
-            if (active_phy != PhyMode::Digital) {
-                write_fmt("  Physical layer:\r\n"
-                          "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
-                          "    Edge rise time   : %s us        Clock drift    : %s ppm\r\n"
-                          "    Est. attenuation : %s dB        Preamble noise : %s mV RMS\r\n"
-                          "    Est. line length : %-12s Quiet floor    : %s dBFS\r\n"
-                          "    Signal-to-noise  : %s dB\r\n",
-                          vpp, bias, rise, drift, atten, pnoise, len_s, floor_s, snr);
-            } else {
-                write_str("  Analog measurements unavailable in Digital PIO mode.\r\n");
-            }
+            write_fmt("  Physical layer:\r\n"
+                      "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
+                      "    Edge rise time   : %s us        Clock drift    : %s ppm\r\n"
+                      "    Est. attenuation : %s dB        Preamble noise : %s mV RMS\r\n"
+                      "    Est. line length : %-12s Quiet floor    : %s dBFS\r\n"
+                      "    Signal-to-noise  : %s dB\r\n",
+                      vpp, bias, rise, drift, atten, pnoise, len_s, floor_s, snr);
             write_fmt("  Modulation & timing:\r\n"
                       "    Active PHY       : %-12s  Max modulation : %s\r\n"
                       "    Data tones       : %-12u  Raw TX / RX    : %s / %s kbps\r\n"
@@ -1496,8 +1486,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
 
     if (std::strcmp(sub, "dsl") == 0) {
         const char* dsub = toks[1];
-        if (has_stats_ && (raw_stats_.phy_mode == PhyMode::Digital ||
-                           (raw_stats_.phy_mode == PhyMode::Css && std::strcmp(dsub, "tones") == 0))) {
+        if (has_stats_ && raw_stats_.phy_mode == PhyMode::Css && std::strcmp(dsub, "tones") == 0) {
             write_fmt("%% %s unavailable on %s.\r\n", dsub, phy_mode_display_name(raw_stats_.phy_mode));
             return;
         }
@@ -1921,32 +1910,30 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         check("Link state", link_state_name(raw_stats_.link_state), linked ? "PASS" : "FAIL");
 
         char num[16];
-        if (raw_stats_.phy_mode != PhyMode::Digital) {
-            fmt1(num, sizeof(num), s.signal_vpp_mv);
-            std::snprintf(v, sizeof(v), "%s mV", num);
-            check("Diff peak-to-peak", v,
-                  s.signal_vpp_mv >= 600.0f ? "PASS" : (s.signal_vpp_mv >= 250.0f ? "WARN" : "FAIL"));
+        fmt1(num, sizeof(num), s.signal_vpp_mv);
+        std::snprintf(v, sizeof(v), "%s mV", num);
+        check("Diff peak-to-peak", v,
+              s.signal_vpp_mv >= 600.0f ? "PASS" : (s.signal_vpp_mv >= 250.0f ? "WARN" : "FAIL"));
 
-            fmt1(num, sizeof(num), s.dc_offset_mv);
-            std::snprintf(v, sizeof(v), "%s mV", num);
-            float bias_err = std::fabs(s.dc_offset_mv - 1650.0f);
-            check("Diff DC balance", v, bias_err <= 150.0f ? "PASS" : (bias_err <= 350.0f ? "WARN" : "FAIL"));
+        fmt1(num, sizeof(num), s.dc_offset_mv);
+        std::snprintf(v, sizeof(v), "%s mV", num);
+        float bias_err = std::fabs(s.dc_offset_mv - 1650.0f);
+        check("Diff DC balance", v, bias_err <= 150.0f ? "PASS" : (bias_err <= 350.0f ? "WARN" : "FAIL"));
 
-            fmt1(num, sizeof(num), s.snr_db);
-            std::snprintf(v, sizeof(v), "%s dB", num);
-            check("Line SNR", v, s.snr_db >= 14.0f ? "PASS" : (s.snr_db >= 8.0f ? "WARN" : "FAIL"));
+        fmt1(num, sizeof(num), s.snr_db);
+        std::snprintf(v, sizeof(v), "%s dB", num);
+        check("Line SNR", v, s.snr_db >= 14.0f ? "PASS" : (s.snr_db >= 8.0f ? "WARN" : "FAIL"));
 
-            fmt1(num, sizeof(num), s.attenuation_db);
-            std::snprintf(v, sizeof(v), "%s dB", num);
-            check("Est. attenuation", v, s.attenuation_db <= 18.0f ? "PASS" : (s.attenuation_db <= 28.0f ? "WARN" : "FAIL"));
+        fmt1(num, sizeof(num), s.attenuation_db);
+        std::snprintf(v, sizeof(v), "%s dB", num);
+        check("Est. attenuation", v, s.attenuation_db <= 18.0f ? "PASS" : (s.attenuation_db <= 28.0f ? "WARN" : "FAIL"));
 
-            format_est_line_length(v, sizeof(v), s.attenuation_db, linked);
-            check("Est. line length", v, "INFO");
+        format_est_line_length(v, sizeof(v), s.attenuation_db, linked);
+        check("Est. line length", v, "INFO");
 
-            fmt1(num, sizeof(num), s.noise_floor_db);
-            std::snprintf(v, sizeof(v), "%s dBFS", num);
-            check("Quiet noise floor", v, s.noise_floor_db <= -42.0f ? "PASS" : (s.noise_floor_db <= -32.0f ? "WARN" : "FAIL"));
-        }
+        fmt1(num, sizeof(num), s.noise_floor_db);
+        std::snprintf(v, sizeof(v), "%s dBFS", num);
+        check("Quiet noise floor", v, s.noise_floor_db <= -42.0f ? "PASS" : (s.noise_floor_db <= -32.0f ? "WARN" : "FAIL"));
 
         if (raw_stats_.phy_mode == PhyMode::Dmt) {
             fmt1(num, sizeof(num), s.clock_drift_ppm);
@@ -1965,12 +1952,10 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         std::snprintf(v, sizeof(v), "%s%% (%lu/%lu)", num, static_cast<unsigned long>(crc_e), static_cast<unsigned long>(att));
         check("RX error rate", v, err_pct <= 1.0f ? "PASS" : (err_pct <= 5.0f ? "WARN" : "FAIL"));
 
-        if (raw_stats_.phy_mode != PhyMode::Digital) {
-            std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls));
-            check("TX DMA stalls", v, phy_.tx_stalls == counter_base_phy_.tx_stalls ? "PASS" : "WARN");
-            std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs));
-            check("ADC overflows", v, phy_.adc_overs == counter_base_phy_.adc_overs ? "PASS" : "WARN");
-        }
+        std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls));
+        check("TX DMA stalls", v, phy_.tx_stalls == counter_base_phy_.tx_stalls ? "PASS" : "WARN");
+        std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs));
+        check("ADC overflows", v, phy_.adc_overs == counter_base_phy_.adc_overs ? "PASS" : "WARN");
 
         const char* verdict = (fails > 0) ? "FAIL" : (warns > 0 ? "WARN" : "PASS");
         write_fmt("Result: %s (%d fail, %d warn)\r\n", verdict, fails, warns);
@@ -1981,10 +1966,6 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
     if (std::strcmp(sub, "tones") == 0) {
         if (!has_stats_) {
             write_str("DMT Tone Qualification Test: FAIL (no telemetry received yet)\r\n");
-            return;
-        }
-        if (raw_stats_.phy_mode == PhyMode::Digital) {
-            write_str("DMT Tone Qualification Test: N/A (active PHY is Digital PIO; DMT tones not in use)\r\n");
             return;
         }
         if (raw_stats_.phy_mode == PhyMode::Css) {

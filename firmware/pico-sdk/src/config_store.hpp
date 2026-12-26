@@ -55,7 +55,7 @@ struct PersistedConfig {
         }
         if (snr_margin_db > 12) return false;
         if (max_mod_bits != 1 && max_mod_bits != 2 && max_mod_bits != 4 && max_mod_bits != 6) return false;
-        if (phy_mode > static_cast<uint8_t>(PhyMode::Digital)) return false;
+        if (phy_mode > static_cast<uint8_t>(PhyMode::Css)) return false;
         if (tdd_slot_us < 50000 || tdd_slot_us > 500000) return false;
         if (stats_interval_us < 100000 || stats_interval_us > 2000000) return false;
         uint32_t expected = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));

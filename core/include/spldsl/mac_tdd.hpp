@@ -85,7 +85,6 @@ public:
     static constexpr uint8_t kVerifySteps = 6;    // Steps 33..38: bit-loaded PRBS verification bursts
     static constexpr uint8_t kTrainingSteps = kSoundingSteps + 1 + kVerifySteps;
     static constexpr uint8_t kCssTrainingSteps = 2;     // Steps 0..1: quick CSS link verification before Showtime
-    static constexpr uint8_t kDigitalTrainingSteps = 2; // Steps 0..1: quick digital link verification before Showtime
     static constexpr uint64_t kSpeedTestDurationUs = 12000000; // 12 s total (6 s TX + 6 s RX)
     static constexpr uint64_t kSpeedTestPhaseUs = 6000000;     // 6 s per direction
 

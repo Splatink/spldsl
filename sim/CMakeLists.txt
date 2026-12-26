@@ -18,7 +18,6 @@ add_library(spldsl_core_fpu STATIC
     ../core/src/fec.cpp
     ../core/src/phy_dmt.cpp
     ../core/src/phy_css.cpp
-    ../core/src/phy_digital.cpp
     ../core/src/ble_protocol.cpp
     ../core/src/mac_tdd.cpp
     ../core/src/modem.cpp

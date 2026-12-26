@@ -8,7 +8,6 @@
 #include "spldsl/dsp_utils.hpp"
 #include "spldsl/hal.hpp"
 #include "spldsl/mac_tdd.hpp"
-#include "spldsl/phy_digital.hpp"
 #include "spldsl/phy_dmt.hpp"
 
 namespace spldsl {
@@ -29,9 +28,6 @@ public:
 
     // Process an ADC capture buffer from the wire (returns true if a valid frame was decoded).
     bool process_rx_adc(const uint16_t* adc_samples, size_t count);
-
-    // Process a direct PIO digital wire buffer (returns true if a valid frame was decoded).
-    bool process_rx_digital(const uint8_t* wire_bytes, size_t count);
 
     const StatsSnapshot& stats() const { return stats_; }
     uint32_t fail_stage_count(size_t stage) const { return (stage < 7) ? fail_stages_[stage] : 0; }
@@ -64,7 +60,6 @@ private:
     union RxBuffer {
         uint16_t adc[kMaxBurstSamples];
         int16_t q12[kMaxBurstSamples];
-        uint8_t dig[PhyDigital::kMaxWireBytes + 16];
     };
     RxBuffer rx_buf_ = {};
     PhyWorkspace phy_ws_{};
@@ -78,8 +73,6 @@ private:
     uint64_t next_master_tx_us_ = 0;
     uint64_t last_stats_us_ = 0;
     uint64_t last_waveform_us_ = 0;
-    uint64_t slave_probe_switch_us_ = 0;
-    bool slave_probe_digital_ = false;
     bool awaiting_reply_ = false;
     uint32_t fail_stages_[7] = {};
     uint32_t last_tx_dur_us_ = 0;

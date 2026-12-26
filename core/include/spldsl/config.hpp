@@ -86,14 +86,12 @@ enum class NodeRole : uint8_t {
 enum class PhyMode : uint8_t {
     Dmt = 0,     // Default: TDD-DMT / OFDM PHY
     Css = 1,     // Chirp Spread Spectrum (extreme-condition PHY)
-    Digital = 2, // Direct PIO digital PHY (ultra-fast over clean link)
 };
 
 inline const char* phy_mode_cli_name(PhyMode m) {
     switch (m) {
         case PhyMode::Dmt:     return "dmt";
         case PhyMode::Css:     return "css";
-        case PhyMode::Digital: return "digital";
         default:               return "dmt";
     }
 }
@@ -102,7 +100,6 @@ inline const char* phy_mode_display_name(PhyMode m) {
     switch (m) {
         case PhyMode::Dmt:     return "DMT";
         case PhyMode::Css:     return "CSS (SF4)";
-        case PhyMode::Digital: return "Digital (PIO)";
         default:               return "DMT";
     }
 }

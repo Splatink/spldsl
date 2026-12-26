@@ -52,7 +52,6 @@ add_executable(spldsl_pico
 )
 
 pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio")
-pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/digital_line.pio")
 
 target_compile_definitions(spldsl_pico PRIVATE
     # Core 1 uses g_core1_stack via multicore_launch_core1_with_stack.

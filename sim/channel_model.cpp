@@ -1,6 +1,5 @@
 #include "channel_model.hpp"
 #include "spldsl/config.hpp"
-#include "spldsl/phy_digital.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -192,105 +191,6 @@ std::vector<uint16_t> ChannelModel::transmit_through_wire(const int16_t* tx_q15,
         adc_out[i] = static_cast<uint16_t>(std::lround((volts / kVdd) * 4095.0f));
     }
     return adc_out;
-}
-
-std::vector<uint8_t> ChannelModel::transmit_digital_through_wire(const uint8_t* wire_bytes, size_t count) {
-    if (!wire_bytes || count == 0) return {};
-
-    constexpr int kOsr = 8;
-    const float fs = static_cast<float>(PhyDigital::kBaudRate * kOsr); // 25.0 MHz
-    const float dt = 1.0f / fs;
-    // Direct GPIO26/27 drive bypasses the 10 kOhm DAC resistors on clean bench links (~150 Ohm * 88 pF -> ~12 MHz).
-    const float eff_fc = (params_.rc_cutoff_hz >= 500000.0f) ? 12000000.0f : params_.rc_cutoff_hz;
-    const float rc = 1.0f / (2.0f * kPi * std::max(eff_fc, 300.0f));
-    const float alpha = dt / (rc + dt);
-
-    // Build 8x-oversampled ideal waveform (centered around 0V: -1.65V for 0, +1.65V for 1).
-    std::vector<float> analog;
-    analog.reserve((count + 4) * 10 * kOsr);
-    auto push_bit = [&](int bit) {
-        const float v = bit ? (kVdd * 0.5f) : (-kVdd * 0.5f);
-        for (int s = 0; s < kOsr; ++s) analog.push_back(v);
-    };
-    // 2 idle high bit-times lead-in
-    for (int i = 0; i < 20; ++i) push_bit(1);
-    for (size_t i = 0; i < count; ++i) {
-        uint8_t b = wire_bytes[i];
-        push_bit(0); // start bit
-        for (int bit = 0; bit < 8; ++bit) {
-            push_bit((b >> bit) & 1);
-        }
-        push_bit(1); // stop bit
-    }
-    // 10 idle high bit-times tail
-    for (int i = 0; i < 10; ++i) push_bit(1);
-
-    // 1. 1-pole RC low-pass filter + attenuation
-    std::vector<float> filtered(analog.size(), 0.0f);
-    float y = kVdd * 0.5f;
-    for (size_t i = 0; i < analog.size(); ++i) {
-        y += alpha * (analog[i] - y);
-        filtered[i] = y * params_.attenuation;
-    }
-
-    // 2. Echo reflection
-    if (params_.echo_gain > 0.0f && params_.echo_delay_samples > 0) {
-        std::vector<float> echoed = filtered;
-        for (size_t i = params_.echo_delay_samples; i < filtered.size(); ++i) {
-            echoed[i] += params_.echo_gain * filtered[i - params_.echo_delay_samples];
-        }
-        filtered.swap(echoed);
-    }
-
-    // 3. Add DC offset, hum, AWGN, impulse noise, and slice with CMOS Schmitt thresholds (2.0V / 0.8V)
-    std::normal_distribution<float> awgn(0.0f, params_.noise_vrms);
-    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
-    const double dhum = 2.0 * kPi * static_cast<double>(params_.mains_freq_hz) / static_cast<double>(fs);
-
-    std::vector<uint8_t> logic(filtered.size(), 1);
-    uint8_t cur_state = 1;
-    for (size_t i = 0; i < filtered.size(); ++i) {
-        float hum = (params_.mains_hum_vpp * 0.5f) * static_cast<float>(std::sin(hum_phase_));
-        hum_phase_ += dhum;
-        if (hum_phase_ >= 2.0 * kPi) hum_phase_ -= 2.0 * kPi;
-
-        float noise = awgn(rng_);
-        if (params_.impulse_prob > 0.0f && uni(rng_) < params_.impulse_prob) {
-            noise += (uni(rng_) < 0.5f ? 1.0f : -1.0f) * params_.impulse_amp_v;
-        }
-        float volts = std::clamp(params_.dc_offset_v + filtered[i] + hum + noise, 0.0f, kVdd);
-        if (cur_state == 0 && volts >= 2.0f) cur_state = 1;
-        else if (cur_state == 1 && volts <= 0.8f) cur_state = 0;
-        logic[i] = cur_state;
-    }
-
-    // 4. Bit-accurate 8x-oversampled UART RX matching digital_rx.pio:
-    //    wait for falling start (0), sample 8 data bits spaced by 8 ticks starting at +12 ticks,
-    //    check stop bit == 1 at +76 ticks.
-    std::vector<uint8_t> out;
-    size_t i = 0;
-    while (i < logic.size()) {
-        if (logic[i] != 0) {
-            ++i;
-            continue;
-        }
-        size_t pos = i + 12; // mid-point of data bit 0
-        uint8_t val = 0;
-        if (pos + 7 * kOsr + kOsr >= logic.size()) break;
-        for (int bit = 0; bit < 8; ++bit) {
-            val |= static_cast<uint8_t>(logic[pos + bit * kOsr] << bit);
-        }
-        size_t stop_pos = pos + 8 * kOsr;
-        if (logic[stop_pos] == 1) {
-            out.push_back(val);
-            i = stop_pos + 1;
-        } else {
-            // Framing error: wait for line idle high before resyncing
-            i = stop_pos;
-            while (i < logic.size() && logic[i] == 0) ++i;
-        }
-    }
-    return out;
 }
 
 } // namespace spldsl::sim

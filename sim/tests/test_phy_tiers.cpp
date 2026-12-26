@@ -11,7 +11,6 @@
 #include "spldsl/dsp_utils.hpp"
 #include "spldsl/fec.hpp"
 #include "spldsl/phy_css.hpp"
-#include "spldsl/phy_digital.hpp"
 #include "spldsl/phy_dmt.hpp"
 
 using namespace spldsl;
@@ -256,9 +255,6 @@ static void test_ble_stats_roundtrip() {
     CHECK(deserialize_stats(bytes.data(), 231, out) && out.active_voice_codec == VoiceCodec::None && out.voice_codec_policy == VoiceCodecPolicy::Auto);
     CHECK(deserialize_stats(bytes.data(), 230, out) && out.phy_mode == PhyMode::Dmt);
     CHECK(deserialize_stats(bytes.data(), 214, out) && out.demod_us == 0 && out.phy_mode == PhyMode::Dmt);
-    s.phy_mode = PhyMode::Digital;
-    auto dig_bytes = serialize_stats(s);
-    CHECK(deserialize_stats(dig_bytes.data(), dig_bytes.size(), out) && out.phy_mode == PhyMode::Digital);
     CHECK(out.link_state == s.link_state);
     CHECK(out.active_tones == 26);
     CHECK(out.max_mod_bits == 4);
@@ -346,55 +342,6 @@ static void test_css_phy_and_cross_rejection() {
     }
 }
 
-static void test_digital_phy() {
-    const std::string msg = "Direct PIO Digital 3.125 Mbps framed test!";
-    std::vector<uint8_t> wire(PhyDigital::kMaxWireBytes);
-    size_t wn = PhyDigital::encode_frame(
-        reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), wire.data(), wire.size());
-    CHECK(wn == PhyDigital::kHeaderBytes + msg.size() + PhyDigital::kCrcBytes);
-
-    std::vector<uint8_t> outer(PhyDigital::kMaxWireBytes);
-    const size_t outer_len = PhyDigital::encode_frame(wire.data(), wn, outer.data(), outer.size());
-    CHECK(outer_len > wn);
-    CHECK(!PhyDigital::capture_complete(outer.data(), outer_len - 1));
-    CHECK(PhyDigital::capture_complete(outer.data(), outer_len));
-
-    std::vector<uint8_t> decoded(PhyDigital::kMaxPayloadBytes);
-    auto ok = PhyDigital::decode_frame(wire.data(), wn, decoded.data(), decoded.size());
-    CHECK(ok.valid && ok.payload_len == msg.size());
-    CHECK(std::memcmp(ok.payload, msg.data(), msg.size()) == 0);
-
-    // Leading garbage + false sync bytes before real frame still decodes cleanly.
-    std::vector<uint8_t> noisy = {0xFF, 0xA5, 0x5A, 0x00, 0x00, 0x11};
-    noisy.insert(noisy.end(), wire.begin(), wire.begin() + wn);
-    auto ok2 = PhyDigital::decode_frame(noisy.data(), noisy.size(), decoded.data(), decoded.size());
-    CHECK(ok2.valid && ok2.payload_len == msg.size());
-
-    // Error stages: short, no_sync, truncated, bad CRC.
-    CHECK(PhyDigital::decode_frame(wire.data(), 2, decoded.data(), decoded.size()).fail_stage == 1);
-    uint8_t junk[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    CHECK(PhyDigital::decode_frame(junk, sizeof(junk), decoded.data(), decoded.size()).fail_stage == 2);
-    CHECK(PhyDigital::decode_frame(wire.data(), wn - 1, decoded.data(), decoded.size()).fail_stage == 5);
-    wire[wn - 1] ^= 0xFF;
-    CHECK(PhyDigital::decode_frame(wire.data(), wn, decoded.data(), decoded.size()).fail_stage == 6);
-    wire[wn - 1] ^= 0xFF;
-
-    // ChannelModel clean bench pass.
-    ChannelModel clean_ch(ChannelParams::bench_10cm(), 777);
-    auto rx_clean = clean_ch.transmit_digital_through_wire(wire.data(), wn);
-    auto clean_res = PhyDigital::decode_frame(rx_clean.data(), rx_clean.size(), decoded.data(), decoded.size());
-    CHECK(clean_res.valid && clean_res.payload_len == msg.size());
-    CHECK(std::memcmp(clean_res.payload, msg.data(), msg.size()) == 0);
-
-    // ChannelModel extreme low-RC / high-attenuation link fails digital decoding as expected.
-    ChannelModel harsh_ch(ChannelParams::css_extreme(), 778);
-    auto rx_harsh = harsh_ch.transmit_digital_through_wire(wire.data(), wn);
-    auto harsh_res = PhyDigital::decode_frame(rx_harsh.data(), rx_harsh.size(), decoded.data(), decoded.size());
-    CHECK(!harsh_res.valid);
-
-    std::cout << "[PASS] Direct PIO Digital PHY framing, error stages & channel model\n";
-}
-
 int main() {
     test_fft64_q15_roundtrip();
     test_fec_burst_recovery();
@@ -419,7 +366,6 @@ int main() {
     test_triggered_capture_and_drift();
     test_path_loss();
     test_css_phy_and_cross_rejection();
-    test_digital_phy();
     test_ble_stats_roundtrip();
     std::cout << "All DMT PHY & DSP unit tests passed!\n";
     return 0;

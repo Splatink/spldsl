@@ -188,7 +188,7 @@ public:
 
 Core1HostProxy g_core1_host_proxy;
 
-// Core 1: Dedicated real-time TDD-DMT / OFDM / CSS / Digital modem.
+// Core 1: Dedicated real-time TDD-DMT / OFDM / CSS modem.
 void core1_entry() {
     multicore_lockout_victim_init();
     g_line_hal.init();

@@ -10,7 +10,6 @@
 #include "channel_model.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/modem.hpp"
-#include "spldsl/phy_digital.hpp"
 #include "virtual_hal.hpp"
 
 static std::atomic<size_t> g_alloc_count{0};
@@ -114,11 +113,6 @@ int main() {
 
     Modem nodeA(lineA, bleA, clock, cfgA);
     Modem nodeB(lineB, bleB, clock, cfgB);
-
-    const uint8_t probe_noise[] = {0, 1, 2, 3, 4, 5, 6};
-    CHECK(!nodeB.process_rx_digital(probe_noise, 1));
-    CHECK(!nodeB.process_rx_digital(probe_noise, sizeof(probe_noise)));
-    CHECK(nodeB.stats().crc_errors_total == 0);
 
     // A settings update mid-turn must not cause another TX before the reply.
     nodeA.tick();
@@ -311,44 +305,8 @@ int main() {
     std::cout << "[PASS] E2E Explicit Master CSS on css_extreme (no auto-fallback; raw="
               << nodeA.stats().tx_bitrate_bps << " bps, SNR=" << nodeA.stats().snr_db << " dB)\n";
 
-    // 2d. Switch Master to Direct PIO Digital on clean bench_10cm() (Slave untouched -> auto-detects).
-    wire.set_params(ChannelParams::bench_10cm());
-    ModemConfig dig_cfg = nodeA.config();
-    dig_cfg.phy_mode = PhyMode::Digital;
-    nodeA.set_config(dig_cfg);
-    nodeB.on_ble_tx_write(cfg_retrain, sizeof(cfg_retrain));
-    received_text_at_B.clear();
-    ack_received_at_A = false;
-    const std::string msg2d = "Direct PIO Digital 3.125 Mbps ultra-fast link!";
-    auto ble_txt2d = make_ble_text_packet(5, reinterpret_cast<const uint8_t*>(msg2d.data()), msg2d.size());
-    nodeA.on_ble_tx_write(ble_txt2d.data(), ble_txt2d.size());
-    for (int step = 0; step < 120; ++step) {
-        clock.advance_us(100000);
-        nodeA.tick();
-        nodeB.tick();
-        nodeA.tick();
-        if (nodeA.stats().link_state == LinkState::Showtime &&
-            nodeB.stats().link_state == LinkState::Showtime &&
-            received_text_at_B == msg2d && ack_received_at_A) {
-            break;
-        }
-    }
-    CHECK(nodeA.stats().link_state == LinkState::Showtime);
-    CHECK(nodeB.stats().link_state == LinkState::Showtime);
-    CHECK(nodeA.stats().phy_mode == PhyMode::Digital);
-    CHECK(nodeA.stats().signal_vpp_mv == 0 && nodeB.stats().signal_vpp_mv == 0);
-    CHECK(nodeB.stats().phy_mode == PhyMode::Digital);
-    CHECK(nodeA.stats().tx_bitrate_bps == PhyDigital::kRawBitrateBps);
-    CHECK(received_text_at_B == msg2d);
-    CHECK(ack_received_at_A);
-    std::cout << "[PASS] E2E Explicit Master Digital PIO on bench_10cm (raw="
-              << nodeA.stats().tx_bitrate_bps << " bps, 44B ARQ text)\n";
-
-    const auto errors = nodeB.stats().crc_errors_total;
-    CHECK(!nodeB.process_rx_digital(probe_noise, 1));
-    CHECK(nodeB.stats().crc_errors_total == errors + 1);
-
     // Restore Master to default DMT for the unplug/replug test below.
+    wire.set_params(ChannelParams::bench_10cm());
     ModemConfig dmt_cfg = nodeA.config();
     dmt_cfg.phy_mode = PhyMode::Dmt;
     nodeA.set_config(dmt_cfg);
