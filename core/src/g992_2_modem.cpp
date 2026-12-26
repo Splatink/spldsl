@@ -110,8 +110,13 @@ void G992Modem::build_reverb_patterns() {
 
 void G992Modem::reset() {
     uint32_t tx_fs = cfg_.is_atu_c ? kDsSampleRateHz : kUsSampleRateHz;
-    // ATU-C receives upstream at 276 kHz; ATU-R receives G.994.1 downstream at 480 kHz (or 1.104 MHz in sim).
+    // Use 480 kHz for G.994.1 RX when rx_subnyquist_276k or on Pico hardware (65 kHz separation from local TX).
+    // Note: pass 480 kHz on ATU-C too when on Pico hardware (PICO_ON_DEVICE).
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+    uint32_t g994_rx_fs = 480000u;
+#else
     uint32_t g994_rx_fs = cfg_.is_atu_c ? kUsSampleRateHz : (cfg_.rx_subnyquist_276k ? 480000u : kDsSampleRateHz);
+#endif
     g994_mod_.init(cfg_.is_atu_c, tx_fs);
     g994_demod_.init(cfg_.is_atu_c, g994_rx_fs);
     g994_session_.init(cfg_.is_atu_c);
@@ -424,7 +429,7 @@ size_t G992Modem::step_g994_baud(const int16_t* rx_samples, size_t rx_count,
     return written;
 }
 
-void G992Modem::synthesize_dmt_tx(const ComplexF* tones, bool with_cp, int16_t* out_tx) {
+void SPLDSL_RAM_FUNC(G992Modem::synthesize_dmt_tx)(const ComplexF* tones, bool with_cp, int16_t* out_tx) {
     if (cfg_.is_atu_c) {
         int16_t body[kDsFftN];
         real_ifft_256(tones, body, 60000.0f);
@@ -447,17 +452,17 @@ void G992Modem::synthesize_dmt_tx(const ComplexF* tones, bool with_cp, int16_t* 
     }
 }
 
-void G992Modem::analyze_dmt_rx(const int16_t* rx_samples, size_t rx_count,
+void SPLDSL_RAM_FUNC(G992Modem::analyze_dmt_rx)(const int16_t* rx_samples, size_t rx_count,
                                bool /*with_cp*/, ComplexF* out_tones) {
     std::memset(out_tones, 0, kDsNumTones * sizeof(ComplexF));
 
     // Apply time-domain echo cancellation directly on the incoming ADC samples!
     int16_t cleaned[kDsSymLen] = {};
     size_t n_copy = std::min(rx_count, kDsSymLen);
-    // Remove per-symbol DC bias (removes ADC midscale offset and aliased Tone 64 DC on RP2040).
-    int64_t dc_sum = 0;
+    // Remove per-symbol DC bias (32-bit fast sum; 68/272 samples fit easily in int32_t).
+    int32_t dc_sum = 0;
     for (size_t i = 0; i < n_copy; ++i) dc_sum += rx_samples[i];
-    int32_t dc = (n_copy > 0) ? static_cast<int32_t>(dc_sum / static_cast<int64_t>(n_copy)) : 0;
+    int32_t dc = (n_copy == 68) ? ((dc_sum * 482) >> 15) : ((n_copy > 0) ? (dc_sum / static_cast<int32_t>(n_copy)) : 0);
     for (size_t i = 0; i < n_copy; ++i) {
         int32_t v = static_cast<int32_t>(rx_samples[i]) - dc;
         if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
@@ -508,19 +513,23 @@ void G992Modem::analyze_dmt_rx(const int16_t* rx_samples, size_t rx_count,
         }
     }
 
-    // Update 32-bin spectrum display from active RX tones.
-    size_t f0 = rx_first_tone();
-    for (size_t i = 0; i < kSpectrumBins; ++i) {
-        size_t k = f0 + i;
-        float mag = (k < kDsNumTones) ? std::sqrt(out_tones[k].re * out_tones[k].re + out_tones[k].im * out_tones[k].im) : 0.0f;
-        float db = 20.0f * std::log10(std::max(mag, 1.0f));
-        int val = static_cast<int>((db - 10.0f) * 3.0f);
-        if (val < 0) val = 0; else if (val > 255) val = 255;
-        last_spectrum_[i] = static_cast<uint8_t>(val);
+    // Lightweight integer spectrum update (zero sqrt/log10 in real-time 246 us DMT loop!).
+    if ((rx_syms_ & 0x1Fu) == 0) {
+        size_t f0 = rx_first_tone();
+        for (size_t i = 0; i < kSpectrumBins; ++i) {
+            size_t k = f0 + i;
+            int32_t mag = (k < kDsNumTones)
+                              ? (static_cast<int32_t>(std::fabs(out_tones[k].re)) +
+                                 static_cast<int32_t>(std::fabs(out_tones[k].im)))
+                              : 0;
+            int32_t val = mag >> 6;
+            if (val > 255) val = 255;
+            last_spectrum_[i] = static_cast<uint8_t>(val);
+        }
     }
 }
 
-size_t G992Modem::step_dmt_symbol(const int16_t* rx_samples, size_t rx_count,
+size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, size_t rx_count,
                                   int16_t* out_tx_q15, size_t max_tx) {
     const size_t sym_len = cfg_.is_atu_c ? kDsSymLen : kUsSymLen;
     if (max_tx < sym_len) return 0;
@@ -862,7 +871,7 @@ size_t G992Modem::step_dmt_symbol(const int16_t* rx_samples, size_t rx_count,
     return sym_len;
 }
 
-void G992Modem::encode_showtime_symbol(ComplexF* tones) {
+void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol)(ComplexF* tones) {
     // Symbol 68 of each 69-symbol superframe is the ITU-T G.992.2 Sync symbol (REVERB 4-QAM).
     if (sf_sym_tx_ == kSuperframeDataSyms) {
         for (size_t k = tx_first_tone(); k <= tx_last_tone(); ++k) {
@@ -950,7 +959,7 @@ void G992Modem::encode_showtime_symbol(ComplexF* tones) {
     ++sf_sym_tx_;
 }
 
-void G992Modem::decode_showtime_symbol(const ComplexF* rx_tones) {
+void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones) {
     // Symbol 68 is the Sync symbol: use it to gently refresh feq_showtime_ and check for LOS!
     if (sf_sym_rx_ == kSuperframeDataSyms) {
         float sig_e = 0.0f;
@@ -1014,12 +1023,12 @@ void G992Modem::decode_showtime_symbol(const ComplexF* rx_tones) {
         }
     }
 
-    if (active_cnt > 0) {
+    if (active_cnt > 0 && (sf_sym_rx_ & 0x07u) == 0) {
         float mean_err = std::max(err_sum / static_cast<float>(active_cnt), 1e-5f);
         float inst_snr = 10.0f * std::log10(1.0f / mean_err);
         if (inst_snr < 0.0f) inst_snr = 0.0f;
         if (inst_snr > 50.0f) inst_snr = 50.0f;
-        avg_snr_db_ = 0.95f * avg_snr_db_ + 0.05f * inst_snr;
+        avg_snr_db_ = 0.90f * avg_snr_db_ + 0.10f * inst_snr;
     }
 
     // Descramble 23-bit G.992.2 scrambler.

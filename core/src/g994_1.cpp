@@ -376,9 +376,14 @@ void DpskDemodulator::init(bool rx_is_atu_c, uint32_t rx_sample_rate_hz) {
 
 void DpskDemodulator::reset() {
     for (int i = 0; i < 3; ++i) {
-        prev_i_[i] = 0;
-        prev_q_[i] = 0;
+        prev_b_i_[i] = 0;
+        prev_b_q_[i] = 0;
+        prev_sym_i_[0][i] = 0; prev_sym_q_[0][i] = 0;
+        prev_sym_i_[1][i] = 0; prev_sym_q_[1][i] = 0;
     }
+    eye_score_[0] = 0;
+    eye_score_[1] = 0;
+    active_phase_ = 0;
     has_prev_ = false;
 }
 
@@ -387,46 +392,97 @@ DpskDemodulator::BaudResult SPLDSL_RAM_FUNC(DpskDemodulator::process_baud)(const
     if (!samples || count == 0) return res;
     if (count > samples_per_baud_) count = samples_per_baud_;
 
-    int32_t cur_i[3] = {};
-    int32_t cur_q[3] = {};
-    int64_t total_power = 0;
+    const size_t half = count / 2;
+    int32_t cur_a_i[3] = {}, cur_a_q[3] = {};
+    int32_t cur_b_i[3] = {}, cur_b_q[3] = {};
 
+    // Pre-shift samples by >> 6 so 120 * (x >> 6) * 32767 <= 2.0e9 < INT32_MAX (zero shift in inner loop!).
+    int16_t xs[kMaxBaudSamples];
+    for (size_t s = 0; s < count; ++s) xs[s] = static_cast<int16_t>(samples[s] >> 6);
+
+    // Compute I/Q correlation separately on first half [0..half) and second half [half..count).
     for (int c = 0; c < 3; ++c) {
         const int16_t* cs = cos_q15_[c];
         const int16_t* sn = sin_q15_[c];
-        int32_t acc_i = 0, acc_q = 0;
-        for (size_t s = 0; s < count; ++s) {
-            int32_t x = samples[s];
-            acc_i += (x * cs[s]) >> 15;
-            acc_q += (x * sn[s]) >> 15;
+        int32_t ai = 0, aq = 0, bi = 0, bq = 0;
+        for (size_t s = 0; s < half; ++s) {
+            int32_t x = xs[s];
+            ai += x * cs[s];
+            aq += x * sn[s];
         }
-        cur_i[c] = acc_i >> 6;
-        cur_q[c] = acc_q >> 6;
-        total_power += static_cast<int64_t>(cur_i[c]) * cur_i[c] + static_cast<int64_t>(cur_q[c]) * cur_q[c];
+        for (size_t s = half; s < count; ++s) {
+            int32_t x = xs[s];
+            bi += x * cs[s];
+            bq += x * sn[s];
+        }
+        cur_a_i[c] = ai >> 15;
+        cur_a_q[c] = aq >> 15;
+        cur_b_i[c] = bi >> 15;
+        cur_b_q[c] = bq >> 15;
     }
 
-    res.signal_power = static_cast<float>(total_power);
+    // Form two candidate full-baud phasors:
+    // Phase 0: aligned to [cur_A + cur_B]
+    // Phase 1: straddled [prev_B_rotated + cur_A] (shifted by half a baud = 125 us)
+    int32_t sym_i[2][3] = {}, sym_q[2][3] = {};
+    int64_t pow_p[2] = {};
+    for (int c = 0; c < 3; ++c) {
+        sym_i[0][c] = cur_a_i[c] + cur_b_i[c];
+        sym_q[0][c] = cur_a_q[c] + cur_b_q[c];
+        pow_p[0] += static_cast<int64_t>(sym_i[0][c]) * sym_i[0][c] +
+                    static_cast<int64_t>(sym_q[0][c]) * sym_q[0][c];
 
-    int64_t dot = 0;
+        // Rotate prev_B forward by 1 full baud so its reference phase matches cur_A!
+        int32_t cp = rot_cos_q15_[c];
+        int32_t sp = rot_sin_q15_[c];
+        int32_t pb_i = (prev_b_i_[c] * cp + prev_b_q_[c] * sp) >> 15;
+        int32_t pb_q = (-prev_b_i_[c] * sp + prev_b_q_[c] * cp) >> 15;
+        sym_i[1][c] = pb_i + cur_a_i[c];
+        sym_q[1][c] = pb_q + cur_a_q[c];
+        pow_p[1] += static_cast<int64_t>(sym_i[1][c]) * sym_i[1][c] +
+                    static_cast<int64_t>(sym_q[1][c]) * sym_q[1][c];
+    }
+
+    // At 480 kHz RX on ATU-R, Tone 56 (241.5 kHz) beats with its Nyquist image (238.5 kHz),
+    // and Tone 64 (276 kHz) is heavily attenuated by the 2-stage 10k/22pF RC filter + Zone-2 folding.
+    // Demodulate clean Zone-1 Tone 40 (172.5 kHz) at 480 kHz (ATU-C still transmits all 3 A43 tones!).
+    const bool tone40_only = (!rx_is_atu_c_ && rx_sample_rate_hz_ == 480000u);
+
+    int64_t dot[2] = {};
     if (has_prev_) {
-        for (int c = 0; c < 3; ++c) {
-            int32_t cp = rot_cos_q15_[c];
-            int32_t sp = rot_sin_q15_[c];
-            int32_t rot_i = (prev_i_[c] * cp + prev_q_[c] * sp) >> 15;
-            int32_t rot_q = (-prev_i_[c] * sp + prev_q_[c] * cp) >> 15;
-            dot += static_cast<int64_t>(cur_i[c]) * rot_i + static_cast<int64_t>(cur_q[c]) * rot_q;
+        for (int p = 0; p < 2; ++p) {
+            for (int c = 0; c < 3; ++c) {
+                if (tone40_only && c != 0) continue;
+                int32_t cp = rot_cos_q15_[c];
+                int32_t sp = rot_sin_q15_[c];
+                int32_t rot_i = (prev_sym_i_[p][c] * cp + prev_sym_q_[p][c] * sp) >> 15;
+                int32_t rot_q = (-prev_sym_i_[p][c] * sp + prev_sym_q_[p][c] * cp) >> 15;
+                dot[p] += static_cast<int64_t>(sym_i[p][c]) * rot_i +
+                          static_cast<int64_t>(sym_q[p][c]) * rot_q;
+            }
+            int64_t mag = (dot[p] < 0) ? -dot[p] : dot[p];
+            eye_score_[p] = (eye_score_[p] * 31 + mag) >> 5;
+        }
+        // Switch active phase only with strong hysteresis (50%) so it never chatters mid-HDLC-frame!
+        int other = active_phase_ ^ 1;
+        if (eye_score_[other] > eye_score_[active_phase_] + (eye_score_[active_phase_] >> 1)) {
+            active_phase_ = other;
         }
     }
 
     for (int c = 0; c < 3; ++c) {
-        prev_i_[c] = cur_i[c];
-        prev_q_[c] = cur_q[c];
+        prev_b_i_[c] = cur_b_i[c];
+        prev_b_q_[c] = cur_b_q[c];
+        prev_sym_i_[0][c] = sym_i[0][c]; prev_sym_q_[0][c] = sym_q[0][c];
+        prev_sym_i_[1][c] = sym_i[1][c]; prev_sym_q_[1][c] = sym_q[1][c];
     }
     has_prev_ = true;
 
-    res.tone_present = (total_power > 250);
-    res.metric = static_cast<float>(dot);
-    res.bit = (dot < 0) ? 1u : 0u;
+    int64_t best_pow = (pow_p[0] > pow_p[1]) ? pow_p[0] : pow_p[1];
+    res.signal_power = static_cast<float>(best_pow);
+    res.tone_present = (best_pow > 250);
+    res.metric = static_cast<float>(dot[active_phase_]);
+    res.bit = (dot[active_phase_] < 0) ? 1u : 0u;
     return res;
 }
 

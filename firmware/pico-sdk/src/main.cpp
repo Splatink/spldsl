@@ -238,10 +238,17 @@ void core1_entry() {
             auto tel = modem.telemetry();
             g_fail_stages[1] = static_cast<uint32_t>(tel.init_state);
             g_fail_stages[2] = static_cast<uint32_t>(tel.g994_state);
-            g_fail_stages[3] = tel.atm_rx_cells;
-            g_fail_stages[4] = tel.atm_hec_errors;
-            g_fail_stages[5] = tel.rs_corrected_bytes;
-            g_fail_stages[6] = tel.rs_uncorrectable;
+            if (modem.in_g994_phase()) {
+                g_fail_stages[3] = modem.g994_session().rx_flag_count();
+                g_fail_stages[4] = modem.g994_session().rx_galf_count();
+                g_fail_stages[5] = modem.g994_session().rx_valid_frames();
+                g_fail_stages[6] = modem.g994_session().rx_crc_errors();
+            } else {
+                g_fail_stages[3] = tel.atm_rx_cells;
+                g_fail_stages[4] = tel.atm_hec_errors;
+                g_fail_stages[5] = tel.rs_corrected_bytes;
+                g_fail_stages[6] = tel.rs_uncorrectable;
+            }
             g_adc_overs = g_fdd_hal.adc_over_count();
             g_tx_stalls = g_fdd_hal.tx_stall_count();
             g_active_snr_margin = modem.config().target_snr_margin_db;

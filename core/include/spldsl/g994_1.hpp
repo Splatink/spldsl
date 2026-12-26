@@ -161,15 +161,21 @@ public:
 
 private:
     bool rx_is_atu_c_ = true;
-    uint32_t rx_sample_rate_hz_ = 276000;
-    size_t samples_per_baud_ = 69;
+    uint32_t rx_sample_rate_hz_ = 480000;
+    size_t samples_per_baud_ = 120;
     static constexpr size_t kMaxBaudSamples = 280;
     int16_t cos_q15_[3][kMaxBaudSamples] = {};
     int16_t sin_q15_[3][kMaxBaudSamples] = {};
     int32_t rot_cos_q15_[3] = {};
     int32_t rot_sin_q15_[3] = {};
-    int32_t prev_i_[3] = {};
-    int32_t prev_q_[3] = {};
+    // 2-phase half-baud eye tracker (Phase 0 = full [cur_A + cur_B], Phase 1 = straddled [prev_B + cur_A])
+    // guarantees >= 75% DPSK eye opening regardless of arbitrary peer boot/baud timing offset!
+    int32_t prev_b_i_[3] = {};
+    int32_t prev_b_q_[3] = {};
+    int32_t prev_sym_i_[2][3] = {};
+    int32_t prev_sym_q_[2][3] = {};
+    int64_t eye_score_[2] = {};
+    int active_phase_ = 0;
     bool has_prev_ = false;
 };
 
@@ -190,6 +196,9 @@ public:
     uint32_t bauds_in_state() const { return state_bauds_; }
     uint32_t rx_valid_frames() const { return rx_valid_frames_; }
     uint32_t tx_frames() const { return tx_frames_; }
+    uint32_t rx_flag_count() const { return hdlc_.flag_count(); }
+    uint32_t rx_galf_count() const { return hdlc_.galf_count(); }
+    uint32_t rx_crc_errors() const { return hdlc_.crc_errors(); }
 
 private:
     void enter_state(State next);

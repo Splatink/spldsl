@@ -119,7 +119,7 @@ void SPLDSL_RAM_FUNC(complex_fft)(ComplexF* x, size_t n, bool inverse) {
 
 // Generic real-valued IFFT of size N using an N/2-point complex IFFT (zero trig calls!).
 template <size_t N>
-void real_ifft_impl(const ComplexF tones[N / 2], int16_t out_time[N], float scale) {
+static __attribute__((always_inline)) inline void real_ifft_impl(const ComplexF tones[N / 2], int16_t out_time[N], float scale) {
     if (!g_twiddles.inited) g_twiddles.init();
     constexpr size_t M = N / 2;
     constexpr size_t kStride = 256 / N;
@@ -162,7 +162,7 @@ void real_ifft_impl(const ComplexF tones[N / 2], int16_t out_time[N], float scal
 
 // Generic real-valued FFT of size N using an N/2-point complex FFT (zero trig calls!).
 template <size_t N>
-void real_fft_impl(const int16_t in_time[N], ComplexF tones[N / 2]) {
+static __attribute__((always_inline)) inline void real_fft_impl(const int16_t in_time[N], ComplexF tones[N / 2]) {
     if (!g_twiddles.inited) g_twiddles.init();
     constexpr size_t M = N / 2;
     constexpr size_t kStride = 256 / N;
@@ -261,11 +261,11 @@ uint16_t pam_decode(int bits_per_axis, float x) {
 
 } // namespace
 
-void real_ifft_256(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale) {
+void SPLDSL_RAM_FUNC(real_ifft_256)(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale) {
     real_ifft_impl<kDsFftN>(tones, out_time, scale);
 }
 
-void real_fft_256(const int16_t in_time[kDsFftN], ComplexF tones[kDsNumTones]) {
+void SPLDSL_RAM_FUNC(real_fft_256)(const int16_t in_time[kDsFftN], ComplexF tones[kDsNumTones]) {
     real_fft_impl<kDsFftN>(in_time, tones);
 }
 
@@ -338,7 +338,7 @@ void SPLDSL_RAM_FUNC(real_fft_64)(const int16_t in_time[kUsFftN], ComplexF tones
 #endif
 }
 
-uint8_t InitPrbs9::next_bit() {
+uint8_t SPLDSL_RAM_FUNC(InitPrbs9::next_bit)() {
     // ITU-T G.992.2 Section 10.2: d_n = d_{n-4} XOR d_{n-9}, period 511.
     uint8_t out = static_cast<uint8_t>((reg_ >> 8) & 1u);
     uint8_t fb = static_cast<uint8_t>(((reg_ >> 8) ^ (reg_ >> 3)) & 1u);
@@ -346,7 +346,7 @@ uint8_t InitPrbs9::next_bit() {
     return out;
 }
 
-ComplexF InitPrbs9::next_4qam() {
+ComplexF SPLDSL_RAM_FUNC(InitPrbs9::next_4qam)() {
     uint8_t b0 = next_bit();
     uint8_t b1 = next_bit();
     // Unit-energy 4-QAM: (+/-0.7071, +/-0.7071)
@@ -369,76 +369,99 @@ uint8_t ShowtimeScrambler23::descramble_bit(uint8_t in_bit) {
     return out;
 }
 
-void ShowtimeScrambler23::scramble_bytes(uint8_t* data, size_t len) {
+void SPLDSL_RAM_FUNC(ShowtimeScrambler23::scramble_bytes)(uint8_t* data, size_t len) {
+    uint32_t reg = reg_;
     for (size_t i = 0; i < len; ++i) {
+        uint8_t in = data[i];
         uint8_t out = 0;
         for (int b = 0; b < 8; ++b) {
-            out |= static_cast<uint8_t>(scramble_bit((data[i] >> b) & 1u) << b);
+            uint8_t fb = static_cast<uint8_t>(((reg >> 17) ^ (reg >> 22)) & 1u);
+            uint8_t ob = static_cast<uint8_t>(((in >> b) & 1u) ^ fb);
+            reg = ((reg << 1) | ob) & 0x7FFFFFu;
+            out |= static_cast<uint8_t>(ob << b);
         }
         data[i] = out;
     }
+    reg_ = reg;
 }
 
-void ShowtimeScrambler23::descramble_bytes(uint8_t* data, size_t len) {
+void SPLDSL_RAM_FUNC(ShowtimeScrambler23::descramble_bytes)(uint8_t* data, size_t len) {
+    uint32_t reg = reg_;
     for (size_t i = 0; i < len; ++i) {
+        uint8_t in = data[i];
         uint8_t out = 0;
         for (int b = 0; b < 8; ++b) {
-            out |= static_cast<uint8_t>(descramble_bit((data[i] >> b) & 1u) << b);
+            uint8_t ib = static_cast<uint8_t>((in >> b) & 1u);
+            uint8_t fb = static_cast<uint8_t>(((reg >> 17) ^ (reg >> 22)) & 1u);
+            reg = ((reg << 1) | ib) & 0x7FFFFFu;
+            out |= static_cast<uint8_t>((ib ^ fb) << b);
         }
         data[i] = out;
     }
+    reg_ = reg;
 }
 
-ComplexF qam_encode(uint8_t num_bits, uint16_t bits) {
+// Precomputed unit-energy QAM normalization constants for b = 0..8 (ZERO std::sqrt() in hot loop!).
+// Even b (2,4,6,8): sqrt(2*(M^2-1)/3) = sqrt(2), sqrt(10), sqrt(42), sqrt(170).
+// Odd b (3,5,7): sqrt(6), sqrt(20), sqrt(82).
+static constexpr float SPLDSL_RAM_DATA("qam_scale") kQamScale[9] = {
+    1.0f, 1.0f,
+    1.414213562f, // b=2 (4-QAM):   sqrt(2)
+    2.449489743f, // b=3 (8-QAM):   sqrt(6)
+    3.162277660f, // b=4 (16-QAM):  sqrt(10)
+    5.099019514f, // b=5 (32-QAM):  sqrt(26)
+    6.480740698f, // b=6 (64-QAM):  sqrt(42)
+    10.29563014f, // b=7 (128-QAM): sqrt(106)
+    13.03840481f  // b=8 (256-QAM): sqrt(170)
+};
+static constexpr float SPLDSL_RAM_DATA("qam_norm") kQamNorm[9] = {
+    1.0f, 1.0f,
+    0.707106781f, // 1/sqrt(2)
+    0.408248290f, // 1/sqrt(6)
+    0.316227766f, // 1/sqrt(10)
+    0.196116135f, // 1/sqrt(26)
+    0.154303350f, // 1/sqrt(42)
+    0.097128586f, // 1/sqrt(106)
+    0.076696499f  // 1/sqrt(170)
+};
+
+ComplexF SPLDSL_RAM_FUNC(qam_encode)(uint8_t num_bits, uint16_t bits) {
     if (num_bits < 2 || num_bits > 8) return {0.0f, 0.0f};
+    const float norm = kQamNorm[num_bits];
     if ((num_bits & 1u) == 0) {
-        // Even bits: rectangular QAM (4-QAM, 16-QAM, 64-QAM, 256-QAM).
-        int half = num_bits / 2;
+        int half = num_bits >> 1;
         uint16_t mask = static_cast<uint16_t>((1u << half) - 1u);
         int i_val = pam_encode(half, bits & mask);
         int q_val = pam_encode(half, (bits >> half) & mask);
-        // Average energy of M-PAM^2 = 2*(M^2 - 1)/3.
-        float m = static_cast<float>(1 << half);
-        float norm = 1.0f / std::sqrt(2.0f * (m * m - 1.0f) / 3.0f);
         return {static_cast<float>(i_val) * norm, static_cast<float>(q_val) * norm};
     }
 
-    // Odd bits (3, 5, 7): ITU-T G.992.2 cross/rectangular constellations.
     if (num_bits == 3) {
-        // 8-QAM (ITU-T G.992.2 Fig. 7-11): 4 inner (+/-1,+/-1) + 4 outer (+/-3,+/-1) or (+/-1,+/-3).
         static constexpr int8_t kI[8] = { 1, -1,  1, -1,  3, -3,  1, -1};
         static constexpr int8_t kQ[8] = { 1,  1, -1, -1,  1, -1,  3, -3};
-        // Average energy = (4*2 + 4*10)/8 = 6.0 -> norm = 1/sqrt(6)
-        constexpr float kNorm = 0.4082482904638631f;
         uint8_t idx = static_cast<uint8_t>(bits & 7u);
-        return {static_cast<float>(kI[idx]) * kNorm, static_cast<float>(kQ[idx]) * kNorm};
+        return {static_cast<float>(kI[idx]) * norm, static_cast<float>(kQ[idx]) * norm};
     }
 
-    // 5-bit (32-QAM) and 7-bit (128-QAM): rectangular (half+1) x (half) grid for clean low-complexity demap.
-    int bx = (num_bits + 1) / 2;
-    int by = num_bits / 2;
+    int bx = (num_bits + 1) >> 1;
+    int by = num_bits >> 1;
     uint16_t mx = static_cast<uint16_t>((1u << bx) - 1u);
     uint16_t my = static_cast<uint16_t>((1u << by) - 1u);
     int i_val = pam_encode(bx, bits & mx);
     int q_val = pam_encode(by, (bits >> bx) & my);
-    float nx = static_cast<float>(1 << bx);
-    float ny = static_cast<float>(1 << by);
-    float avg_e = ((nx * nx - 1.0f) + (ny * ny - 1.0f)) / 3.0f;
-    float norm = 1.0f / std::sqrt(avg_e);
     return {static_cast<float>(i_val) * norm, static_cast<float>(q_val) * norm};
 }
 
-uint16_t qam_decode(uint8_t num_bits, ComplexF pt, float* out_err_sq) {
+uint16_t SPLDSL_RAM_FUNC(qam_decode)(uint8_t num_bits, ComplexF pt, float* out_err_sq) {
     if (num_bits < 2 || num_bits > 8) {
         if (out_err_sq) *out_err_sq = 0.0f;
         return 0;
     }
 
     uint16_t best_bits = 0;
+    const float scale = kQamScale[num_bits];
     if ((num_bits & 1u) == 0) {
-        int half = num_bits / 2;
-        float m = static_cast<float>(1 << half);
-        float scale = std::sqrt(2.0f * (m * m - 1.0f) / 3.0f);
+        int half = num_bits >> 1;
         uint16_t bi = pam_decode(half, pt.re * scale);
         uint16_t bq = pam_decode(half, pt.im * scale);
         best_bits = static_cast<uint16_t>(bi | (bq << half));
@@ -457,11 +480,8 @@ uint16_t qam_decode(uint8_t num_bits, ComplexF pt, float* out_err_sq) {
         if (out_err_sq) *out_err_sq = best_d;
         return best_bits;
     } else {
-        int bx = (num_bits + 1) / 2;
-        int by = num_bits / 2;
-        float nx = static_cast<float>(1 << bx);
-        float ny = static_cast<float>(1 << by);
-        float scale = std::sqrt(((nx * nx - 1.0f) + (ny * ny - 1.0f)) / 3.0f);
+        int bx = (num_bits + 1) >> 1;
+        int by = num_bits >> 1;
         uint16_t bi = pam_decode(bx, pt.re * scale);
         uint16_t bq = pam_decode(by, pt.im * scale);
         best_bits = static_cast<uint16_t>(bi | (bq << bx));
@@ -476,41 +496,43 @@ uint16_t qam_decode(uint8_t num_bits, ComplexF pt, float* out_err_sq) {
     return best_bits;
 }
 
-bool ReedSolomon::encode(const uint8_t* data, size_t k, size_t r, uint8_t* out_codeword) {
+bool SPLDSL_RAM_FUNC(ReedSolomon::encode)(const uint8_t* data, size_t k, size_t r, uint8_t* out_codeword) {
     if (!data || !out_codeword || k == 0 || k + r > kMaxCodeword || r > kMaxParity) return false;
     std::memcpy(out_codeword, data, k);
     if (r == 0) return true;
 
     const auto& g = gf();
-    // Build generator polynomial g(x) = prod_{i=0}^{r-1} (x - alpha^i).
-    uint8_t gen[kMaxParity + 1] = {};
-    gen[0] = 1;
-    for (size_t i = 0; i < r; ++i) {
-        uint8_t root = g.exp[i];
-        for (size_t j = i + 1; j > 0; --j) {
-            gen[j] = static_cast<uint8_t>(gen[j - 1] ^ g.mul(gen[j], root));
+    static uint8_t cached_gen[kMaxParity + 1] = {};
+    static size_t cached_r = 0;
+    if (cached_r != r) {
+        std::memset(cached_gen, 0, sizeof(cached_gen));
+        cached_gen[0] = 1;
+        for (size_t i = 0; i < r; ++i) {
+            uint8_t root = g.exp[i];
+            for (size_t j = i + 1; j > 0; --j) {
+                cached_gen[j] = static_cast<uint8_t>(cached_gen[j - 1] ^ g.mul(cached_gen[j], root));
+            }
+            cached_gen[0] = g.mul(cached_gen[0], root);
         }
-        gen[0] = g.mul(gen[0], root);
+        cached_r = r;
     }
 
-    // Systematic LFSR division: remainder in parity[0..r-1].
     uint8_t parity[kMaxParity] = {};
     for (size_t i = 0; i < k; ++i) {
         uint8_t fb = static_cast<uint8_t>(data[i] ^ parity[r - 1]);
         for (size_t j = r - 1; j > 0; --j) {
-            parity[j] = static_cast<uint8_t>(parity[j - 1] ^ g.mul(fb, gen[j]));
+            parity[j] = static_cast<uint8_t>(parity[j - 1] ^ g.mul(fb, cached_gen[j]));
         }
-        parity[0] = g.mul(fb, gen[0]);
+        parity[0] = g.mul(fb, cached_gen[0]);
     }
 
-    // Append parity bytes (highest degree first so codeword(alpha^i) == 0).
     for (size_t i = 0; i < r; ++i) {
         out_codeword[k + i] = parity[r - 1 - i];
     }
     return true;
 }
 
-int ReedSolomon::decode(uint8_t* codeword, size_t n, size_t r) {
+int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) {
     if (!codeword || n == 0 || n > kMaxCodeword || r > kMaxParity || r >= n) return -1;
     if (r == 0) return 0;
 
@@ -634,7 +656,7 @@ int ReedSolomon::decode(uint8_t* codeword, size_t n, size_t r) {
     return static_cast<int>(L);
 }
 
-uint8_t crc8_g992(const uint8_t* data, size_t len, uint8_t init) {
+uint8_t SPLDSL_RAM_FUNC(crc8_g992)(const uint8_t* data, size_t len, uint8_t init) {
     uint8_t crc = init;
     for (size_t i = 0; i < len; ++i) {
         crc ^= data[i];
@@ -646,12 +668,12 @@ uint8_t crc8_g992(const uint8_t* data, size_t len, uint8_t init) {
     return crc;
 }
 
-uint8_t atm_hec(const uint8_t hdr4[4]) {
+uint8_t SPLDSL_RAM_FUNC(atm_hec)(const uint8_t hdr4[4]) {
     // ITU-T I.432.1: CRC-8 (x^8 + x^2 + x + 1 = 0x07) XOR coset 0x55.
     return static_cast<uint8_t>(crc8_g992(hdr4, 4, 0x00u) ^ 0x55u);
 }
 
-void atm_make_idle_cell(uint8_t out_cell[kAtmCellBytes]) {
+void SPLDSL_RAM_FUNC(atm_make_idle_cell)(uint8_t out_cell[kAtmCellBytes]) {
     out_cell[0] = 0x00;
     out_cell[1] = 0x00;
     out_cell[2] = 0x00;
@@ -685,32 +707,29 @@ void atm_parse_header(const uint8_t hdr[kAtmHeaderBytes], uint8_t& out_vpi, uint
     out_pti = static_cast<uint8_t>((hdr[3] >> 1) & 0x07u);
 }
 
-void AtmScrambler43::scramble(uint8_t* payload, size_t len) {
+void SPLDSL_RAM_FUNC(AtmScrambler43::scramble)(uint8_t* payload, size_t len) {
+    // Byte-at-a-time x^43 + 1 self-synchronizing scrambler (exact bit-for-bit match with MSB-first loop, 8x faster!).
+    uint64_t reg = reg_;
+    constexpr uint64_t kMask43 = (1ULL << 43) - 1ULL;
     for (size_t i = 0; i < len; ++i) {
-        uint8_t out = 0;
-        for (int b = 7; b >= 0; --b) {
-            uint8_t in_bit = static_cast<uint8_t>((payload[i] >> b) & 1u);
-            uint8_t tap = static_cast<uint8_t>((reg_ >> 42) & 1u);
-            uint8_t sbit = static_cast<uint8_t>(in_bit ^ tap);
-            reg_ = ((reg_ << 1) | sbit) & ((1ULL << 43) - 1ULL);
-            out |= static_cast<uint8_t>(sbit << b);
-        }
-        payload[i] = out;
+        uint8_t tap = static_cast<uint8_t>((reg >> 35) & 0xFFu);
+        uint8_t s = static_cast<uint8_t>(payload[i] ^ tap);
+        reg = ((reg << 8) | s) & kMask43;
+        payload[i] = s;
     }
+    reg_ = reg;
 }
 
-void AtmScrambler43::descramble(uint8_t* payload, size_t len) {
+void SPLDSL_RAM_FUNC(AtmScrambler43::descramble)(uint8_t* payload, size_t len) {
+    uint64_t reg = reg_;
+    constexpr uint64_t kMask43 = (1ULL << 43) - 1ULL;
     for (size_t i = 0; i < len; ++i) {
-        uint8_t out = 0;
-        for (int b = 7; b >= 0; --b) {
-            uint8_t in_bit = static_cast<uint8_t>((payload[i] >> b) & 1u);
-            uint8_t tap = static_cast<uint8_t>((reg_ >> 42) & 1u);
-            uint8_t dbit = static_cast<uint8_t>(in_bit ^ tap);
-            reg_ = ((reg_ << 1) | in_bit) & ((1ULL << 43) - 1ULL);
-            out |= static_cast<uint8_t>(dbit << b);
-        }
-        payload[i] = out;
+        uint8_t in = payload[i];
+        uint8_t tap = static_cast<uint8_t>((reg >> 35) & 0xFFu);
+        payload[i] = static_cast<uint8_t>(in ^ tap);
+        reg = ((reg << 8) | in) & kMask43;
     }
+    reg_ = reg;
 }
 
 void AtmCellDelineator::reset() {
@@ -724,7 +743,7 @@ void AtmCellDelineator::reset() {
     hec_errors_ = 0;
 }
 
-bool AtmCellDelineator::push_byte(uint8_t byte, uint8_t out_cell[kAtmCellBytes]) {
+bool SPLDSL_RAM_FUNC(AtmCellDelineator::push_byte)(uint8_t byte, uint8_t out_cell[kAtmCellBytes]) {
     if (state_ == State::Hunt) {
         // Slide 5-byte window looking for a valid HEC.
         if (pos_ < kAtmHeaderBytes) {

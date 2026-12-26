@@ -59,11 +59,12 @@ bool PicoFddHal::init() {
     sm_config_set_out_shift(&c, true, true, 20); // Shift right, autopull at 20 bits (10 pairs/word)
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
 
-    // Exact integer PIO divider from 110.400 MHz clk_sys:
-    // - ATU-C (1.104 MHz baseband): clkdiv = 5 -> 22.080 MHz (20 pairs/sample = 2 words/sample)
-    // - ATU-R (276 kHz baseband):   clkdiv = 8 -> 13.800 MHz (50 pairs/sample = 5 words/sample)
-    const float div = is_atu_c_ ? 5.0f : 8.0f;
-    words_per_sample_ = is_atu_c_ ? 2u : 5u;
+    // Exact integer PIO divider from 110.400 MHz clk_sys (11.040 MHz bit-pair clock on BOTH boards!):
+    // - ATU-C (1.104 MHz baseband): clkdiv = 10 -> 11.040 MHz (10 pairs/sample = 1 word/sample)
+    // - ATU-R (276 kHz baseband):   clkdiv = 10 -> 11.040 MHz (40 pairs/sample = 4 words/sample,
+    //   1.104 MHz noise-shaping rate keeps local TX quantization noise out of 172..276 kHz DS RX band!)
+    const float div = 10.0f;
+    words_per_sample_ = is_atu_c_ ? 1u : 4u;
     sm_config_set_clkdiv(&c, div);
     pio_sm_init(pio_, sm_, pio_offset_, &c);
 
@@ -103,16 +104,16 @@ void PicoFddHal::configure_phase(bool g994_mode) {
 
     if (g994_mode_) {
         tx_block_samples_ = is_atu_c_ ? 276u : 69u; // 250 us @ 1.104 MHz / 276 kHz
-        rx_block_samples_ = is_atu_c_ ? 69u : 120u; // 250 us @ 276 kHz / 480 kHz
+        rx_block_samples_ = 120u;                   // 250 us @ 480 kHz on BOTH boards (65 kHz local-TX guard!)
     } else {
         tx_block_samples_ = is_atu_c_ ? g992::kDsSymLen : g992::kUsSymLen; // 272 / 68 samples
         rx_block_samples_ = g992::kUsSymLen;                               // 68 samples @ 276 kHz
     }
 
     // Keep clk_adc on 48.000 MHz pll_usb on both RP2040 and RP2350 (100% within datasheet spec):
-    // - 480.000 kHz (RP2040 ATU-R G.994.1): DIV = 99.0 -> 48 MHz / 100 = 480,000.00 Hz (0 ppm)
-    // - 276.000 kHz (all G.992.2 DMT & ATU-C G.994.1): DIV = 172.91304 -> 275,998.38 Hz (-5.8 ppm)
-    if (g994_mode_ && !is_atu_c_) {
+    // - 480.000 kHz (both boards during G.994.1): DIV = 99.0 -> 48 MHz / 100 = 480,000.00 Hz (0 ppm)
+    // - 276.000 kHz (both boards during G.992.2 DMT): DIV = 172.91304 -> 275,998.38 Hz (-5.8 ppm)
+    if (g994_mode_) {
         adc_set_clkdiv(99.0f);
     } else {
         adc_set_clkdiv(48000000.0f / 276000.0f - 1.0f);
@@ -174,22 +175,26 @@ void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_10bit_ring)(const int16_t* samples_q
     int32_t e1 = sd_e1_;
     int32_t e2 = sd_e2_;
     size_t wr = tx_wr_idx_;
-    const int subs = static_cast<int>(words_per_sample_);
+    const bool four_words = (words_per_sample_ == 4u);
+
+    auto step_pdm = [&](int32_t xs) {
+        int32_t u = xs + (e1 << 1) - e2;
+        int32_t k = (u + 512) >> 10;
+        if (k < 0) k = 0; else if (k > 10) k = 10;
+        int32_t err = u - (k << 10);
+        if (err > 1024) err = 1024; else if (err < -1024) err = -1024;
+        e2 = e1; e1 = err;
+        tx_ring_[wr] = kPdmDiff10[k];
+        wr = (wr + 1u) & (kTxRingWords - 1u);
+    };
 
     for (size_t i = 0; i < count; ++i) {
         int32_t xs = ((static_cast<int32_t>(samples_q15[i]) + 32768) * 5) >> 5;
-        for (int s = 0; s < subs; ++s) {
-            int32_t u = xs + (e1 << 1) - e2;
-            int32_t k = (u + 512) >> 10;
-            if (k < 0) k = 0;
-            else if (k > 10) k = 10;
-            int32_t err = u - (k << 10);
-            if (err > 1024) err = 1024;
-            else if (err < -1024) err = -1024;
-            e2 = e1;
-            e1 = err;
-            tx_ring_[wr] = kPdmDiff10[k];
-            wr = (wr + 1u) & (kTxRingWords - 1u);
+        step_pdm(xs);
+        if (four_words) {
+            step_pdm(xs);
+            step_pdm(xs);
+            step_pdm(xs);
         }
     }
 
@@ -210,15 +215,23 @@ size_t SPLDSL_RAM_FUNC(PicoFddHal::exchange_block)(const int16_t* tx_samples_q15
         dma_hw->ch[rx_dma_chan_].transfer_count = 0x0FFFFFFFu;
     }
 
-    // 2. Write next TX block into the hardware TX ring ahead of DMA read cursor.
+    // 2. Write next TX block into the hardware TX ring — NEVER skip a TX block!
+    // If DMA read cursor overtook write cursor (queued > kTxRingWords/2), snap write cursor ahead cleanly
+    // instead of waiting for a full ring wrap (~1.5 ms).
     const size_t n_tx = (tx_count < tx_block_samples_) ? tx_count : tx_block_samples_;
+    const size_t tx_words = n_tx * words_per_sample_;
     const uintptr_t tx_base = reinterpret_cast<uintptr_t>(tx_ring_);
-    const size_t tx_rd = ((dma_hw->ch[tx_dma_chan_].read_addr - tx_base) >> 2) & (kTxRingWords - 1u);
-    const size_t queued = (tx_wr_idx_ - tx_rd) & (kTxRingWords - 1u);
-    // Keep TX write cursor 1..2 blocks ahead of hardware DMA read cursor (self-healing if clock drifts by 5 ppm).
-    if (queued < n_tx * words_per_sample_ * 2u) {
-        expand_pdm_10bit_ring(tx_samples_q15, n_tx);
+    while (true) {
+        size_t tx_rd = ((dma_hw->ch[tx_dma_chan_].read_addr - tx_base) >> 2) & (kTxRingWords - 1u);
+        size_t queued = (tx_wr_idx_ - tx_rd) & (kTxRingWords - 1u);
+        if (queued > kTxRingWords / 2u) {
+            tx_wr_idx_ = (tx_rd + tx_words) & (kTxRingWords - 1u);
+            break;
+        }
+        if (queued < tx_words * 2u) break;
+        tight_loop_contents();
     }
+    expand_pdm_10bit_ring(tx_samples_q15, n_tx);
 
     if (pio_->fdebug & (1u << (PIO_FDEBUG_TXSTALL_LSB + sm_))) {
         ++tx_stalls_;

@@ -129,6 +129,7 @@ public:
     // Access negotiated tables for inspection/testing.
     const uint8_t* tx_bits_table() const { return bits_tx_; }
     const uint8_t* rx_bits_table() const { return bits_rx_; }
+    const g994::HandshakeSession& g994_session() const { return g994_session_; }
 
 private:
     void enter_tx_state(InitState next);
