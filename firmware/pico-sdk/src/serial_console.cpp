@@ -1,4 +1,5 @@
 #include "serial_console.hpp"
+#include "spldsl/version.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -669,7 +670,7 @@ void SerialConsole::start_session(uint64_t now_us, bool show_banner) {
     cli_hist_pos_ = -1;
     write_str("\x1b[?25h");
     if (show_banner) {
-        write_fmt("\r\n%sSPLDSL Mini-ADSL Console%s (%s, %s)\r\n"
+        write_fmt("\r\n%sSPLDSL Console " SPLDSL_BUILD_VERSION "%s (%s, %s)\r\n"
                   "Type '?' for help or 'enable' for privileged EXEC.\r\n\r\n",
                   kAnsiBold, kAnsiReset, hostname_, role_name(dsl_cfg_.role));
     }

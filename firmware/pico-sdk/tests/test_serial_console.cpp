@@ -1,4 +1,5 @@
 #include "serial_console.hpp"
+#include "spldsl/version.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -91,6 +92,9 @@ void test_ios_workflows() {
         expect(cmd, "Invalid input");
         assert(c.cli_mode() == SerialConsole::CliMode::User);
     }
+    expect("show version\r", "SPLDSL Firmware " SPLDSL_BUILD_VERSION " (");
+    expect("show version brief extra\r", "Invalid input");
+    assert(c.cli_mode() == SerialConsole::CliMode::User);
     expect("\032en\rsh priv\r", "level is 15\r\nR#");
     expect("sh i\r", "Ambiguous command");
     expect("sh ip int\r", "Incomplete command");
@@ -198,6 +202,7 @@ void test_console_session_lifecycle() {
     h.clear_out();
     console.on_rx_byte('\r', t += 10000);
     assert(console.session_active());
+    assert(h.out.find("SPLDSL Console " SPLDSL_BUILD_VERSION) != std::string::npos);
     assert(h.out.find("SPLDSL-PICO-A>") != std::string::npos);
 
     // `exit` closes session cleanly; pressing Enter reconnects
@@ -303,7 +308,7 @@ void test_cisco_cli() {
     // Tab completion: "sh\t" -> "show ", "ver\t" -> "version ", "br\t" -> "brief "
     h.clear_out();
     feed_str(console, "sh\tver\tbr\r", t);
-    assert(h.out.find("SPLDSL Mini-ADSL |") != std::string::npos);
+    assert(h.out.find("SPLDSL " SPLDSL_BUILD_VERSION " |") != std::string::npos);
 
     // Bidirectional TX + RX bandwidth test via `test bandwidth start` & `show bandwidth`
     h.clear_tx();

@@ -1,4 +1,5 @@
 #include "serial_console.hpp"
+#include "spldsl/version.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -93,7 +94,7 @@ constexpr CmdHelp kConfigIfCmds[] = {
     {"ip", "Global IP configuration"},
     {"default",  "Restore all dsl 0 line settings to defaults"},
     {"do",       "Run an EXEC command from interface configuration mode"},
-    {"dsl",      "Configure ADSL/DMT line parameters (role, margin, mod, sra, tones...)"},
+    {"dsl",      "Configure SPLDSL line parameters (role, margin, mod, sra, tones...)"},
     {"end",      "Exit configuration mode to EXEC"},
     {"exit",     "Exit interface configuration mode"},
     {"no",       "Negate a setting (no shutdown, no dsl sra, no dsl tone <k>)"},
@@ -168,7 +169,7 @@ constexpr CmdHelp kShowSubCmds[] = {
     {"running-config", "Show current operating configuration (brief)"},
     {"startup-config", "Show saved flash configuration (brief)"},
     {"privilege",      "Show current privilege level"},
-    {"version",        "Show firmware and Mini-ADSL PHY information (brief)"},
+    {"version",        "Show firmware and SPLDSL PHY information (brief)"},
 };
 
 constexpr CmdHelp kShowIpSubCmds[] = {
@@ -1479,13 +1480,13 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         format_uptime(static_cast<uint32_t>((now_us - boot_us_) / 1000000ULL), up, sizeof(up));
         bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         if (brief) {
-            write_fmt("SPLDSL Mini-ADSL | %s (%s) | up %s | %u/26 tones | %s\r\n",
+            write_fmt("SPLDSL " SPLDSL_BUILD_VERSION " | %s (%s) | up %s | %u/26 tones | %s\r\n",
                       hostname_, role_name(dsl_cfg_.role), up,
                       static_cast<unsigned>(raw_stats_.active_tones),
                       modulation_name(raw_stats_.max_mod_bits));
             return;
         }
-        write_fmt("SPLDSL Mini-ADSL (TDD-DMT / CSS / Direct PIO Digital) Firmware\r\n"
+        write_fmt("SPLDSL Firmware " SPLDSL_BUILD_VERSION " (TDD-DMT / CSS / Direct PIO Digital)\r\n"
                   "  Hostname     : %s (default: %s)\r\n"
                   "  Node Role    : %s\r\n"
                   "  Uptime       : %s\r\n"

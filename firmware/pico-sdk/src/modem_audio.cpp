@@ -4,7 +4,7 @@ namespace spldsl {
 
 namespace {
 
-// Deterministic pseudo-random frequency table for authentic ADSL/V.34 training screech.
+// Deterministic pseudo-random frequency table for modem training screech.
 constexpr uint16_t kTrainingFreqs[] = {
     1200, 2400, 1650, 980, 2225, 1400, 2800, 1850,
     1100, 2550, 1500, 2100, 1300, 2650, 1750, 920,

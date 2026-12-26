@@ -22,7 +22,7 @@ constexpr size_t kMacHeaderBytes = 7;
 constexpr size_t kBitloadPayloadBytes = 1 + PhyDmt::kPackedBitloadBytes + 6;
 constexpr size_t kCodec2_450PackedBytes = 5; // Two 18-bit (40 ms) Codec2 450 bps frames = 36 bits = 5 bytes (80 ms)
 constexpr size_t kVerifyTargetBytes = 160;   // Bit-loaded PRBS verification payload (exercises multi-symbol PAPR + SCO)
-constexpr uint8_t kDefaultSnrMarginDb = 2;   // Baseline ADSL SNR margin (dB) above nominal AWGN thresholds
+constexpr uint8_t kDefaultSnrMarginDb = 2;   // Baseline SPLDSL SNR margin (dB) above nominal AWGN thresholds
 constexpr uint8_t kMaxVerifyAttempts = 2;    // Failed bit-loaded verify attempts before +3 dB margin backoff
 constexpr uint8_t kMaxMarginBackoffDb = 12;  // Maximum automatic SNR margin backoff during Training
 constexpr uint64_t kLinkTimeoutUs = 2500000; // 2.5 s without valid RX -> drop back to Offline

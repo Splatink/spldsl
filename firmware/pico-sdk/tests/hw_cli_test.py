@@ -1,4 +1,4 @@
-"""Live hardware verification for two wired SPLDSL Mini-ADSL Pico boards over USB CLI.
+"""Live hardware verification for two wired SPLDSL Pico boards over USB CLI.
 
 Requires pyserial. Close any open serial terminals on the boards before running.
 Verifies Showtime lock on both boards, `show interfaces brief`, `show dsl tones brief`,

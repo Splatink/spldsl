@@ -1,0 +1,3 @@
+#pragma once
+
+#define SPLDSL_BUILD_VERSION "@VERSION@"

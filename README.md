@@ -1,6 +1,6 @@
-# SPLDSL — Mini-ADSL (TDD-DMT / OFDM) Copper Wireline Modem
+# SPLDSL (Splat-DSL) Copper Wireline Modem
 
-Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico 2 W (RP2350, Master, `SPLDSL-RP2350-A`)** and **Pico W (RP2040, Slave, `SPLDSL-RP2040-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
+SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico 2 W (RP2350, Master, `SPLDSL-RP2350-A`)** and **Pico W (RP2040, Slave, `SPLDSL-RP2040-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
 
 ## Hardware Wiring (Both Boards — Differential TDD)
 - **TX+ / TX−**:
@@ -24,7 +24,7 @@ Dual-core **Mini-ADSL (TDD-DMT / OFDM)** wireline modem (`core/libspldsl`) for *
 - **Core 0**: Single-threaded TinyUSB composite device exposing **CDC-ACM 0** (`"SPLDSL CLI"`, Cisco IOS-like serial console) and **CDC-NCM** (`"SPLDSL Ethernet"`, standard L2 USB Ethernet adapter with MS OS 2.0 `WINNCM` auto-binding on Windows), minimal built-in RFC 2131 DHCPv4 server, and `GPIO15` status LED.
 - **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 differential Sigma-Delta TX, 500 kS/s round-robin (250 kS/s/wire) differential ADC DMA RX (`48 MHz / 96`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
 - **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
-- **ADSL Handshake & Master-Selected PHYs**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, Master-authoritative line profile & per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged. There is **no automatic PHY picking or fallback**: the default PHY is **DMT**, and the **Master** can explicitly select **Chirp Spread Spectrum (`CSS-SF4`)** (for extreme low-SNR / high-RC lines, `7.8 kbps` raw) or **Direct PIO Digital** (`3.125 Mbps` 8N1 complementary differential UART-framed bytes over `pio1`, driving `GPIO26`/`GPIO27` directly at `2 mA` on the line side of the `10 kΩ` DAC resistors to bypass the RC filter and RP2350-E9 for ultra-fast speeds over a clean link) via `dsl phy <dmt|css|digital>`. The Slave automatically detects and locks onto whichever PHY the Master dials with.
+- **SPLDSL Handshake & Master-Selected PHYs**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, Master-authoritative line profile & per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged. There is **no automatic PHY picking or fallback**: the default PHY is **DMT**, and the **Master** can explicitly select **Chirp Spread Spectrum (`CSS-SF4`)** (for extreme low-SNR / high-RC lines, `7.8 kbps` raw) or **Direct PIO Digital** (`3.125 Mbps` 8N1 complementary differential UART-framed bytes over `pio1`, driving `GPIO26`/`GPIO27` directly at `2 mA` on the line side of the `10 kΩ` DAC resistors to bypass the RC filter and RP2350-E9 for ultra-fast speeds over a clean link) via `dsl phy <dmt|css|digital>`. The Slave automatically detects and locks onto whichever PHY the Master dials with.
 
 ## Showtime timing and rate changes
 
@@ -112,6 +112,14 @@ python -m venv /tmp/spldsl-serial
 /tmp/spldsl-serial/bin/python -m pip install pyserial
 /tmp/spldsl-serial/bin/python firmware/pico-sdk/tests/hw_cli_test.py
 ```
+
+## Firmware versions
+
+The root [VERSION](VERSION) file sets the release number for the native build and both Pico images. Use `MAJOR.MINOR.PATCH` with decimal components and no leading zeros. Bump the patch for fixes, the minor for compatible features, and the major for breaking changes. Reset lower components to zero when bumping a higher one.
+
+The USB banner, `show version` and `show version brief` display the build version. Git builds append `+g<commit>` and add `-dirty` when tracked files have local changes. Builds without Git metadata use the release number alone. Compare both boards’ build versions when troubleshooting the link.
+
+To release, update `VERSION`, commit the change, tag the commit as `vMAJOR.MINOR.PATCH` and build both boards from the same clean checkout. Use `picotool info spldsl_pico.uf2` to check the release number in each image. The flash configuration and telemetry formats have independent versions.
 
 ## Building & Flashing
 

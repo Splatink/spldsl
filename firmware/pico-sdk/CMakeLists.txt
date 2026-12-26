@@ -23,7 +23,8 @@ else()
 endif()
 
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
-project(spldsl_pico C CXX ASM)
+include(../../cmake/Version.cmake)
+project(spldsl_pico VERSION ${SPLDSL_VERSION} LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -85,6 +86,9 @@ target_link_libraries(spldsl_pico
     tinyusb_device
 )
 
+spldsl_add_version(spldsl_pico)
+pico_set_program_name(spldsl_pico "SPLDSL")
+pico_set_program_version(spldsl_pico "${SPLDSL_VERSION}")
 pico_enable_stdio_usb(spldsl_pico 0)
 pico_enable_stdio_uart(spldsl_pico 0)
 pico_add_extra_outputs(spldsl_pico)

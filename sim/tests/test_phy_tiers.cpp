@@ -51,7 +51,7 @@ static void test_fft64_q15_roundtrip() {
 }
 
 static void test_fec_burst_recovery() {
-    const std::string msg = "Hello Mini-ADSL DMT copper wire 12345!";
+    const std::string msg = "Hello SPLDSL DMT copper wire 12345678!";
     auto coded = fec_encode_bits(reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
 
     // Inject a 6-bit consecutive burst error.
@@ -406,7 +406,7 @@ int main() {
     test_bit_loading_thresholds();
     test_bit_loading_pack_roundtrip();
     test_dmt_channel("bench_10cm", ChannelParams::bench_10cm(), 101,
-                     "Mini-ADSL 64-QAM bench 10k+22pF RC filter verified!! 1234567890", 6);
+                     "SPLDSL 64-QAM bench at 10k+22pF RC filter verified!! 1234567890", 6);
     test_dmt_channel("copper_200m", ChannelParams::copper_200m(), 202,
                      "Adaptive bit-loading over 200m frequency-selective copper wire!", 1);
     test_dmt_channel("fence_500m_earth", ChannelParams::fence_500m_earth(), 303,

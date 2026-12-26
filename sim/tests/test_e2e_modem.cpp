@@ -155,7 +155,7 @@ int main() {
     };
 
     // 1. Handshake (Offline -> Dialing -> Training -> Showtime) + 64B ARQ text + 3x8B coalesced voice!
-    const std::string msg1 = "Hello Mini-ADSL DMT over 10k+22pF copper wire with 16-QAM!!12345"; // 64 bytes
+    const std::string msg1 = "Hello SPLDSL DMT over 10k+22pF copper wire with 16-QAM!!12345678"; // 64 bytes
     auto ble_txt = make_ble_text_packet(1, reinterpret_cast<const uint8_t*>(msg1.data()), msg1.size());
     nodeA.on_ble_tx_write(ble_txt.data(), ble_txt.size());
 

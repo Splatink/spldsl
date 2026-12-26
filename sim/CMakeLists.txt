@@ -29,6 +29,7 @@ add_executable(test_serial_console
     ../firmware/pico-sdk/src/usb_net.cpp
 )
 target_include_directories(test_serial_console PRIVATE ../firmware/pico-sdk/src)
+spldsl_add_version(test_serial_console)
 target_link_libraries(test_serial_console PRIVATE spldsl_core)
 add_test(NAME test_serial_console COMMAND test_serial_console)
 

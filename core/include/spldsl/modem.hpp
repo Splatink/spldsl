@@ -13,7 +13,7 @@
 
 namespace spldsl {
 
-// Top-level Mini-ADSL (TDD-DMT / OFDM) Modem tying together HAL, DMT PHY, TDD MAC, and BLE GATT.
+// Top-level SPLDSL (TDD-DMT / OFDM) Modem tying together HAL, DMT PHY, TDD MAC, and BLE GATT.
 class Modem {
 public:
     using EthRxFn = void (*)(const uint8_t* frame, size_t len, void* user);

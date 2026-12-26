@@ -13,7 +13,7 @@ constexpr const char* kBleCharTxUuid      = "7e570002-5b1d-4d51-a100-00000000000
 constexpr const char* kBleCharRxUuid      = "7e570003-5b1d-4d51-a100-000000000001";
 constexpr const char* kBleCharStatsUuid   = "7e570004-5b1d-4d51-a100-000000000001";
 
-constexpr uint8_t kStatsMagicV2 = 0xA6; // Mini-ADSL DMT/CSS telemetry format (214B base + 16B ext + 1B phy_mode + 2B voice)
+constexpr uint8_t kStatsMagicV2 = 0xA6; // SPLDSL DMT/CSS telemetry format (214B base + 16B ext + 1B phy_mode + 2B voice)
 constexpr size_t kStatsPacketBytes = 233;
 constexpr size_t kSpeedTestPacketBytes = 21;
 

@@ -90,7 +90,7 @@ struct SpeedTestStatus {
     uint8_t phase = 0;        // 0 = TX, 1 = RX
 };
 
-// ADSL-style Offline -> Dialing -> Training (Sounding, Bit-Loading & Verification) -> Showtime MAC.
+// SPLDSL Offline -> Dialing -> Training (Sounding, Bit-Loading & Verification) -> Showtime MAC.
 class MacTdd {
 public:
     static constexpr uint8_t kSoundingSteps = 32; // Steps 0..31: wideband channel sounding (trimmed linear NSR)
