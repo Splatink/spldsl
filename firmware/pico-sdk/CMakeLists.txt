@@ -1,25 +1,20 @@
 cmake_minimum_required(VERSION 3.16)
 
-# Target board: pico_w (RP2040) or pico2_w (RP2350).
-if(NOT DEFINED PICO_BOARD)
-    set(PICO_BOARD pico2_w)
+set(PICO_BOARD pico2_w CACHE STRING "SPLDSL board")
+if(NOT PICO_BOARD STREQUAL "pico2_w")
+    message(FATAL_ERROR "SPLDSL requires a Pico 2 W (PICO_BOARD=pico2_w)")
 endif()
 
-# Node role: MASTER (Node A) or SLAVE (Node B).
-if(NOT DEFINED SPLDSL_NODE_ROLE)
-    if(PICO_BOARD STREQUAL "pico2_w")
-        set(SPLDSL_NODE_ROLE "MASTER")
-    else()
-        set(SPLDSL_NODE_ROLE "SLAVE")
-    endif()
-endif()
-
+set(SPLDSL_NODE_ROLE MASTER CACHE STRING "MASTER or SLAVE")
+set_property(CACHE SPLDSL_NODE_ROLE PROPERTY STRINGS MASTER SLAVE)
 if(SPLDSL_NODE_ROLE STREQUAL "MASTER")
     set(SPLDSL_NODE_SUFFIX "A")
     set(SPLDSL_IS_MASTER 1)
-else()
+elseif(SPLDSL_NODE_ROLE STREQUAL "SLAVE")
     set(SPLDSL_NODE_SUFFIX "B")
     set(SPLDSL_IS_MASTER 0)
+else()
+    message(FATAL_ERROR "SPLDSL_NODE_ROLE must be MASTER or SLAVE")
 endif()
 
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
@@ -31,11 +26,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 pico_sdk_init()
 
-if(PICO_PLATFORM MATCHES "^rp2350")
-    set(SPLDSL_CPU_NAME "RP2350")
-else()
-    set(SPLDSL_CPU_NAME "RP2040")
+if(NOT PICO_PLATFORM MATCHES "^rp2350-arm")
+    message(FATAL_ERROR "SPLDSL requires the RP2350 Arm target")
 endif()
+set(SPLDSL_CPU_NAME "RP2350")
 set(SPLDSL_NODE_NAME "SPLDSL-${SPLDSL_CPU_NAME}-${SPLDSL_NODE_SUFFIX}")
 
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../core" spldsl_core_build)

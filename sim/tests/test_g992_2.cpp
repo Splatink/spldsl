@@ -224,14 +224,12 @@ int handshake(G992Modem& c, G992Modem& r) {
     return blocks / g994::kBlocksPerSymbol;
 }
 
-// End-to-end FDD simulation: ATU-C (RP2350) <-> ATU-R (either full-rate simulated peer OR RP2040 276 kHz Zone-2).
-void run_e2e_fdd_test(bool rp2040_subnyquist, bool add_echo_and_noise, const char* label) {
+void run_e2e_fdd_test(bool add_echo_and_noise, const char* label) {
     RxCapture cap_c{}, cap_r{};
     G992Modem atu_c, atu_r;
 
     G992Config cfg_c{};
     cfg_c.is_atu_c = true;
-    cfg_c.rx_subnyquist_276k = false;
     cfg_c.target_snr_margin_db = 6;
     cfg_c.max_bits_per_tone = 6;
     cfg_c.rs_parity_bytes = 4;
@@ -239,7 +237,6 @@ void run_e2e_fdd_test(bool rp2040_subnyquist, bool add_echo_and_noise, const cha
 
     G992Config cfg_r{};
     cfg_r.is_atu_c = false;
-    cfg_r.rx_subnyquist_276k = rp2040_subnyquist;
     cfg_r.target_snr_margin_db = 6;
     cfg_r.max_bits_per_tone = 6;
     cfg_r.rs_parity_bytes = 4;
@@ -274,11 +271,10 @@ void run_e2e_fdd_test(bool rp2040_subnyquist, bool add_echo_and_noise, const cha
             rx_c[i] = static_cast<int16_t>(v);
         }
 
-        // ATU-R RX: either full-rate 1.104 MHz (272 samples) or RP2040 276 kHz Zone-2 (68 samples, decimated by 4).
-        size_t rx_r_n = rp2040_subnyquist ? kUsSymLen : kDsSymLen;
+        size_t rx_r_n = kDsSymLen;
         for (size_t i = 0; i < rx_r_n; ++i) {
-            float remote = 0.25f * static_cast<float>(rp2040_subnyquist ? tx_c[i * 4] : tx_c[i]);
-            float echo = add_echo_and_noise ? (0.75f * static_cast<float>(rp2040_subnyquist ? tx_r[i] : tx_r[i / 4])) : 0.0f;
+            float remote = 0.25f * static_cast<float>(tx_c[i]);
+            float echo = add_echo_and_noise ? (0.75f * static_cast<float>(tx_r[i / 4])) : 0.0f;
             int32_t v = static_cast<int32_t>(std::lround(remote + echo + awgn(rng)));
             if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
             rx_r[i] = static_cast<int16_t>(v);
@@ -547,10 +543,8 @@ int main() {
     test_reed_solomon();
     test_atm_tc_and_scrambler();
     test_g994_hdlc_and_messages();
-    run_e2e_fdd_test(false, false, "RP2350 ATU-C <-> Full-Rate simulated ATU-R (clean)");
-    run_e2e_fdd_test(false, true,  "RP2350 ATU-C <-> Full-Rate simulated ATU-R (echo+AWGN)");
-    run_e2e_fdd_test(true,  false, "RP2350 ATU-C <-> RP2040 276k Zone-2 ATU-R (clean)");
-    run_e2e_fdd_test(true,  true,  "RP2350 ATU-C <-> RP2040 276k Zone-2 ATU-R (echo+AWGN)");
+    run_e2e_fdd_test(false, "RP2350 ATU-C <-> Full-Rate simulated ATU-R (clean)");
+    run_e2e_fdd_test(true,  "RP2350 ATU-C <-> Full-Rate simulated ATU-R (echo+AWGN)");
     run_e2e_414k_test(0, 0.0, "missing allocation", true);
     run_e2e_414k_test(0,  0.0,  "aligned+0ppm");
     run_e2e_414k_test(37, 0.0,  "delay37+0ppm");

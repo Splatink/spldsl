@@ -15,11 +15,7 @@
 #endif
 
 #ifndef USBD_PID
-#if PICO_RP2040
-#define USBD_PID (0x000B)
-#else
 #define USBD_PID (0x000C)
-#endif
 #endif
 
 #ifndef USBD_MANUFACTURER

@@ -8,10 +8,9 @@
 namespace spldsl::pico {
 
 // Exact ITU-T G.992.2 system clock (12 MHz XOSC * 92 / 10 = 110.400 MHz exact, 0 ppm).
-// Valid on both RP2040 (<=133 MHz) and RP2350 (<=150 MHz).
 constexpr uint32_t kG992SysClockKhz = 110400;
 
-// Full-Duplex (FDD) Copper Line HAL for ITU-T G.994.1 + G.992.2 (G.lite) on Pico W & Pico 2 W:
+// Full-Duplex (FDD) Copper Line HAL for ITU-T G.994.1 + G.992.2 (G.lite) on Pico 2 W:
 // - Uses hardware-wrapped DMA ring buffers (512 B RX ring, 8 KB TX ring) for zero-gap continuous
 //   full-duplex streaming with hardware-enforced memory bounds (impossible to overrun SRAM).
 // - PIO1 differential 1-bit Sigma-Delta DAC TX (GPIO20 TX+, GPIO21 TX-) at 11.040 MHz (ATU-C,

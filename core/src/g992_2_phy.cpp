@@ -41,47 +41,6 @@ struct FftTwiddles {
 
 static FftTwiddles SPLDSL_RAM_DATA("g992_twiddles") g_twiddles;
 
-#if !SPLDSL_USE_FPU_DSP
-// Fast Q15 32-point complex FFT/IFFT in SRAM for Cortex-M0+ (RP2040, no hardware FPU).
-void SPLDSL_RAM_FUNC(complex_fft32_q15)(int32_t re[32], int32_t im[32], bool inverse) {
-    if (!g_twiddles.inited) g_twiddles.init();
-    for (size_t i = 1, j = 0; i < 32; ++i) {
-        size_t bit = 16;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            std::swap(re[i], re[j]);
-            std::swap(im[i], im[j]);
-        }
-    }
-    const int32_t sign = inverse ? 1 : -1;
-    for (size_t len = 2; len <= 32; len <<= 1) {
-        size_t half = len >> 1;
-        size_t step = 256 / len;
-        for (size_t i = 0; i < 32; i += len) {
-            for (size_t j = 0; j < half; ++j) {
-                size_t idx = j * step;
-                int32_t wr = g_twiddles.cos_q15[idx];
-                int32_t wi = sign * g_twiddles.sin_q15[idx];
-                int32_t ur = re[i + j], ui = im[i + j];
-                int32_t xr = re[i + j + half], xi = im[i + j + half];
-                int32_t vr = (int64_t(xr) * wr - int64_t(xi) * wi) >> 15;
-                int32_t vi = (int64_t(xr) * wi + int64_t(xi) * wr) >> 15;
-                re[i + j]        = ur + vr;
-                im[i + j]        = ui + vi;
-                re[i + j + half] = ur - vr;
-                im[i + j + half] = ui - vi;
-            }
-        }
-    }
-    if (inverse) {
-        for (size_t i = 0; i < 32; ++i) {
-            re[i] >>= 5;
-            im[i] >>= 5;
-        }
-    }
-}
-#endif
 
 // In-place radix-2 Cooley-Tukey complex FFT/IFFT for power-of-2 sizes (N = 32 or 128), zero trig calls!
 // Unrolls stage 1 (len=2, W=1) and stage 2 (len=4, W=1, +/-j) for zero multiplies on the first 2 stages!
@@ -315,72 +274,11 @@ void SPLDSL_RAM_FUNC(real_fft_256)(const int16_t in_time[kDsFftN], ComplexF tone
 }
 
 void SPLDSL_RAM_FUNC(real_ifft_64)(const ComplexF tones[kUsNumTones], int16_t out_time[kUsFftN], float scale) {
-#if SPLDSL_USE_FPU_DSP
     real_ifft_impl<kUsFftN>(tones, out_time, scale);
-#else
-    if (!g_twiddles.inited) g_twiddles.init();
-    int32_t cr[32], ci[32];
-    // Scale tones by 0.25 before 32-pt Q15 IFFT so intermediate butterflies never overflow int32_t!
-    const float qscale = scale * 0.25f;
-    int32_t tr[32] = {}, ti[32] = {};
-    for (size_t k = 0; k < 32; ++k) {
-        if (tones[k].re != 0.0f) tr[k] = static_cast<int32_t>(tones[k].re * qscale);
-        if (tones[k].im != 0.0f) ti[k] = static_cast<int32_t>(tones[k].im * qscale);
-    }
-    cr[0] = (tr[0] + ti[0]) >> 1;
-    ci[0] = (tr[0] - ti[0]) >> 1;
-    for (size_t k = 1; k < 32; ++k) {
-        int32_t xr = tr[k], xi = ti[k];
-        int32_t yr = tr[32 - k], yi = -ti[32 - k];
-        int32_t sr = (xr + yr) >> 1;
-        int32_t si = (xi + yi) >> 1;
-        int32_t dr = (xr - yr) >> 1;
-        int32_t di = (xi - yi) >> 1;
-        int32_t wr = g_twiddles.cos_q15[k * 4];
-        int32_t wi = g_twiddles.sin_q15[k * 4];
-        cr[k] = sr + ((-wi * dr - wr * di) >> 15);
-        ci[k] = si + (( wr * dr - wi * di) >> 15);
-    }
-    complex_fft32_q15(cr, ci, true);
-    for (size_t i = 0; i < 32; ++i) {
-        int32_t v0 = cr[i] * 4;
-        int32_t v1 = ci[i] * 4;
-        if (v0 > 32767) v0 = 32767; else if (v0 < -32767) v0 = -32767;
-        if (v1 > 32767) v1 = 32767; else if (v1 < -32767) v1 = -32767;
-        out_time[2 * i]     = static_cast<int16_t>(v0);
-        out_time[2 * i + 1] = static_cast<int16_t>(v1);
-    }
-#endif
 }
 
 void SPLDSL_RAM_FUNC(real_fft_64)(const int16_t in_time[kUsFftN], ComplexF tones[kUsNumTones]) {
-#if SPLDSL_USE_FPU_DSP
     real_fft_impl<kUsFftN>(in_time, tones);
-#else
-    if (!g_twiddles.inited) g_twiddles.init();
-    int32_t cr[32], ci[32];
-    for (size_t i = 0; i < 32; ++i) {
-        cr[i] = in_time[2 * i] >> 3;
-        ci[i] = in_time[2 * i + 1] >> 3;
-    }
-    complex_fft32_q15(cr, ci, false);
-    tones[0].re = static_cast<float>((cr[0] + ci[0]) * 8);
-    tones[0].im = static_cast<float>((cr[0] - ci[0]) * 8);
-    for (size_t k = 1; k < 32; ++k) {
-        int32_t zr = cr[k], zi = ci[k];
-        int32_t xr = cr[32 - k], xi = -ci[32 - k];
-        int32_t er = (zr + xr) >> 1;
-        int32_t ei = (zi + xi) >> 1;
-        int32_t or_ = (zi - xi) >> 1;
-        int32_t oi = -(zr - xr) >> 1;
-        int32_t wr =  g_twiddles.cos_q15[k * 4];
-        int32_t wi = -g_twiddles.sin_q15[k * 4];
-        int32_t tr = (int64_t(wr) * or_ - int64_t(wi) * oi) >> 15;
-        int32_t ti = (int64_t(wr) * oi + int64_t(wi) * or_) >> 15;
-        tones[k].re = static_cast<float>((er + tr) * 8);
-        tones[k].im = static_cast<float>((ei + ti) * 8);
-    }
-#endif
 }
 
 void SPLDSL_RAM_FUNC(complex_fft16_q15)(int32_t re[16], int32_t im[16]) {
@@ -471,8 +369,7 @@ void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF to
         zi[k + 32] = ai[k] - half_si - ji;
     }
 
-    // Only unpack the requested band. On the M0+ even conversion from
-    // integer to float is a software routine.
+    // Only unpack the requested band.
     if (first == 0) {
         tones[0].re = static_cast<float>((zr[0] + zi[0]) * 8);
         tones[0].im = static_cast<float>((zr[0] - zi[0]) * 8);
@@ -972,7 +869,6 @@ void TimeEchoCanceller::reset() {
 void SPLDSL_RAM_FUNC(TimeEchoCanceller::process)(const int16_t* local_tx_276k, int16_t* rx_inout, size_t count,
                                                  bool adapt, float mu) {
     if (!local_tx_276k || !rx_inout || count == 0) return;
-    // mu in Q15 (e.g. 0.25 -> 8192); use shift-based normalization for fast Cortex-M0+ execution.
     (void)mu;
 
     for (size_t n = 0; n < count; ++n) {

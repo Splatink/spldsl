@@ -189,7 +189,7 @@ LineMetrics analyze_line_waveform(const uint16_t* adc_samples, size_t count) {
 
     // Rough noise floor estimate from quietest 16-sample segment.
     // For 16 12-bit samples, both 16 * sum(x^2) and sum(x)^2 fit in
-    // uint32_t. Keep soft float out of the RP2040 capture loop.
+    // uint32_t. Keep soft float out of the ADC capture loop.
     uint32_t min_scaled_var = UINT32_MAX;
     for (size_t i = 0; i + 16 <= count; i += 16) {
         uint32_t total = 0, squares = 0;

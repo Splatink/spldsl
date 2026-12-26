@@ -10,7 +10,7 @@ namespace spldsl {
 namespace {
 
 // K=5, Rate-1/2 optimal convolutional polynomials (octal 27 and 35, d_free = 7).
-// 16 trellis states -> 4-8x faster Viterbi decoding on RP2040/RP2350 with uint16_t traceback!
+// 16 trellis states -> 4-8x faster Viterbi decoding on RP2350 with uint16_t traceback!
 constexpr uint8_t kPoly0 = 0x17; // 0b10111 (octal 27)
 constexpr uint8_t kPoly1 = 0x1D; // 0b11101 (octal 35)
 constexpr size_t kTailBits = 4;

@@ -196,22 +196,12 @@ private:
     float snr_per_tone_db_[kDmtNumTones] = {};
     uint8_t snr_per_tone_q2_[kDmtNumTones] = {};
     uint8_t spectrum_[kSpectrumBins] = {};
-#if SPLDSL_USE_FPU_DSP
     float eq_re_[kDmtNumTones] = {};
     float eq_im_[kDmtNumTones] = {};
     float tone_llr_scale_[kDmtNumTones] = {};
     float filt_slope_rad_ = 0.0f;
     float slope0_ = 0.0f;
     float last_slope_ = 0.0f;
-#else
-    int32_t rx_gain_q8_ = 256;
-    int32_t eq_re_q22_[kDmtNumTones] = {};
-    int32_t eq_im_q22_[kDmtNumTones] = {};
-    int32_t tone_llr_scale_[kDmtNumTones] = {};
-    int32_t filt_slope_q19_ = 0;
-    int32_t slope0_ = 0;
-    int32_t last_slope_ = 0;
-#endif
 };
 
 } // namespace spldsl

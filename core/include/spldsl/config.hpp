@@ -12,19 +12,6 @@
 #define SPLDSL_RAM_DATA(name)
 #endif
 
-// Target-specific DSP/FPU feature switches:
-// - RP2350 (Cortex-M33, armv8-m.main+fp+dsp): uses hardware single-precision FPU
-//   and Cortex-M33 DSP/SAT instructions for faster, higher-precision PHY processing.
-// - RP2040 (Cortex-M0+, no FPU): uses the zero-float Q12/Q15 integer DSP path.
-// Both paths produce and decode identical wire waveforms.
-#ifndef SPLDSL_USE_FPU_DSP
-#if defined(__ARM_FP) && (__ARM_FP & 4)
-#define SPLDSL_USE_FPU_DSP 1
-#else
-#define SPLDSL_USE_FPU_DSP 0
-#endif
-#endif
-
 #if defined(__ARM_FEATURE_SAT) && __ARM_FEATURE_SAT
 #define SPLDSL_HAS_ARM_SAT 1
 #else
@@ -63,7 +50,7 @@ constexpr size_t kMaxTextPayload = 64;
 constexpr size_t kMaxVoicePayload = 252;
 
 // Maximum TX / ADC RX burst buffer size in samples.
-// 10240 samples @ 250 kHz = 40.96 ms (covers 512B QPSK / 1024B 16-QAM & 64-QAM bursts & fits in RP2040 SRAM).
+// 10240 samples @ 250 kHz = 40.96 ms (covers 512B QPSK / 1024B 16-QAM & 64-QAM bursts & fits in RP2350 SRAM).
 constexpr size_t kMaxBurstSamples = 10240;
 
 // Telemetry visualization buffer sizes (total BLE stats packet = 214 bytes, single MTU notify).

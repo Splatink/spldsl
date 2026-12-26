@@ -69,7 +69,6 @@ void G992Modem::set_config(const G992Config& cfg) {
     bool role_changed = cfg.medley_cache != cfg_.medley_cache ||
                         cfg.medley_capacity != cfg_.medley_capacity ||
                         (cfg.rx_414k != cfg_.rx_414k) || (cfg.is_atu_c != cfg_.is_atu_c) ||
-                        (cfg.rx_subnyquist_276k != cfg_.rx_subnyquist_276k) ||
                         (cfg.admin_up != cfg_.admin_up);
     cfg_ = cfg;
     if (role_changed) {
@@ -308,8 +307,6 @@ void G992Modem::enter_rx_state(InitState next) {
         if (!cfg_.rx_414k) rx_sym_offset_ = rx_sym_len();
         medley_slip_one_ = false;
         std::memset(medley_h_acc_, 0, sizeof(medley_h_acc_));
-        std::memset(medley_h_z3_, 0, sizeof(medley_h_z3_));
-        std::memset(medley_h_z4_, 0, sizeof(medley_h_z4_));
         std::memset(snr_acc_sig_, 0, sizeof(snr_acc_sig_));
         std::memset(snr_acc_err_, 0, sizeof(snr_acc_err_));
     } else if (next == InitState::Showtime) {
@@ -351,7 +348,7 @@ void G992Modem::build_msg1(uint8_t* out, size_t& out_bits) const {
     out[1] = cfg_.target_snr_margin_db;
     out[2] = cfg_.rs_parity_bytes;
     out[3] = cfg_.max_bits_per_tone;
-    out[4] = cfg_.rx_subnyquist_276k ? 0x01u : 0x00u;
+    out[4] = 0;
     out[5] = crc8_g992(out, 5);
     out_bits = 48;
 }
@@ -531,7 +528,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_dmt_rx)(const int16_t* rx_samples, size_
         if (tx_state_ == InitState::Pilot1) {
             adapt = cfg_.is_atu_c ? (tx_syms_ < kPilot1Syms / 2) : (tx_syms_ >= kPilot1Syms / 2);
         }
-        if (n_copy >= kDsSymLen && !cfg_.is_atu_c && !cfg_.rx_subnyquist_276k) {
+        if (n_copy >= kDsSymLen && !cfg_.is_atu_c) {
             tdec_.process(last_tx_full_, cleaned, kDsSymLen, adapt, 0.25f);
         } else if (n_copy >= kUsSymLen) {
             tdec_.process(last_tx_276k_, cleaned, kUsSymLen, adapt, 0.25f);
@@ -546,7 +543,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_dmt_rx)(const int16_t* rx_samples, size_
         last_scope_[i] = static_cast<int8_t>(v);
     }
 
-    if (n_copy >= kDsSymLen && !cfg_.is_atu_c && !cfg_.rx_subnyquist_276k && !cfg_.rx_414k) {
+    if (n_copy >= kDsSymLen && !cfg_.is_atu_c && !cfg_.rx_414k) {
         // Full-rate 1.104 MHz downstream receiver (256-pt FFT, bins 0..127).
         real_fft_256(cleaned + kDsCp, out_tones);
     } else if (cfg_.rx_414k && n_copy >= kRx414SymLen) {
@@ -602,16 +599,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_dmt_rx)(const int16_t* rx_samples, size_
         ComplexF bins[kUsNumTones] = {};
         real_fft_64(rx_hist_ + rx_sym_offset_ + kUsCp, bins);
 
-        if (cfg_.is_atu_c) {
-            // ATU-C receives Upstream directly in Zone 1 (tones 0..31).
-            std::memcpy(out_tones, bins, sizeof(bins));
-        } else {
-            // RP2040 ATU-R receives Downstream tones 33..63 in Zone 2 (conjugate-flipped: bin b <-> tone 64 - b).
-            for (size_t b = 1; b < kUsNumTones; ++b) {
-                size_t ds_tone = 64 - b;
-                out_tones[ds_tone] = {bins[b].re, -bins[b].im};
-            }
-        }
+        if (cfg_.is_atu_c) std::memcpy(out_tones, bins, sizeof(bins));
     }
 
     // Lightweight integer spectrum update (zero sqrt/log10 in real-time 246 us DMT loop!).
@@ -704,7 +692,7 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
         }
         uint8_t bit = (dot < 0.0f) ? 1u : 0u;
         // Decision-directed phase tracking during RATES2/MSG2/B&G (140 ms = up to 250 deg crystal drift!).
-        if (rx_state_ >= InitState::Rates2 && !(cfg_.rx_subnyquist_276k && !cfg_.rx_414k && !cfg_.is_atu_c)) {
+        if (rx_state_ >= InitState::Rates2) {
             const float sgn = bit ? -1.0f : 1.0f;
             // Stagger the narrow-band equalizer updates across four symbols.
             const size_t stride = cfg_.rx_414k ? 4 : 1;
@@ -825,7 +813,7 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
             if (medley_syms_rx_ < kEcTrainEnd) {
                 ++medley_syms_rx_;
             } else if (medley_syms_rx_ < kCpAlignEnd) {
-                if (!cfg_.rx_414k && (cfg_.is_atu_c || cfg_.rx_subnyquist_276k)) {
+                if (!cfg_.rx_414k && cfg_.is_atu_c) {
                     constexpr size_t slen = kUsSymLen;
                     constexpr size_t cp_n = kUsCp;
                     constexpr size_t fft_n = kUsFftN;
@@ -855,45 +843,18 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
                 }
                 ++medley_syms_rx_;
             } else if (medley_syms_rx_ < kHTrainEnd) {
-                if (cfg_.rx_subnyquist_276k && !cfg_.rx_414k && !cfg_.is_atu_c) {
-                    // Joint 3-zone NLMS (Zone 2 = 64-b, Zone 3 = 64+b, Zone 4 = 128-b):
-                    // Three unit-energy QAM points give a total norm of three.
-                    constexpr float kStep = 0.22f / 3.0f;
-                    for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
-                        if (k == rx_pilot_tone()) continue;
-                        size_t b = 64 - k;
-                        ComplexF z2 = exp_rx[k];
-                        ComplexF z3 = {exp_rx[64 + b].re, -exp_rx[64 + b].im};
-                        ComplexF z4 = exp_rx[128 - b];
-                        float yr = (medley_h_acc_[k].re * z2.re - medley_h_acc_[k].im * z2.im) +
-                                   (medley_h_z3_[b].re * z3.re - medley_h_z3_[b].im * z3.im) +
-                                   (medley_h_z4_[b].re * z4.re - medley_h_z4_[b].im * z4.im);
-                        float yi = (medley_h_acc_[k].re * z2.im + medley_h_acc_[k].im * z2.re) +
-                                   (medley_h_z3_[b].re * z3.im + medley_h_z3_[b].im * z3.re) +
-                                   (medley_h_z4_[b].re * z4.im + medley_h_z4_[b].im * z4.re);
-                        float er = rx_tones[k].re - yr;
-                        float ei = rx_tones[k].im - yi;
-                        medley_h_acc_[k].re += kStep * (er * z2.re + ei * z2.im);
-                        medley_h_acc_[k].im += kStep * (ei * z2.re - er * z2.im);
-                        medley_h_z3_[b].re  += kStep * (er * z3.re + ei * z3.im);
-                        medley_h_z3_[b].im  += kStep * (ei * z3.re - er * z3.im);
-                        medley_h_z4_[b].re  += kStep * (er * z4.re + ei * z4.im);
-                        medley_h_z4_[b].im  += kStep * (ei * z4.re - er * z4.im);
-                    }
-                } else {
-                    // Average the channel over recent symbols to track phase drift.
-                    const bool first_h = (medley_syms_rx_ == kCpAlignEnd);
-                    const float alpha = first_h ? 1.0f : 0.125f;
-                    for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
-                        if (k == rx_pilot_tone()) continue;
-                        float hr = rx_tones[k].re * exp_rx[k].re + rx_tones[k].im * exp_rx[k].im;
-                        float hi = rx_tones[k].im * exp_rx[k].re - rx_tones[k].re * exp_rx[k].im;
-                        if (first_h) {
-                            medley_h_acc_[k] = {hr, hi};
-                        } else {
-                            medley_h_acc_[k].re = (1.0f - alpha) * medley_h_acc_[k].re + alpha * hr;
-                            medley_h_acc_[k].im = (1.0f - alpha) * medley_h_acc_[k].im + alpha * hi;
-                        }
+                // Average the channel over recent symbols to track phase drift.
+                const bool first_h = (medley_syms_rx_ == kCpAlignEnd);
+                const float alpha = first_h ? 1.0f : 0.125f;
+                for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
+                    if (k == rx_pilot_tone()) continue;
+                    float hr = rx_tones[k].re * exp_rx[k].re + rx_tones[k].im * exp_rx[k].im;
+                    float hi = rx_tones[k].im * exp_rx[k].re - rx_tones[k].re * exp_rx[k].im;
+                    if (first_h) {
+                        medley_h_acc_[k] = {hr, hi};
+                    } else {
+                        medley_h_acc_[k].re = (1.0f - alpha) * medley_h_acc_[k].re + alpha * hr;
+                        medley_h_acc_[k].im = (1.0f - alpha) * medley_h_acc_[k].im + alpha * hi;
                     }
                 }
                 ++medley_syms_rx_;
@@ -910,20 +871,9 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
                     }
                 }
             } else {
-                const bool track_sco = !(cfg_.rx_subnyquist_276k && !cfg_.rx_414k && !cfg_.is_atu_c);
                 for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
                     if (k == rx_pilot_tone()) continue;
                     ComplexF rk = rx_tones[k];
-                    if (!track_sco) {
-                        // Cancel known aliased Zone 3 & Zone 4 MEDLEY tones to measure true Showtime SNR!
-                        size_t b = 64 - k;
-                        ComplexF z3 = {exp_rx[64 + b].re, -exp_rx[64 + b].im};
-                        ComplexF z4 = exp_rx[128 - b];
-                        rk.re -= (medley_h_z3_[b].re * z3.re - medley_h_z3_[b].im * z3.im) +
-                                 (medley_h_z4_[b].re * z4.re - medley_h_z4_[b].im * z4.im);
-                        rk.im -= (medley_h_z3_[b].re * z3.im + medley_h_z3_[b].im * z3.re) +
-                                 (medley_h_z4_[b].re * z4.im + medley_h_z4_[b].im * z4.re);
-                    }
                     // 1. Measure out-of-sample prediction error BEFORE updating h_est_!
                     float yr = rk.re * feq_showtime_[k].re - rk.im * feq_showtime_[k].im;
                     float yi = rk.re * feq_showtime_[k].im + rk.im * feq_showtime_[k].re;
@@ -933,17 +883,15 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
                     snr_acc_err_[k] += er * er + ei * ei;
 
                     // Update the channel only after measuring the prediction error.
-                    if (track_sco) {
-                        constexpr float kAlpha = 0.125f;
-                        float hr = rk.re * exp_rx[k].re + rk.im * exp_rx[k].im;
-                        float hi = rk.im * exp_rx[k].re - rk.re * exp_rx[k].im;
-                        h_est_[k].re = (1.0f - kAlpha) * h_est_[k].re + kAlpha * hr;
-                        h_est_[k].im = (1.0f - kAlpha) * h_est_[k].im + kAlpha * hi;
-                        float mag2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
-                        if (mag2 > 1e-3f) {
-                            feq_showtime_[k] = {h_est_[k].re / mag2, -h_est_[k].im / mag2};
-                            feq_[k] = feq_showtime_[k];
-                        }
+                    constexpr float kAlpha = 0.125f;
+                    float hr = rk.re * exp_rx[k].re + rk.im * exp_rx[k].im;
+                    float hi = rk.im * exp_rx[k].re - rk.re * exp_rx[k].im;
+                    h_est_[k].re = (1.0f - kAlpha) * h_est_[k].re + kAlpha * hr;
+                    h_est_[k].im = (1.0f - kAlpha) * h_est_[k].im + kAlpha * hi;
+                    float mag2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
+                    if (mag2 > 1e-3f) {
+                        feq_showtime_[k] = {h_est_[k].re / mag2, -h_est_[k].im / mag2};
+                        feq_[k] = feq_showtime_[k];
                     }
                 }
                 ++medley_syms_rx_;
@@ -1258,7 +1206,6 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
             float hr = rx_tones[k].re * reverb_rx_[k].re + rx_tones[k].im * reverb_rx_[k].im;
             float hi = rx_tones[k].im * reverb_rx_[k].re - rx_tones[k].re * reverb_rx_[k].im;
             sig_e += hr * hr + hi * hi;
-            if (cfg_.rx_subnyquist_276k) continue;
             const float alpha = 0.25f;
             h_est_[k].re = (1.0f - alpha) * h_est_[k].re + alpha * hr;
             h_est_[k].im = (1.0f - alpha) * h_est_[k].im + alpha * hi;

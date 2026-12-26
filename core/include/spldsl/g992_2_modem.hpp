@@ -46,8 +46,7 @@ enum class AtmUserTag : uint8_t {
 };
 
 struct G992Config {
-    bool is_atu_c = true;            // true = ATU-C (RP2350 Master), false = ATU-R (RP2040 Slave)
-    bool rx_subnyquist_276k = false; // true on 276 kHz Zone-2 bandpass RX (sim / legacy)
+    bool is_atu_c = true;            // true = ATU-C (RP2350 Master), false = ATU-R (RP2350 Slave)
     // Optional caller-owned storage for one period of the narrow-band training signal.
     int16_t* medley_cache = nullptr;
     size_t medley_capacity = 0;
@@ -172,12 +171,12 @@ private:
     size_t rx_num_tones() const { return cfg_.is_atu_c ? kUsNumTones : kDsNumTones; }
     size_t rx_first_tone() const {
         if (cfg_.is_atu_c) return kUsFirstTone;
-        return cfg_.rx_414k ? kRx414DsFirstTone : (cfg_.rx_subnyquist_276k ? 33 : kDsFirstTone);
+        return cfg_.rx_414k ? kRx414DsFirstTone : kDsFirstTone;
     }
     size_t rx_last_tone() const {
         if (cfg_.is_atu_c) return cfg_.rx_414k && g994_session_.peer_is_spldsl() ? kRx414UsLastTone : kUsLastTone;
         if (cfg_.rx_414k) return kRx414DsLastTone;
-        return cfg_.rx_subnyquist_276k ? 63 : kDsLastTone;
+        return kDsLastTone;
     }
     size_t rx_pilot_tone() const { return cfg_.is_atu_c ? kUsPilotTone : kDsPilotTone; }
     size_t rx_sym_len() const { return cfg_.rx_414k ? kRx414SymLen : kUsSymLen; }
@@ -224,8 +223,6 @@ private:
     ComplexF feq_showtime_[kDsNumTones] = {}; // Alias-free 1-tap FEQ learned from MEDLEY for Showtime
     ComplexF h_est_[kDsNumTones] = {};     // Estimated channel H[k]
     ComplexF medley_h_acc_[kDsNumTones] = {}; // Orthogonal PRBS channel accumulator during MEDLEY
-    ComplexF medley_h_z3_[kUsNumTones] = {};  // Zone 3 (64+b) channel estimate for RP2040 sub-Nyquist MEDLEY
-    ComplexF medley_h_z4_[kUsNumTones] = {};  // Zone 4 (128-b) channel estimate for RP2040 sub-Nyquist MEDLEY
     float snr_acc_sig_[kDsNumTones] = {};
     float snr_acc_err_[kDsNumTones] = {};
     float snr_db_tone_[kDsNumTones] = {};
