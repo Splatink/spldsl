@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "pico/bootrom.h"
+#include "pico/time.h"
 #include "pico/unique_id.h"
 #include "tusb.h"
 
@@ -218,6 +219,10 @@ const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
 
 void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *p_line_coding) {
     if (itf == 0 && p_line_coding && p_line_coding->bit_rate == 1200) {
+        // The control transfer has been acknowledged. Drop the pull-up long
+        // enough for the host to retire both ACM and NCM before ROM USB starts.
+        tud_disconnect();
+        sleep_ms(100);
         reset_usb_boot(0, 0);
     }
 }

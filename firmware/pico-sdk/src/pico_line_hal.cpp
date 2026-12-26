@@ -1,4 +1,5 @@
 #include "pico_line_hal.hpp"
+#include "analog_rx.hpp"
 #include "sigma_delta_tx.hpp"
 
 #include "hardware/adc.h"
@@ -366,10 +367,19 @@ bool PicoLineHal::transmit_analog_stream(size_t total_samples, TxSampleProducer 
 }
 
 size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
-    if (!out_adc || max_count == 0) return 0;
+    if (digital_mode_ || !out_adc || max_count == 0) return 0;
 
     if (dma_active_) {
+        // Only count overflows while DMA is still consuming samples. After
+        // completion the free-running ADC can legitimately fill the FIFO.
+        const bool overflow = (adc_hw->fcs & ADC_FCS_OVER_BITS) != 0;
         if (dma_channel_is_busy(dma_chan_)) {
+            if (overflow) {
+                // A missing conversion can reverse the ADC0/1 pairing mid-burst.
+                ++adc_overs_;
+                set_line_high_z();
+                return 0;
+            }
             // Early-stop end-of-burst detection: once the peer finishes TX and releases
             // TX+/TX- to High-Z, stop DMA after ~768 us of silence instead of waiting full 40.96 ms.
             size_t total_raw = rx_window_samples_ * 2;
@@ -385,7 +395,7 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
                     prev = cur;
                 }
                 last_checked_written_ = written;
-                if (sum_abs_diff < 95u * 40u) {
+                if (quiet_window(sum_abs_diff)) {
                     ++quiet_chunks_;
                 } else {
                     quiet_chunks_ = 0;
@@ -439,7 +449,7 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
         prev_v = v;
         if (i < 7) sleep_us(1);
     }
-    if ((max_v - min_v) >= 400 && slew_sum >= 450) {
+    if (wake_detected(max_v - min_v, slew_sum)) {
         start_adc_dma();
     }
     return 0;
@@ -558,23 +568,7 @@ size_t PicoLineHal::receive_digital(uint8_t* out_bytes, size_t max_count) {
     }
 
     bool done = !dma_channel_is_busy(dma_chan_);
-    if (!done && written >= PhyDigital::kHeaderBytes + PhyDigital::kCrcBytes) {
-        // Early-complete as soon as a full framed [0xA5][0x5A][len][payload][crc16] is received.
-        for (size_t pos = 0; pos + PhyDigital::kHeaderBytes <= written; ++pos) {
-            if (dig_rx_buf[pos] != PhyDigital::kSync0 ||
-                dig_rx_buf[pos + 1] != PhyDigital::kSync1) {
-                continue;
-            }
-            size_t plen = static_cast<size_t>(dig_rx_buf[pos + 2]) |
-                          (static_cast<size_t>(dig_rx_buf[pos + 3]) << 8);
-            if (plen >= 1 && plen <= PhyDigital::kMaxPayloadBytes) {
-                if (pos + PhyDigital::kHeaderBytes + plen + PhyDigital::kCrcBytes <= written) {
-                    done = true;
-                    break;
-                }
-            }
-        }
-    }
+    if (!done) done = PhyDigital::capture_complete(dig_rx_buf, written);
     if (!done && written > 0 && now_us >= dig_rx_last_change_us_ &&
         (now_us - dig_rx_last_change_us_) >= 120) {
         done = true;

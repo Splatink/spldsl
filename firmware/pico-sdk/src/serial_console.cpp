@@ -171,7 +171,8 @@ void SerialConsole::compute_throughput_kbps(uint64_t now_us, float& tx_kbps, flo
 }
 
 void SerialConsole::smooth_stats(const StatsSnapshot& snap, uint64_t now_us) {
-    if (!has_stats_ || snap.link_state != LinkState::Showtime) {
+    if (!has_stats_ || snap.link_state != LinkState::Showtime ||
+        smooth_stats_.link_state != LinkState::Showtime || smooth_stats_.phy_mode != snap.phy_mode) {
         smooth_stats_ = snap;
         last_stats_us_ = now_us;
         return;

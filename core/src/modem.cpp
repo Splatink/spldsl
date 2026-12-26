@@ -17,39 +17,21 @@ Modem::Modem(ILineHal& line_hal, IBleHal& ble_hal, IClockHal& clock_hal, const M
 }
 
 void Modem::set_config(const ModemConfig& cfg) {
-    bool needs_reset = (cfg.role != mac_.config().role) ||
-                       (cfg.admin_up != mac_.config().admin_up) ||
-                       (cfg.snr_margin_db != mac_.config().snr_margin_db) ||
-                       (cfg.max_mod_bits != mac_.config().max_mod_bits) ||
-                       (cfg.tone_mask != mac_.config().tone_mask) ||
-                       (cfg.phy_mode != mac_.config().phy_mode);
-    mac_.set_config(cfg);
-    if (needs_reset) {
-        stats_.rx_bitrate_bps = 0;
-        stats_.tx_bitrate_bps = 0;
-        stats_.rtt_ms = 0;
-        stats_.link_state = LinkState::Idle;
-        std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
-        std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
-        slave_probe_digital_ = false;
-        slave_probe_switch_us_ = 0;
-    }
-    line_hal_.set_digital_mode(cfg.role != NodeRole::Slave && cfg.phy_mode == PhyMode::Digital);
-    if (!cfg.admin_up) {
-        line_hal_.set_line_high_z();
-    }
-    awaiting_reply_ = false;
-    next_master_tx_us_ = 0;
+    // A live timing or telemetry change must not abort RX or steal the peer's turn.
+    if (mac_.set_config(cfg)) reset_line();
 }
 
 void Modem::retrain() {
     mac_.retrain();
-    stats_.rx_bitrate_bps = 0;
-    stats_.tx_bitrate_bps = 0;
-    stats_.rtt_ms = 0;
-    stats_.link_state = LinkState::Idle;
-    std::memset(stats_.snr_per_tone, 0, sizeof(stats_.snr_per_tone));
-    std::memset(stats_.bits_per_tone, 0, sizeof(stats_.bits_per_tone));
+    reset_line();
+}
+
+void Modem::reset_line() {
+    slave_probe_digital_ = false;
+    slave_probe_switch_us_ = 0;
+    line_hal_.set_digital_mode(mac_.phy_mode() == PhyMode::Digital);
+    line_hal_.set_line_high_z();
+    sync_stats_from_mac();
     awaiting_reply_ = false;
     next_master_tx_us_ = 0;
 }
@@ -110,7 +92,7 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
                         cfg.voice_codec_policy = static_cast<VoiceCodecPolicy>(data[16]);
                     }
                     set_config(cfg);
-                } else {
+                } else if (action <= 1) {
                     if (data[2] == 1 || data[2] == 2) {
                         cfg.role = static_cast<NodeRole>(data[2]);
                     }
@@ -155,6 +137,14 @@ void Modem::sync_stats_from_mac() {
     stats_.active_voice_codec = mac_.active_voice_codec();
     stats_.voice_codec_policy = mac_.active_voice_codec_policy();
 
+    if (stats_.link_state == LinkState::Idle || stats_.phy_mode == PhyMode::Digital) {
+        // Never carry an old analog capture across disconnects or into PIO mode.
+        stats_.signal_vpp_mv = stats_.dc_offset_mv = stats_.noise_floor_db = 0;
+        stats_.rc_rise_time_us = stats_.clock_drift_ppm = stats_.snr_db = 0;
+        stats_.attenuation_db = stats_.preamble_noise_mv = 0;
+        std::memset(stats_.scope, 0, sizeof(stats_.scope));
+        std::memset(stats_.spectrum, 0, sizeof(stats_.spectrum));
+    }
     if (stats_.link_state == LinkState::Idle) {
         stats_.tx_bitrate_bps = 0;
         stats_.rx_bitrate_bps = 0;
@@ -354,25 +344,19 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
         return false;
     };
 
-    if (cur_phy == PhyMode::Css) {
-        if (!try_css() && !is_master) {
-            // Slave detects if Master switched back to DMT (e.g., new Dial).
-            if (try_dmt()) {
-                bool is_dial = (rx_payload_len >= 1 && (rx_payload[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::Dial));
-                if (mac_.link_state() != LinkState::Idle && mac_.link_state() != LinkState::Dialing && !is_dial) {
-                    rx_valid = false;
-                }
-            }
-        }
-    } else {
-        if (!try_dmt() && !is_master) {
-            // Slave detects if Master selected CSS (e.g., CSS Dial).
-            if (try_css()) {
-                bool is_dial = (rx_payload_len >= 1 && (rx_payload[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::Dial));
-                if (mac_.link_state() != LinkState::Idle && mac_.link_state() != LinkState::Dialing && !is_dial) {
-                    rx_valid = false;
-                }
-            }
+    const bool css_first = cur_phy == PhyMode::Css;
+    const bool decoded = css_first ? try_css() : try_dmt();
+    if (!decoded && !is_master) {
+        // An unsuccessful probe must not replace the active decoder's CRC
+        // or truncation diagnosis with the other PHY's expected no-sync.
+        const uint8_t primary_failure = fail_stage;
+        const bool alternate = css_first ? try_dmt() : try_css();
+        const bool dial = alternate && rx_payload_len &&
+                          (rx_payload[0] & 0x07u) == static_cast<uint8_t>(MacFrameType::Dial);
+        if (!alternate || (!dial && mac_.link_state() != LinkState::Idle &&
+                           mac_.link_state() != LinkState::Dialing)) {
+            rx_valid = false;
+            fail_stage = primary_failure;
         }
     }
 
@@ -473,11 +457,6 @@ bool Modem::process_rx_digital(const uint8_t* wire_bytes, size_t count) {
             if (eth_rx_fn_) eth_rx_fn_(eth_frame, eth_len, eth_rx_user_);
         });
 
-    stats_.snr_db = 0.0f;
-    stats_.attenuation_db = 0.0f;
-    stats_.preamble_noise_mv = 0.0f;
-    stats_.clock_drift_ppm = 0.0f;
-    std::memset(stats_.snr_per_tone, 0, kDmtNumTones);
     sync_stats_from_mac();
     publish_stats_if_due(now_us);
     return accepted;
@@ -486,14 +465,12 @@ bool Modem::process_rx_digital(const uint8_t* wire_bytes, size_t count) {
 void Modem::tick() {
     uint64_t now_us = clock_hal_.now_us();
     if (!mac_.config().admin_up) {
-        line_hal_.set_line_high_z();
-        // Drain any stale capture without processing.
-        line_hal_.receive_adc(rx_adc_buf_.data(), rx_adc_buf_.size());
-        line_hal_.receive_digital(rx_dig_buf_.data(), rx_dig_buf_.size());
+        // reset_line() has stopped DMA. Polling a receiver here would re-arm it.
         publish_stats_if_due(now_us);
         return;
     }
     mac_.check_timeout(now_us);
+    if (stats_.link_state != mac_.link_state()) sync_stats_from_mac();
 
     bool is_master = (mac_.config().role != NodeRole::Slave);
     bool want_digital = false;
@@ -504,7 +481,8 @@ void Modem::tick() {
     } else {
         if (slave_probe_switch_us_ == 0) {
             slave_probe_switch_us_ = now_us;
-        } else if (now_us >= slave_probe_switch_us_ && (now_us - slave_probe_switch_us_) >= 450000ULL) {
+        } else if (now_us >= slave_probe_switch_us_ && (now_us - slave_probe_switch_us_) >= 450000ULL &&
+                   !line_hal_.capture_in_progress()) {
             slave_probe_digital_ = !slave_probe_digital_;
             slave_probe_switch_us_ = now_us;
         }

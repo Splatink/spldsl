@@ -136,7 +136,7 @@ void test_cisco_cli() {
     assert(h.out.find("exit") != std::string::npos);
     assert(h.out.find("speedtest") == std::string::npos);
     assert(h.out.find("slip") == std::string::npos);
-    assert(h.out.find("retrain") == std::string::npos);
+    assert(h.out.find("\r\n  retrain ") == std::string::npos);
 
     // `show interfaces` full, `brief`, and `counters`
     h.clear_out();
@@ -156,6 +156,20 @@ void test_cisco_cli() {
     h.clear_out();
     feed_str(console, "sh int dsl 0 counters\r", t);
     assert(h.out.find("dsl 0 MAC / PHY Counters:") != std::string::npos);
+
+    phy.adc_overs = 7;
+    phy.tx_stalls = 2;
+    phy.fail_stages[5] = 3;
+    console.on_stats_update(snap, phy, t += 1000);
+    feed_str(console, "clear counters\r", t);
+    ++phy.adc_overs;
+    console.on_stats_update(snap, phy, t += 1000);
+    h.clear_out();
+    feed_str(console, "sh int dsl 0 counters\r", t);
+    assert(h.out.find("ADC overflows  : 1") != std::string::npos);
+    assert(h.out.find("TX DMA stalls  : 0") != std::string::npos);
+    assert(h.out.find("truncated=0") != std::string::npos);
+    feed_str(console, "clear counters\r", t);
 
     // `show dsl tones` full & `brief`, `spectrum brief`, `version brief`
     h.clear_out();
@@ -222,7 +236,7 @@ void test_cisco_cli() {
     // Real DSL settings: target SNR margin, max modulation, SRA, tone masking, TDD timeout, shutdown
     feed_str(console, "dsl target-snr-margin 6\r", t);
     assert(console.dsl_config().snr_margin_db == 6);
-    assert(!h.tx_packets.empty() && h.tx_packets.back().size() == 15 && h.tx_packets.back()[1] == 2);
+    assert(!h.tx_packets.empty() && h.tx_packets.back().size() == 17 && h.tx_packets.back()[1] == 2);
 
     feed_str(console, "dsl max-mod qpsk\r", t);
     assert(console.dsl_config().max_mod_bits == 2);
@@ -471,7 +485,7 @@ void test_slave_profile_honesty_and_flash_persistence() {
     slave.on_rx_byte('\r', t += 1000);
     hs.clear_out();
     feed_str(slave, "sh int dsl 0\r", t);
-    assert(hs.out.find("Line profile (from Master): margin=4dB max-mod=QPSK") != std::string::npos);
+    assert(hs.out.find("Line profile (from Master): phy=dmt margin=4dB max-mod=QPSK") != std::string::npos);
 
     feed_str(slave, "conf t\r", t);
     feed_str(slave, "int dsl 0\r", t);
@@ -591,6 +605,11 @@ void test_slave_profile_honesty_and_flash_persistence() {
     feed_str(master, "test tones\r", t);
     assert(hm.out.find("CSS-SF4") != std::string::npos);
 
+    hm.clear_out();
+    feed_str(master, "test line\r", t);
+    assert(hm.out.find("Active data tones") == std::string::npos);
+    assert(hm.out.find("Diff peak-to-peak") != std::string::npos);
+
     // Verify Digital telemetry rendering in `show interfaces` and `test tones`
     auto dig_snap = snap;
     dig_snap.phy_mode = PhyMode::Digital;
@@ -609,6 +628,13 @@ void test_slave_profile_honesty_and_flash_persistence() {
     hm.clear_out();
     feed_str(master, "test tones\r", t);
     assert(hm.out.find("Digital PIO") != std::string::npos);
+
+    hm.clear_out();
+    feed_str(master, "test line\r", t);
+    assert(hm.out.find("Diff peak-to-peak") == std::string::npos);
+    assert(hm.out.find("Result: PASS") != std::string::npos);
+    feed_str(master, "show dsl scope\r", t);
+    assert(hm.out.find("scope unavailable") != std::string::npos);
 
     // Erase startup-config
     hm.clear_out();
@@ -732,9 +758,8 @@ void test_eu_greece_audio_and_dialer() {
     ah.clear();
     hm.clear_out();
     master.on_rx_packet(pkt.data(), pkt.size(), t += 10000);
-    assert(hm.out.find("Incoming call (#") != std::string::npos);
+    assert(hm.out.find("Incoming OTE ring (#") != std::string::npos);
     assert(master.audio().is_playing());
-    assert(master.call_state() == CallState::IncomingRing);
     // Acknowledge `/dial` back to Slave and verify blocking `......` completes after 6 s
     uint8_t dial_ack[3] = {static_cast<uint8_t>(BleMsgType::TextAck), pkt[1], pkt[2]};
     slave.on_rx_packet(dial_ack, sizeof(dial_ack), t += 15000);

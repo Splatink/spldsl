@@ -56,8 +56,10 @@ public:
     }
 
     void set_line_high_z() override {}
+    size_t adc_polls = 0;
 
     size_t receive_adc(uint16_t* out_adc, size_t max_count) override {
+        ++adc_polls;
         if (rx_len == 0) return 0;
         size_t n = std::min(rx_len, max_count);
         std::memcpy(out_adc, rx_buf, n * sizeof(uint16_t));
@@ -112,6 +114,21 @@ int main() {
 
     Modem nodeA(lineA, bleA, clock, cfgA);
     Modem nodeB(lineB, bleB, clock, cfgB);
+
+    // A settings update mid-turn must not cause another TX before the reply.
+    nodeA.tick();
+    const auto first_tx = nodeA.stats().tx_frames_total;
+    CHECK(first_tx == 1);
+    auto live = cfgA;
+    live.stats_interval_us = 100000;
+    nodeA.set_config(live);
+    nodeA.tick();
+    CHECK(nodeA.stats().tx_frames_total == first_tx);
+    nodeA.set_config(cfgA);
+    uint8_t truncated_cfg[] = {static_cast<uint8_t>(BleMsgType::Config), 2,
+                               static_cast<uint8_t>(NodeRole::Slave)};
+    nodeA.on_ble_tx_write(truncated_cfg, sizeof(truncated_cfg));
+    CHECK(nodeA.config().role == NodeRole::Master);
 
     std::string received_text_at_B;
     bool ack_received_at_A = false;
@@ -314,6 +331,7 @@ int main() {
     CHECK(nodeA.stats().link_state == LinkState::Showtime);
     CHECK(nodeB.stats().link_state == LinkState::Showtime);
     CHECK(nodeA.stats().phy_mode == PhyMode::Digital);
+    CHECK(nodeA.stats().signal_vpp_mv == 0 && nodeB.stats().signal_vpp_mv == 0);
     CHECK(nodeB.stats().phy_mode == PhyMode::Digital);
     CHECK(nodeA.stats().tx_bitrate_bps == PhyDigital::kRawBitrateBps);
     CHECK(received_text_at_B == msg2d);
@@ -439,6 +457,13 @@ int main() {
         zcfgB.role = NodeRole::Slave;
         auto zmodA = std::make_unique<Modem>(zlineA, zbleA, zclk, zcfgA);
         auto zmodB = std::make_unique<Modem>(zlineB, zbleB, zclk, zcfgB);
+
+        zcfgA.admin_up = false;
+        zmodA->set_config(zcfgA);
+        zmodA->tick();
+        CHECK(zlineA.adc_polls == 0 && zlineA.tx_len == 0);
+        zcfgA.admin_up = true;
+        zmodA->set_config(zcfgA);
 
         auto transfer_q15_to_adc = [](ZeroAllocLineHal& src, ZeroAllocLineHal& dst) {
             if (src.tx_len == 0) return;

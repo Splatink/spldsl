@@ -119,6 +119,14 @@ int main() {
     CHECK(slave.link_state() == LinkState::Idle);
     train();
 
+    master.start_speedtest(now);
+    exchange();
+    master.retrain();
+    auto interrupted = master.speedtest_status(now);
+    CHECK(interrupted.state == SpeedTestState::LinkLost && interrupted.elapsed_ms == 40);
+    slave.retrain();
+    train();
+
     // Continuous full voice bursts must still allow text to make progress.
     uint8_t voice[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     enqueue(4);

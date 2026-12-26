@@ -62,7 +62,6 @@ void MacTdd::reset_to_dialing() {
     } else {
         phy_mode_ = PhyMode::Dmt;
     }
-    last_rx_valid_us_ = 0;
     last_rx_text_seq_ = 0xFFFF;
     rx_text_seq_ = 0xFFFF;
     rx_text_next_frag_ = 0;
@@ -95,6 +94,7 @@ void MacTdd::reset_to_dialing() {
         st_state_ = SpeedTestState::LinkLost;
         st_end_us_ = last_rx_valid_us_;
     }
+    last_rx_valid_us_ = 0;
     rtt_ms_ = 0;
     last_ping_sent_us_ = 0;
     voice_queue_.clear();
@@ -141,7 +141,7 @@ void MacTdd::set_phy_mode(PhyMode mode) {
     }
 }
 
-void MacTdd::set_config(const ModemConfig& cfg) {
+bool MacTdd::set_config(const ModemConfig& cfg) {
     bool needs_retrain = (cfg.role != cfg_.role) ||
                          (cfg.admin_up != cfg_.admin_up) ||
                          (cfg.snr_margin_db != cfg_.snr_margin_db) ||
@@ -160,6 +160,7 @@ void MacTdd::set_config(const ModemConfig& cfg) {
             ++bit_swap_seq_;
         }
     }
+    return needs_retrain;
 }
 
 void MacTdd::enqueue_text(uint16_t seq, const uint8_t* data, size_t len) {

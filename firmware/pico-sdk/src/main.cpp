@@ -171,6 +171,7 @@ SpscPacketRing<2, spldsl::kMaxEthFrameBytes> g_usb_rx_staging;
 StatsMailbox g_c1_to_c0_stats;
 volatile uint8_t g_live_link_state = 0; // LinkState::Idle
 volatile uint32_t g_fail_stages[7] = {};
+volatile uint32_t g_adc_overs = 0;
 volatile uint32_t g_tx_stalls = 0;
 volatile uint32_t g_tx_dur_us = 0;
 volatile uint32_t g_demod_us = 0;
@@ -244,6 +245,7 @@ void core1_entry() {
         modem.tick();
         g_live_link_state = static_cast<uint8_t>(modem.stats().link_state);
         for (size_t i = 1; i < 7; ++i) g_fail_stages[i] = modem.fail_stage_count(i);
+        g_adc_overs = g_line_hal.adc_over_count();
         g_tx_stalls = g_line_hal.tx_stall_count();
         g_tx_dur_us = modem.last_tx_dur_us();
         g_demod_us = modem.last_demod_us();
@@ -300,6 +302,8 @@ void net_config_cb(const spldsl::NetConfig& cfg, void* /*user*/) {
 void hardware_reboot_cb(void* /*user*/) {
     tud_cdc_n_write_flush(0);
     sleep_ms(50);
+    tud_disconnect();
+    sleep_ms(100);
     watchdog_reboot(0, 0, 10);
     while (true) {
         tight_loop_contents();
@@ -309,6 +313,7 @@ void hardware_reboot_cb(void* /*user*/) {
 spldsl::PhyCounters snapshot_phy_counters() {
     spldsl::PhyCounters phy;
     for (size_t i = 1; i < 7; ++i) phy.fail_stages[i] = g_fail_stages[i];
+    phy.adc_overs = g_adc_overs;
     phy.tx_stalls = g_tx_stalls;
     phy.tx_dur_us = g_tx_dur_us;
     phy.demod_us = g_demod_us;

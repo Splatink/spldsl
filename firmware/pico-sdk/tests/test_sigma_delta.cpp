@@ -1,4 +1,6 @@
 #include "sigma_delta_tx.hpp"
+#include "analog_rx.hpp"
+#include "spldsl/phy_css.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -22,7 +24,31 @@ static std::vector<uint32_t> render(const std::vector<int16_t>& samples, size_t 
     return words;
 }
 
+static void test_weak_css_capture() {
+    // At 1/20 amplitude the full-swing wake is ~205 ADC counts p-p.
+    CHECK(wake_detected(205, 3 * 205));
+    CHECK(!wake_detected(205, 100));
+    CHECK(!wake_detected(24, 150));
+    CHECK(quiet_window(95 * 5));
+
+    const uint8_t bytes[] = {0, 0xff, 0x55, 0xaa};
+    auto samples = spldsl::PhyCss::modulate(bytes, sizeof(bytes));
+    CHECK(!samples.empty());
+    bool previous_quiet = false;
+    bool below_old_threshold = false;
+    for (size_t i = 0; i + 96 <= samples.size(); i += 96) {
+        uint32_t slew = 0;
+        for (size_t j = i + 1; j < i + 96; ++j)
+            slew += std::abs(samples[j] / 320 - samples[j - 1] / 320);
+        below_old_threshold |= slew < 95 * 40;
+        CHECK(!(previous_quiet && quiet_window(slew)));
+        previous_quiet = quiet_window(slew);
+    }
+    CHECK(below_old_threshold);
+}
+
 int main() {
+    test_weak_css_capture();
     std::vector<int16_t> samples(1024);
     for (size_t i = 0; i < samples.size(); ++i)
         samples[i] = static_cast<int16_t>(static_cast<int>(i * 3719 % 56000) - 28000);

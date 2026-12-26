@@ -308,7 +308,7 @@ static bool SPLDSL_RAM_FUNC(find_css_sync_q12)(const int16_t* samples_q12, size_
     return true;
 }
 
-// Mix down by carrier, decimate by 4 into 32 baseband chips, dechirp by conjugate up-chirp, and run 32-pt FFT.
+// Mix down by carrier, decimate by 8 into 16 baseband chips, dechirp by conjugate up-chirp, and run 16-pt FFT.
 static void SPLDSL_RAM_FUNC(dechirp_symbol_q12)(const int16_t* sym_q12, const CssTables& t,
                                                 ComplexQ15 out_fft[PhyCss::kNumChips],
                                                 uint32_t out_mag[PhyCss::kNumChips]) {
@@ -330,7 +330,8 @@ static void SPLDSL_RAM_FUNC(dechirp_symbol_q12)(const int16_t* sym_q12, const Cs
     static constexpr int32_t kTapW[9] = {1, 3, 6, 8, 9, 8, 6, 3, 1};
 
     for (size_t c = 0; c < PhyCss::kNumChips; ++c) {
-        int32_t ar = 0, ai = 0;
+        // The 45-weight Q12 x Q15 sum can exceed INT32_MAX.
+        int64_t ar = 0, ai = 0;
         const int base = static_cast<int>(c * PhyCss::kDecim);
         for (int ti = 0; ti < 9; ++ti) {
             int ni = base + kTapOff[ti];
@@ -363,12 +364,18 @@ static void SPLDSL_RAM_FUNC(dechirp_symbol_q12)(const int16_t* sym_q12, const Cs
 
     // Dynamic pre-FFT scaling into Q15 [-24000..+24000] so weak signals don't lose precision in Q15 FFT.
     int shift = 0;
-    while ((max_abs << shift) < 12000 && shift < 12) ++shift;
-    while ((max_abs >> (-shift)) > 24000 && shift > -12) --shift;
+    while (max_abs < 12000 && shift < 12) {
+        max_abs *= 2;
+        ++shift;
+    }
+    while (max_abs > 24000) {
+        max_abs /= 2;
+        --shift;
+    }
 
     for (size_t c = 0; c < PhyCss::kNumChips; ++c) {
-        int32_t r = (shift >= 0) ? (re32[c] << shift) : (re32[c] >> (-shift));
-        int32_t im = (shift >= 0) ? (im32[c] << shift) : (im32[c] >> (-shift));
+        int32_t r = (shift >= 0) ? (re32[c] * (1 << shift)) : (re32[c] >> (-shift));
+        int32_t im = (shift >= 0) ? (im32[c] * (1 << shift)) : (im32[c] >> (-shift));
         out_fft[c].re = clamp_q15(r);
         out_fft[c].im = clamp_q15(im);
     }

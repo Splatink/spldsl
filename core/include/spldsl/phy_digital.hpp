@@ -30,6 +30,18 @@ public:
     static constexpr size_t kMaxPayloadBytes = kMaxFrameBytes; // 1024
     static constexpr size_t kMaxWireBytes = kHeaderBytes + kMaxPayloadBytes + kCrcBytes; // 1030
 
+    // Only the first plausible header determines the DMA boundary. A payload
+    // may contain arbitrary sync bytes or even another complete wire frame.
+    static bool capture_complete(const uint8_t* wire, size_t count) {
+        for (size_t pos = 0; pos + kHeaderBytes <= count; ++pos) {
+            if (wire[pos] != kSync0 || wire[pos + 1] != kSync1) continue;
+            const size_t len = wire[pos + 2] | (size_t(wire[pos + 3]) << 8);
+            if (len && len <= kMaxPayloadBytes)
+                return pos + kHeaderBytes + len + kCrcBytes <= count;
+        }
+        return false;
+    }
+
     static size_t encode_frame(const uint8_t* payload, size_t len,
                                uint8_t* out_wire, size_t max_wire);
 

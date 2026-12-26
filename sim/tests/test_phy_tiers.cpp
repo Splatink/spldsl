@@ -353,6 +353,12 @@ static void test_digital_phy() {
         reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), wire.data(), wire.size());
     CHECK(wn == PhyDigital::kHeaderBytes + msg.size() + PhyDigital::kCrcBytes);
 
+    std::vector<uint8_t> outer(PhyDigital::kMaxWireBytes);
+    const size_t outer_len = PhyDigital::encode_frame(wire.data(), wn, outer.data(), outer.size());
+    CHECK(outer_len > wn);
+    CHECK(!PhyDigital::capture_complete(outer.data(), outer_len - 1));
+    CHECK(PhyDigital::capture_complete(outer.data(), outer_len));
+
     std::vector<uint8_t> decoded(PhyDigital::kMaxPayloadBytes);
     auto ok = PhyDigital::decode_frame(wire.data(), wn, decoded.data(), decoded.size());
     CHECK(ok.valid && ok.payload_len == msg.size());

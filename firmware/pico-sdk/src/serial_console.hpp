@@ -12,6 +12,7 @@ namespace spldsl {
 
 struct PhyCounters {
     uint32_t fail_stages[7] = {};
+    uint32_t adc_overs = 0;
     uint32_t tx_stalls = 0;
     uint32_t tx_dur_us = 0;
     uint32_t demod_us = 0;
@@ -252,6 +253,8 @@ private:
     uint64_t last_stats_us_ = 0;
     LinkState last_link_state_ = LinkState::Idle;
     PhyCounters phy_ = {};
+    void clear_counters();
+    PhyCounters counter_base_phy_{};
     uint32_t counter_base_tx_ = 0;
     uint32_t counter_base_rx_ = 0;
     uint32_t counter_base_crc_ = 0;

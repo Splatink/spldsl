@@ -43,3 +43,12 @@ add_test(NAME test_usb_net COMMAND test_usb_net)
 add_executable(pdm_sweep pdm_sweep.cpp)
 target_include_directories(pdm_sweep PRIVATE ../firmware/pico-sdk/src)
 target_link_libraries(pdm_sweep PRIVATE spldsl_core)
+
+# These tests use assert for both checks and calls that exercise the code.
+foreach(test_target test_phy_tiers test_e2e_modem test_mac test_sigma_delta test_serial_console test_usb_net)
+    if(MSVC)
+        target_compile_options(${test_target} PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(${test_target} PRIVATE -UNDEBUG)
+    endif()
+endforeach()

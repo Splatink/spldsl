@@ -68,6 +68,7 @@ public:
 
 private:
     void publish_stats_if_due(uint64_t now_us);
+    void reset_line();
     void sync_stats_from_mac();
 
     ILineHal& line_hal_;

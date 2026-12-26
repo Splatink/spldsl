@@ -930,6 +930,14 @@ void SerialConsole::cli_execute_line(const char* line, uint64_t now_us) {
     }
 }
 
+void SerialConsole::clear_counters() {
+    counter_base_tx_ = raw_stats_.tx_frames_total;
+    counter_base_rx_ = raw_stats_.rx_frames_total;
+    counter_base_crc_ = raw_stats_.crc_errors_total;
+    counter_base_fec_ = raw_stats_.fec_corrected_total;
+    counter_base_phy_ = phy_;
+}
+
 void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us) {
     int m = match_cmd(toks[0], kExecCmds, sizeof(kExecCmds) / sizeof(kExecCmds[0]));
     if (m == -2) {
@@ -1077,10 +1085,7 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         }
         const char* sub = kClearSubCmds[sm].name;
         if (std::strcmp(sub, "counters") == 0) {
-            counter_base_tx_ = raw_stats_.tx_frames_total;
-            counter_base_rx_ = raw_stats_.rx_frames_total;
-            counter_base_crc_ = raw_stats_.crc_errors_total;
-            counter_base_fec_ = raw_stats_.fec_corrected_total;
+            clear_counters();
             add_log(now_us, "Counters cleared");
             write_str("Counters cleared.\r\n");
         } else if (std::strcmp(sub, "logging") == 0) {
@@ -1682,9 +1687,10 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 if (is_digital) std::snprintf(tones_col, sizeof(tones_col), "DIG");
                 else if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
                 else std::snprintf(tones_col, sizeof(tones_col), "%2u/26", static_cast<unsigned>(raw_stats_.active_tones));
-                write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
+                write_fmt(is_digital ? "%-10s %-7s %-11s %-9s %6sk   %6sk   %7s %7s %s\r\n"
+                                     : "%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
                           "dsl 0", role_name(dsl_cfg_.role), admin_s, proto_s,
-                          tx_k, rx_k, snr, atten, tones_col);
+                          tx_k, rx_k, is_digital ? "N/A" : snr, is_digital ? "N/A" : atten, tones_col);
             }
             if (show_eth) {
                 char ip_s[16];
@@ -1712,16 +1718,18 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                           "  RX frames      : %lu\r\n"
                           "  CRC errors     : %lu\r\n"
                           "  FEC corrected  : %lu bits\r\n"
+                          "  ADC overflows  : %lu\r\n"
                           "  TX DMA stalls  : %lu\r\n"
                           "  PHY fail stages: no_sync=%lu hdr_crc=%lu truncated=%lu payload_crc=%lu\r\n"
                           "  Timing         : last_tx=%lu us, last_demod=%lu us\r\n",
                           static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
                           static_cast<unsigned long>(crc_e), static_cast<unsigned long>(fec_c),
-                          static_cast<unsigned long>(phy_.tx_stalls),
-                          static_cast<unsigned long>(phy_.fail_stages[2]),
-                          static_cast<unsigned long>(phy_.fail_stages[3]),
-                          static_cast<unsigned long>(phy_.fail_stages[5]),
-                          static_cast<unsigned long>(phy_.fail_stages[6]),
+                          static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs),
+                          static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls),
+                          static_cast<unsigned long>(phy_.fail_stages[2] - counter_base_phy_.fail_stages[2]),
+                          static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
+                          static_cast<unsigned long>(phy_.fail_stages[5] - counter_base_phy_.fail_stages[5]),
+                          static_cast<unsigned long>(phy_.fail_stages[6] - counter_base_phy_.fail_stages[6]),
                           static_cast<unsigned long>(phy_.tx_dur_us),
                           static_cast<unsigned long>(phy_.demod_us));
             }
@@ -1729,11 +1737,11 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 write_fmt("Ethernet0 (USB CDC-NCM) Counters:\r\n"
                           "     %lu packets input, %lu bytes\r\n"
                           "     %lu packets output, %lu bytes, %lu drops\r\n",
-                          static_cast<unsigned long>(phy_.eth_rx_frames),
-                          static_cast<unsigned long>(phy_.eth_rx_bytes),
-                          static_cast<unsigned long>(phy_.eth_tx_frames),
-                          static_cast<unsigned long>(phy_.eth_tx_bytes),
-                          static_cast<unsigned long>(phy_.eth_drops));
+                          static_cast<unsigned long>(phy_.eth_rx_frames - counter_base_phy_.eth_rx_frames),
+                          static_cast<unsigned long>(phy_.eth_rx_bytes - counter_base_phy_.eth_rx_bytes),
+                          static_cast<unsigned long>(phy_.eth_tx_frames - counter_base_phy_.eth_tx_frames),
+                          static_cast<unsigned long>(phy_.eth_tx_bytes - counter_base_phy_.eth_tx_bytes),
+                          static_cast<unsigned long>(phy_.eth_drops - counter_base_phy_.eth_drops));
             }
             return;
         }
@@ -1784,13 +1792,17 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       dsl_cfg_.sra_enabled ? "on" : "off",
                       static_cast<unsigned>(count_enabled_data_tones(eff.tone_mask)),
                       static_cast<unsigned long>(dsl_cfg_.tdd_slot_us / 1000u));
-            write_fmt("  Physical layer:\r\n"
-                      "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
-                      "    Edge rise time   : %s us        Clock drift    : %s ppm\r\n"
-                      "    Est. attenuation : %s dB        Preamble noise : %s mV RMS\r\n"
-                      "    Est. line length : %-12s Quiet floor    : %s dBFS\r\n"
-                      "    Signal-to-noise  : %s dB\r\n",
-                      vpp, bias, rise, drift, atten, pnoise, len_s, floor_s, snr);
+            if (active_phy != PhyMode::Digital) {
+                write_fmt("  Physical layer:\r\n"
+                          "    Peak-to-peak     : %s mV        Line DC bias   : %s mV\r\n"
+                          "    Edge rise time   : %s us        Clock drift    : %s ppm\r\n"
+                          "    Est. attenuation : %s dB        Preamble noise : %s mV RMS\r\n"
+                          "    Est. line length : %-12s Quiet floor    : %s dBFS\r\n"
+                          "    Signal-to-noise  : %s dB\r\n",
+                          vpp, bias, rise, drift, atten, pnoise, len_s, floor_s, snr);
+            } else {
+                write_str("  Analog measurements unavailable in Digital PIO mode.\r\n");
+            }
             write_fmt("  Modulation & timing:\r\n"
                       "    Active PHY       : %-12s  Max modulation : %s\r\n"
                       "    Data tones       : %-12u  Raw TX / RX    : %s / %s kbps\r\n"
@@ -1832,11 +1844,11 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       net_cfg_.dhcp_enabled ? "enabled" : "disabled",
                       phy_.dhcp_lease_active ? 1u : 0u,
                       phy_.dhcp_lease_active ? "lease" : "leases",
-                      static_cast<unsigned long>(phy_.eth_rx_frames),
-                      static_cast<unsigned long>(phy_.eth_rx_bytes),
-                      static_cast<unsigned long>(phy_.eth_tx_frames),
-                      static_cast<unsigned long>(phy_.eth_tx_bytes),
-                      static_cast<unsigned long>(phy_.eth_drops));
+                      static_cast<unsigned long>(phy_.eth_rx_frames - counter_base_phy_.eth_rx_frames),
+                      static_cast<unsigned long>(phy_.eth_rx_bytes - counter_base_phy_.eth_rx_bytes),
+                      static_cast<unsigned long>(phy_.eth_tx_frames - counter_base_phy_.eth_tx_frames),
+                      static_cast<unsigned long>(phy_.eth_tx_bytes - counter_base_phy_.eth_tx_bytes),
+                      static_cast<unsigned long>(phy_.eth_drops - counter_base_phy_.eth_drops));
         }
         return;
     }
@@ -1852,6 +1864,11 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             return;
         }
         const char* dsub = kShowDslSubCmds[dm].name;
+        if (has_stats_ && (raw_stats_.phy_mode == PhyMode::Digital ||
+                           (raw_stats_.phy_mode == PhyMode::Css && std::strcmp(dsub, "tones") == 0))) {
+            write_fmt("%% %s unavailable on %s.\r\n", dsub, phy_mode_display_name(raw_stats_.phy_mode));
+            return;
+        }
         if (std::strcmp(dsub, "tones") == 0) {
             const uint32_t eff_mask = has_stats_ ? phy_.live_cfg.tone_mask : dsl_cfg_.tone_mask;
             bool brief = (ntoks >= 3 && iprefix(toks[2], "brief"));
@@ -2315,37 +2332,41 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         check("Link state", link_state_name(raw_stats_.link_state), linked ? "PASS" : "FAIL");
 
         char num[16];
-        fmt1(num, sizeof(num), s.signal_vpp_mv);
-        std::snprintf(v, sizeof(v), "%s mV", num);
-        check("Diff peak-to-peak", v,
-              s.signal_vpp_mv >= 600.0f ? "PASS" : (s.signal_vpp_mv >= 250.0f ? "WARN" : "FAIL"));
+        if (raw_stats_.phy_mode != PhyMode::Digital) {
+            fmt1(num, sizeof(num), s.signal_vpp_mv);
+            std::snprintf(v, sizeof(v), "%s mV", num);
+            check("Diff peak-to-peak", v,
+                  s.signal_vpp_mv >= 600.0f ? "PASS" : (s.signal_vpp_mv >= 250.0f ? "WARN" : "FAIL"));
 
-        fmt1(num, sizeof(num), s.dc_offset_mv);
-        std::snprintf(v, sizeof(v), "%s mV", num);
-        float bias_err = std::fabs(s.dc_offset_mv - 1650.0f);
-        check("Diff DC balance", v, bias_err <= 150.0f ? "PASS" : (bias_err <= 350.0f ? "WARN" : "FAIL"));
+            fmt1(num, sizeof(num), s.dc_offset_mv);
+            std::snprintf(v, sizeof(v), "%s mV", num);
+            float bias_err = std::fabs(s.dc_offset_mv - 1650.0f);
+            check("Diff DC balance", v, bias_err <= 150.0f ? "PASS" : (bias_err <= 350.0f ? "WARN" : "FAIL"));
 
-        fmt1(num, sizeof(num), s.snr_db);
-        std::snprintf(v, sizeof(v), "%s dB", num);
-        check("Line SNR", v, s.snr_db >= 14.0f ? "PASS" : (s.snr_db >= 8.0f ? "WARN" : "FAIL"));
+            fmt1(num, sizeof(num), s.snr_db);
+            std::snprintf(v, sizeof(v), "%s dB", num);
+            check("Line SNR", v, s.snr_db >= 14.0f ? "PASS" : (s.snr_db >= 8.0f ? "WARN" : "FAIL"));
 
-        fmt1(num, sizeof(num), s.attenuation_db);
-        std::snprintf(v, sizeof(v), "%s dB", num);
-        check("Est. attenuation", v, s.attenuation_db <= 18.0f ? "PASS" : (s.attenuation_db <= 28.0f ? "WARN" : "FAIL"));
+            fmt1(num, sizeof(num), s.attenuation_db);
+            std::snprintf(v, sizeof(v), "%s dB", num);
+            check("Est. attenuation", v, s.attenuation_db <= 18.0f ? "PASS" : (s.attenuation_db <= 28.0f ? "WARN" : "FAIL"));
 
-        format_est_line_length(v, sizeof(v), s.attenuation_db, linked);
-        check("Est. line length", v, "INFO");
+            format_est_line_length(v, sizeof(v), s.attenuation_db, linked);
+            check("Est. line length", v, "INFO");
 
-        fmt1(num, sizeof(num), s.noise_floor_db);
-        std::snprintf(v, sizeof(v), "%s dBFS", num);
-        check("Quiet noise floor", v, s.noise_floor_db <= -42.0f ? "PASS" : (s.noise_floor_db <= -32.0f ? "WARN" : "FAIL"));
+            fmt1(num, sizeof(num), s.noise_floor_db);
+            std::snprintf(v, sizeof(v), "%s dBFS", num);
+            check("Quiet noise floor", v, s.noise_floor_db <= -42.0f ? "PASS" : (s.noise_floor_db <= -32.0f ? "WARN" : "FAIL"));
+        }
 
-        fmt1(num, sizeof(num), s.clock_drift_ppm);
-        std::snprintf(v, sizeof(v), "%s ppm", num);
-        check("Clock drift", v, std::fabs(s.clock_drift_ppm) <= 40.0f ? "PASS" : (std::fabs(s.clock_drift_ppm) <= 100.0f ? "WARN" : "FAIL"));
+        if (raw_stats_.phy_mode == PhyMode::Dmt) {
+            fmt1(num, sizeof(num), s.clock_drift_ppm);
+            std::snprintf(v, sizeof(v), "%s ppm", num);
+            check("Clock drift", v, std::fabs(s.clock_drift_ppm) <= 40.0f ? "PASS" : (std::fabs(s.clock_drift_ppm) <= 100.0f ? "WARN" : "FAIL"));
 
-        std::snprintf(v, sizeof(v), "%u / 26", static_cast<unsigned>(raw_stats_.active_tones));
-        check("Active data tones", v, raw_stats_.active_tones >= 16 ? "PASS" : (raw_stats_.active_tones >= 8 ? "WARN" : "FAIL"));
+            std::snprintf(v, sizeof(v), "%u / 26", static_cast<unsigned>(raw_stats_.active_tones));
+            check("Active data tones", v, raw_stats_.active_tones >= 16 ? "PASS" : (raw_stats_.active_tones >= 8 ? "WARN" : "FAIL"));
+        }
 
         uint32_t rx_f = raw_stats_.rx_frames_total - counter_base_rx_;
         uint32_t crc_e = raw_stats_.crc_errors_total - counter_base_crc_;
@@ -2355,8 +2376,12 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         std::snprintf(v, sizeof(v), "%s%% (%lu/%lu)", num, static_cast<unsigned long>(crc_e), static_cast<unsigned long>(att));
         check("RX error rate", v, err_pct <= 1.0f ? "PASS" : (err_pct <= 5.0f ? "WARN" : "FAIL"));
 
-        std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.tx_stalls));
-        check("TX DMA stalls", v, phy_.tx_stalls == 0 ? "PASS" : "WARN");
+        if (raw_stats_.phy_mode != PhyMode::Digital) {
+            std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls));
+            check("TX DMA stalls", v, phy_.tx_stalls == counter_base_phy_.tx_stalls ? "PASS" : "WARN");
+            std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs));
+            check("ADC overflows", v, phy_.adc_overs == counter_base_phy_.adc_overs ? "PASS" : "WARN");
+        }
 
         const char* verdict = (fails > 0) ? "FAIL" : (warns > 0 ? "WARN" : "PASS");
         write_fmt("Result: %s (%d fail, %d warn)\r\n", verdict, fails, warns);
@@ -2526,10 +2551,7 @@ void SerialConsole::cli_handle_monitor_key(int key, uint64_t now_us) {
             return;
         case 'c':
         case 'C':
-            counter_base_tx_ = raw_stats_.tx_frames_total;
-            counter_base_rx_ = raw_stats_.rx_frames_total;
-            counter_base_crc_ = raw_stats_.crc_errors_total;
-            counter_base_fec_ = raw_stats_.fec_corrected_total;
+            clear_counters();
             add_log(now_us, "Counters cleared");
             cli_render_monitor(now_us);
             return;

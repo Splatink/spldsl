@@ -104,7 +104,8 @@ public:
 
     explicit MacTdd(const ModemConfig& cfg = {});
 
-    void set_config(const ModemConfig& cfg);
+    // Returns true if this update reset the session and requires a line reset.
+    bool set_config(const ModemConfig& cfg);
     void retrain();
     const ModemConfig& config() const { return cfg_; }
 
