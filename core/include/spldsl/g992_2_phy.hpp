@@ -64,7 +64,8 @@ void real_fft_256(const int16_t in_time[kDsFftN], ComplexF tones[kDsNumTones]);
 
 void real_ifft_64(const ComplexF tones[kUsNumTones], int16_t out_time[kUsFftN], float scale = 1.0f);
 void real_fft_64(const int16_t in_time[kUsFftN], ComplexF tones[kUsNumTones]);
-void real_fft_96(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones]);
+void real_fft_96(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones],
+                 size_t first = 0, size_t last = kRx414NumTones - 1);
 
 // ======================== ITU-T G.992.2 PRBS & Scramblers ========================
 // 9-bit initialization PRBS: d_n = d_{n-4} XOR d_{n-9}, initialized to all 1s (period 511).

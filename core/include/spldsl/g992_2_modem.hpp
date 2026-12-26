@@ -48,6 +48,9 @@ enum class AtmUserTag : uint8_t {
 struct G992Config {
     bool is_atu_c = true;            // true = ATU-C (RP2350 Master), false = ATU-R (RP2040 Slave)
     bool rx_subnyquist_276k = false; // true on 276 kHz Zone-2 bandpass RX (sim / legacy)
+    // Optional caller-owned storage for one period of the narrow-band training signal.
+    int16_t* medley_cache = nullptr;
+    size_t medley_capacity = 0;
     bool rx_414k = false;            // true on Pico hardware: 414 kHz 96-pt Zone-1 FDD
     bool admin_up = true;
     uint8_t target_snr_margin_db = 6; // ITU-T G.992.2 default target margin = 6 dB
@@ -203,6 +206,8 @@ private:
     ComplexF reverb_rx_[kDsNumTones] = {};
     int16_t last_tx_276k_[kUsSymLen] = {}; // Decimated local TX for time-domain echo cancellation
     int16_t last_tx_full_[kDsSymLen] = {}; // Full-rate local TX (used if RX is 1.104 MHz)
+    int16_t pilot_wave_[kDsSymLen] = {};
+    bool cached_medley_ = false;
     int16_t reverb_wave_[kDsSymLen] = {};
     int16_t reverb_reference_[kRx414FftN] = {};
     ComplexF timing_ref_[kRx414NumTones] = {};

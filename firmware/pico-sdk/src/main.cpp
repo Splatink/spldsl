@@ -158,6 +158,9 @@ void core1_entry() {
 
     spldsl::g992::G992Config gcfg{};
     gcfg.is_atu_c = (SPLDSL_IS_MASTER != 0);
+    static int16_t training[511 * (SPLDSL_IS_MASTER ? spldsl::g992::kDsFftN : spldsl::g992::kUsFftN)];
+    gcfg.medley_cache = training;
+    gcfg.medley_capacity = sizeof(training) / sizeof(training[0]);
     gcfg.rx_414k = true;
     gcfg.admin_up = g_boot_modem_cfg.admin_up;
     gcfg.target_snr_margin_db = (g_boot_modem_cfg.snr_margin_db > 0) ? g_boot_modem_cfg.snr_margin_db : 6;

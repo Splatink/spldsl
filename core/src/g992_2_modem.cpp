@@ -66,7 +66,9 @@ void G992Modem::init(const G992Config& cfg, HostRxCallback rx_cb, void* rx_user)
 }
 
 void G992Modem::set_config(const G992Config& cfg) {
-    bool role_changed = (cfg.rx_414k != cfg_.rx_414k) || (cfg.is_atu_c != cfg_.is_atu_c) ||
+    bool role_changed = cfg.medley_cache != cfg_.medley_cache ||
+                        cfg.medley_capacity != cfg_.medley_capacity ||
+                        (cfg.rx_414k != cfg_.rx_414k) || (cfg.is_atu_c != cfg_.is_atu_c) ||
                         (cfg.rx_subnyquist_276k != cfg_.rx_subnyquist_276k) ||
                         (cfg.admin_up != cfg_.admin_up);
     cfg_ = cfg;
@@ -124,6 +126,26 @@ void G992Modem::build_reverb_patterns() {
         size_t body = cfg_.is_atu_c ? kDsFftN : kUsFftN;
         size_t cp = cfg_.is_atu_c ? kDsCp : kUsCp;
         std::memcpy(reverb_wave_, reverb_wave_ + body, cp * sizeof(int16_t));
+        const size_t first = cfg_.is_atu_c ? kRx414DsFirstTone : kUsFirstTone;
+        const size_t last = cfg_.is_atu_c ? kRx414DsLastTone : kRx414UsLastTone;
+        cached_medley_ = cfg_.medley_cache && cfg_.medley_capacity >= 511 * body;
+        if (cached_medley_) {
+            // Cache only the IFFT bodies. Copy the cyclic prefix at transmission.
+            for (size_t i = 0; i < 511; ++i) {
+                for (size_t k = first; k <= last; ++k)
+                    active[k] = medley_pattern_[(i * tx_num_tones() + k) % 511];
+                auto* wave = cfg_.medley_cache + i * body;
+                if (cfg_.is_atu_c) real_ifft_256(active, wave, 112000.0f);
+                else real_ifft_64(active, wave, 28000.0f);
+            }
+        }
+        std::memset(pilot_wave_, 0, sizeof(pilot_wave_));
+        if (cfg_.is_atu_c) {
+            std::memset(active, 0, sizeof(active));
+            active[kDsPilotTone] = {1, 0};
+            real_ifft_256(active, pilot_wave_ + kDsCp, 112000.0f);
+            std::memcpy(pilot_wave_, pilot_wave_ + body, cp * sizeof(int16_t));
+        }
         for (size_t n = 0; n < kRx414FftN; ++n) {
             double sample = 0;
             for (size_t k = cfg_.is_atu_c ? kUsFirstTone : kRx414DsFirstTone; k <= (cfg_.is_atu_c ? kRx414UsLastTone : kRx414DsLastTone); ++k) {
@@ -564,7 +586,13 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_dmt_rx)(const int16_t* rx_samples, size_
 
         std::memmove(rx_hist_, rx_hist_ + kRx414SymLen, kRx414SymLen * sizeof(int16_t));
         std::memcpy(rx_hist_ + kRx414SymLen, band, kRx414SymLen * sizeof(int16_t));
-        real_fft_96(rx_hist_ + rx_sym_offset_ + kRx414Cp, out_tones);
+        // Keep filter history continuous even when the state only needs time samples.
+        if (rx_state_ == InitState::Quiet2 || rx_state_ == InitState::Pilot1 ||
+            rx_state_ == InitState::Segue1 || rx_state_ == InitState::Segue2 ||
+            rx_state_ == InitState::Segue3 ||
+            (rx_state_ == InitState::Reverb1 && g994_session_.peer_is_spldsl() && rx_syms_ < 67) ||
+            (rx_state_ == InitState::Medley && medley_syms_rx_ < 128)) return;
+        real_fft_96(rx_hist_ + rx_sym_offset_ + kRx414Cp, out_tones, rx_first_tone(), rx_last_tone());
     } else if (n_copy >= kUsSymLen) {
         // Shift echo-cancelled 276 kHz samples into 2-symbol sliding window `rx_hist_[0..135]`.
         std::memmove(rx_hist_, rx_hist_ + kUsSymLen, kUsSymLen * sizeof(int16_t));
@@ -678,8 +706,11 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
         // Decision-directed phase tracking during RATES2/MSG2/B&G (140 ms = up to 250 deg crystal drift!).
         if (rx_state_ >= InitState::Rates2 && !(cfg_.rx_subnyquist_276k && !cfg_.rx_414k && !cfg_.is_atu_c)) {
             const float sgn = bit ? -1.0f : 1.0f;
-            const float alpha = 0.125f;
-            for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
+            // Stagger the narrow-band equalizer updates across four symbols.
+            const size_t stride = cfg_.rx_414k ? 4 : 1;
+            const size_t offset = cfg_.rx_414k ? rx_syms_ % 4 : 0;
+            const float alpha = cfg_.rx_414k ? 0.375f : 0.125f;
+            for (size_t k = rx_first_tone() + offset; k <= rx_last_tone(); k += stride) {
                 if (k == rx_pilot_tone()) continue;
                 float hr = sgn * (rx_tones[k].re * reverb_rx_[k].re + rx_tones[k].im * reverb_rx_[k].im);
                 float hi = sgn * (rx_tones[k].im * reverb_rx_[k].re - rx_tones[k].re * reverb_rx_[k].im);
@@ -982,6 +1013,8 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
     // ==================== 3. TX State Machine ====================
     ComplexF tx_tones[kDsNumTones] = {};
     const InitState sending = tx_state_;
+    const bool narrow_tx = cfg_.rx_414k && g994_session_.peer_is_spldsl();
+    const auto symbol_index = tx_syms_;
     ++tx_syms_;
     switch (tx_state_) {
         case InitState::Quiet2:
@@ -1049,8 +1082,10 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
         }
 
         case InitState::Medley:
-            for (size_t k = tx_first_tone(); k <= tx_last_tone(); ++k)
-                tx_tones[k] = medley_pattern_[(medley_tx_pos_ + k) % 511];
+            if (!(narrow_tx && cached_medley_)) {
+                for (size_t k = tx_first_tone(); k <= tx_last_tone(); ++k)
+                    tx_tones[k] = medley_pattern_[(medley_tx_pos_ + k) % 511];
+            }
             medley_tx_pos_ = (medley_tx_pos_ + tx_num_tones()) % 511;
             ++medley_sym_idx_tx_;
             if (tx_syms_ >= kMedleySyms) {
@@ -1091,8 +1126,16 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
         retrain();
     }
 
-    if (cfg_.rx_414k && g994_session_.peer_is_spldsl() && sending != InitState::Medley &&
-        sending != InitState::Showtime && sending != InitState::Pilot1) {
+    if (narrow_tx && cached_medley_ && sending == InitState::Medley) {
+        const size_t body = cfg_.is_atu_c ? kDsFftN : kUsFftN;
+        const size_t cp = sym_len - body;
+        const auto* wave = cfg_.medley_cache + (symbol_index % 511) * body;
+        std::memcpy(out_tx_q15, wave + body - cp, cp * sizeof(int16_t));
+        std::memcpy(out_tx_q15 + cp, wave, body * sizeof(int16_t));
+    } else if (narrow_tx && sending == InitState::Pilot1) {
+        bool reverb = cfg_.is_atu_c == (symbol_index < kPilot1Syms / 2);
+        std::memcpy(out_tx_q15, reverb ? reverb_wave_ : pilot_wave_, sym_len * sizeof(int16_t));
+    } else if (narrow_tx && sending != InitState::Medley && sending != InitState::Showtime) {
         // All message and SEGUE symbols are signed copies of REVERB.
         const auto k = tx_first_tone();
         const int sign = sending == InitState::Quiet2 ? 0 :

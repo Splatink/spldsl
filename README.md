@@ -10,6 +10,7 @@ The goal is [ITU-T G.992.2 Annex A](https://www.itu.int/ITU-T/recommendations/re
 - During DMT, both ADCs target 414 kHz. Each block contains 96 samples plus a six-sample cyclic prefix. The receiver filters the local band, locates the repeated REVERB waveform, then estimates clock drift from MEDLEY. Leaving the two-block timing window triggers retraining.
 - The Picos use a nominal 110.4 MHz system clock and a 48 MHz ADC clock. The RP2350 synthesizes 272 samples per DMT symbol at 1.104 MHz. The RP2040 synthesizes 68 at 276 kHz. PIO1 emits complementary pairs at 11.04 MHz and 5.52 MHz respectively.
 - When the handshake identifies another SPLDSL unit, the 414 kHz profile limits upstream tones to 7–17 and downstream tones to 37–47 to reduce leakage. This excludes the usual downstream pilot at tone 64 from the data band. The 276 kHz and full-rate receiver models remain available in native tests.
+- At initialization the Pico pair precomputes the 511 MEDLEY waveforms for its narrow-band profile. The central unit reserves 261,632 bytes of SRAM and the remote reserves 65,408 bytes. Both retain a dedicated 24 KiB Core 1 stack. The cyclic prefix is copied at transmission time.
 - A zero-byte allocation in either direction forces retraining. The USB link state requires ATM synchronization. After 60 consecutive superframes without ATM synchronization the receiver restarts the handshake.
 
 ## Verification

@@ -361,6 +361,11 @@ void test_fft96() {
 void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, bool lose_table = false) {
     G992Config cfg_c{};
     cfg_c.is_atu_c = true;
+    std::vector<int16_t> ds_cache(511 * kDsFftN), us_cache(511 * kUsFftN);
+    if (delay_samples) {
+        cfg_c.medley_cache = ds_cache.data();
+        cfg_c.medley_capacity = ds_cache.size();
+    }
     cfg_c.rx_414k = true;
     cfg_c.target_snr_margin_db = 6;
     cfg_c.max_bits_per_tone = 6;
@@ -368,6 +373,10 @@ void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, boo
 
     G992Config cfg_r{};
     cfg_r.is_atu_c = false;
+    if (delay_samples) {
+        cfg_r.medley_cache = us_cache.data();
+        cfg_r.medley_capacity = us_cache.size();
+    }
     cfg_r.rx_414k = true;
     cfg_r.target_snr_margin_db = 6;
     cfg_r.max_bits_per_tone = 6;

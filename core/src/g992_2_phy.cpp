@@ -426,7 +426,8 @@ void SPLDSL_RAM_FUNC(complex_fft16_q15)(int32_t re[16], int32_t im[16]) {
     }
 }
 
-void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones]) {
+void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones],
+                                    size_t first, size_t last) {
     if (!g_twiddles.inited) g_twiddles.init();
     int32_t ar[16], ai[16], br[16], bi[16], cr[16], ci[16];
     for (size_t m = 0; m < 16; ++m) {
@@ -470,9 +471,14 @@ void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF to
         zi[k + 32] = ai[k] - half_si - ji;
     }
 
-    tones[0].re = static_cast<float>((zr[0] + zi[0]) * 8);
-    tones[0].im = static_cast<float>((zr[0] - zi[0]) * 8);
-    for (size_t k = 1; k < 48; ++k) {
+    // Only unpack the requested band. On the M0+ even conversion from
+    // integer to float is a software routine.
+    if (first == 0) {
+        tones[0].re = static_cast<float>((zr[0] + zi[0]) * 8);
+        tones[0].im = static_cast<float>((zr[0] - zi[0]) * 8);
+        first = 1;
+    }
+    for (size_t k = first; k <= last && k < kRx414NumTones; ++k) {
         int32_t xr = zr[k],      xi = zi[k];
         int32_t yr = zr[48 - k], yi = -zi[48 - k];
         int32_t er = (xr + yr) >> 1;
