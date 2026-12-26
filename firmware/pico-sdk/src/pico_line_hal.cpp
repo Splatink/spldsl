@@ -15,22 +15,6 @@ namespace spldsl::pico {
 
 namespace {
 
-// RP2040-E11 ADC nonlinearity compensation (DNL spikes of ~8 LSB at codes 512, 1536, 2560, 3584).
-// Re-centers the 4-step INL staircase symmetrically around midscale (2048); compiled out on RP2350.
-inline int32_t correct_adc_e11(uint16_t raw) {
-    int32_t c = static_cast<int32_t>(raw & 0x0FFFu);
-#if !PICO_RP2350
-    constexpr int32_t kStep = 8;
-    int32_t corr = -2 * kStep;
-    if (c >= 512)  corr += (c == 512)  ? (kStep / 2) : kStep;
-    if (c >= 1536) corr += (c == 1536) ? (kStep / 2) : kStep;
-    if (c >= 2560) corr += (c == 2560) ? (kStep / 2) : kStep;
-    if (c >= 3584) corr += (c == 3584) ? (kStep / 2) : kStep;
-    c += corr;
-#endif
-    return c;
-}
-
 // 2nd-order Thiran all-pass half-sample delay (d = 1.5 samples, a = [1, 2/5, -1/35])
 // on ADC0 (RX+) paired with an exact 2-sample delay on ADC1 (RX-).
 // Compensates the 2 us round-robin ADC stagger at 500 kS/s (250 kS/s per wire):
@@ -39,8 +23,8 @@ template <typename StateT>
 inline uint16_t combine_diff_skew(uint16_t raw_pos, uint16_t raw_neg, StateT& st) {
     constexpr int32_t kA1Q16 = 26214;  //  2/5  * 65536
     constexpr int32_t kA2Q16 = -1872;  // -1/35 * 65536
-    const int32_t xp = correct_adc_e11(raw_pos) - 2048;
-    const int32_t xn = correct_adc_e11(raw_neg) - 2048;
+    const int32_t xp = (raw_pos & 0x0FFF) - 2048;
+    const int32_t xn = (raw_neg & 0x0FFF) - 2048;
     int32_t yp = ((kA2Q16 * xp + kA1Q16 * st.xp1 - kA1Q16 * st.yp1 - kA2Q16 * st.yp2 + 32768) >> 16) + st.xp2;
     if (yp < -4096) yp = -4096;
     else if (yp > 4096) yp = 4096;
@@ -132,7 +116,7 @@ void PicoLineHal::start_adc_dma() {
 void PicoLineHal::set_line_high_z() {
     pio_sm_set_enabled(pio_, sm_, false);
     if (dma_active_) {
-        // Safe per-channel abort BEFORE stopping ADC (avoids RP2040 DREQ abort stall; never write al1_ctrl = 0!).
+        // Safe per-channel abort BEFORE stopping ADC.
         dma_channel_abort(dma_chan_);
         dma_active_ = false;
     }

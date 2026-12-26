@@ -250,7 +250,7 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 // Core 0: Single-threaded TinyUSB (CDC-ACM CLI) and GPIO15 LED.
 int main() {
-    // Run clk_sys at 128.000 MHz on both RP2040 and RP2350 (12 MHz XOSC * 128 / 12, VCO 1536 MHz).
+    // Run clk_sys at 128.000 MHz on both boards (12 MHz XOSC * 128 / 12, VCO 1536 MHz).
     // Gives an exact integer PIO1 divider of 4 for the 32.000 MHz Sigma-Delta DAC (zero fractional
     // cycle-to-cycle edge jitter), while pll_usb keeps USB and ADC at 48.000 MHz exact.
     set_sys_clock_khz(128000, true);

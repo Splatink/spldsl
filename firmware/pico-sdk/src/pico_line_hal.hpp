@@ -8,7 +8,7 @@
 
 namespace spldsl::pico {
 
-// Differential TDD Copper Line HAL for Pico W (RP2040) & Pico 2 W (RP2350):
+// Differential TDD Copper Line HAL for Pico 2 W (RP2350):
 // Each leg runs from GPIO20/21 through 10 kOhm to X+/X- (ADC0/1 on GPIO26/27),
 // then through another 10 kOhm to Line+/Line-. Both nodes have 22 pF to local GND.
 // Complementary PIO TX goes high-Z during RX. Neither leg has local DC bias.

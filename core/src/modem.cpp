@@ -207,7 +207,7 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     uint64_t now_us = clock_hal_.now_us();
     const bool stats_due = (now_us - last_waveform_us_) >= mac_.config().stats_interval_us || stats_.signal_vpp_mv == 0.0f;
 
-    // 1. Fast integer Vpp + slope gate (rejects floating 50/60 Hz hum in <0.1 ms on RP2040).
+    // 1. Fast integer Vpp + slope gate (rejects floating 50/60 Hz hum).
     uint16_t min_v = 4095, max_v = 0;
     uint32_t sum_abs_diff = 0;
     for (size_t i = 0; i < count; ++i) {

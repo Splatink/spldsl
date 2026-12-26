@@ -223,14 +223,12 @@ static void SPLDSL_RAM_FUNC(synth_css_symbol)(const CssTables& t, uint8_t sym, b
     }
 }
 
-// Magnitude square root: hardware FPU vsqrt.f32 on RP2350, integer bitwise sqrt on RP2040.
+// Magnitude square root: hardware FPU vsqrt.f32 on RP2350.
 inline uint32_t isqrt_u64(uint64_t x) {
     if (x == 0) return 0;
-#if SPLDSL_USE_FPU_DSP
     if (x <= 0xFFFFFFFFFFFFULL) {
         return static_cast<uint32_t>(std::sqrt(static_cast<float>(x)));
     }
-#endif
     uint64_t r = 0;
     uint64_t bit = 1ULL << 62;
     while (bit > x) bit >>= 2;

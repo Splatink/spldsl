@@ -762,7 +762,7 @@ void test_eu_greece_audio_and_dialer() {
     Harness hm, hs;
     AudioHarness ah;
     SerialConsole master("SPLDSL-RP2350-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm);
-    SerialConsole slave("SPLDSL-RP2040-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
+    SerialConsole slave("SPLDSL-RP2350-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
     master.set_audio_output(AudioHarness::on_tone, &ah);
 
     uint64_t t = 1000000;

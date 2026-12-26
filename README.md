@@ -1,13 +1,13 @@
 # SPLDSL (Splat-DSL) Copper Wireline Modem
 
-SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico 2 W (RP2350, Master, `SPLDSL-RP2350-A`)** and **Pico W (RP2040, Slave, `SPLDSL-RP2040-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
+SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico 2 W (RP2350, Master, `SPLDSL-RP2350-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-RP2350-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
 
 ## Hardware Wiring (Both Boards — Differential TDD)
 - **Power Decoupling**: `100 nF` (`104`) ceramic capacitor between `3V3` and `GND` close to each Pico.
 - **TX+ / TX− (2-stage passive RC filter, ADC at mid node)**:
   - `GPIO20` (Pin 26, `TX+`) → `10 kΩ` → mid node `X+` (`22 pF` → `GND`, `GPIO26 / ADC0` connected here) → `10 kΩ` → local **`Line+`** node (`22 pF` → `GND`)
   - `GPIO21` (Pin 27, `TX-`) → `10 kΩ` → mid node `X-` (`22 pF` → `GND`, `GPIO27 / ADC1` connected here) → `10 kΩ` → local **`Line-`** node (`22 pF` → `GND`)
-  - Driven in exact lockstep by a 32.000 MHz DMA-fed **PIO1 complementary 1-bit Sigma-Delta DAC** (`out pins, 2`, `128 MHz / 4` exact integer divider on both RP2040 & RP2350 for zero fractional edge jitter; 2nd-order noise shaping runs at 1 MHz = 4× baseband sample rate feeding 32-bit PDM LUT words = 128 bits/sample); both TX pins switch to **High-Z** during RX, so the incoming signal also passes through the local `10 kΩ / 22 pF` RX anti-alias stage.
+  - Driven in exact lockstep by a 32.000 MHz DMA-fed **PIO1 complementary 1-bit Sigma-Delta DAC** (`out pins, 2`, `128 MHz / 4` exact integer divider on both boards for zero fractional edge jitter; 2nd-order noise shaping runs at 1 MHz = 4× baseband sample rate feeding 32-bit PDM LUT words = 128 bits/sample); both TX pins switch to **High-Z** during RX, so the incoming signal also passes through the local `10 kΩ / 22 pF` RX anti-alias stage.
 - **RX+ / RX−**:
   - `GPIO26` (Pin 31, `ADC0`) connected to the local **`X+`** mid node.
   - `GPIO27` (Pin 32, `ADC1`) connected to the local **`X-`** mid node.
@@ -31,7 +31,7 @@ If wake detection fails, check both raw ADC readings during the peer’s chirp f
 
 ## Dual-Core & DMT/OFDM Architecture
 - **Core 0**: Single-threaded TinyUSB device exposing **CDC-ACM 0** (`"SPLDSL CLI"`, Cisco IOS-like serial console) and `GPIO15` status LED.
-- **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time Q15 fixed-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 differential Sigma-Delta TX, 500 kS/s round-robin (250 kS/s/wire) differential ADC DMA RX (`48 MHz / 96`, 0 ppm) with early silence stop, 64-point real-valued Q15 FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
+- **Core 1** (launched via `multicore_launch_core1_with_stack()` with a 24 KB static stack): Real-time floating-point TDD-DMT/OFDM modem, DMA-overlapped streaming 32 MHz PIO1 differential Sigma-Delta TX, 500 kS/s round-robin (250 kS/s/wire) differential ADC DMA RX (`48 MHz / 96`, 0 ppm) with early silence stop, 64-point real-valued floating-point FFT/IFFT (via 32-point complex core in SRAM), 12-sample cyclic prefix (48 µs), 1-tap per-subcarrier equalizer, baseband sampling-clock-offset pilot tracking, 15-bit PRBS scrambler, adaptive K=5 soft Viterbi FEC (Rate-1/2 on handshake/low-SNR, Rate-2/3 on mid-SNR, Rate-3/4 on high-SNR, Rate-5/6 supported), up to 1024-byte MAC frames, and CRC-16-CCITT.
 - **Lock-free SPSC ring buffers (`__dmb()`)** bridge Core 0 ↔ Core 1.
 - **SPLDSL Handshake & Master-Selected PHYs**: `Offline (Idle) → Dialing → Training (low-frequency BPSK + Rate-1/2 channel sounding, per-tone SNR measurement, Master-authoritative line profile & per-tone bit-loading: off / BPSK / QPSK / 16-QAM / 64-QAM across 26 data tones up to 513 kbps raw) → Showtime`, returning cleanly to `Offline` when the wire is unplugged. There is **no automatic PHY picking or fallback**: the default PHY is **DMT**, and the **Master** can explicitly select **Chirp Spread Spectrum (`CSS-SF4`)** (for extreme low-SNR / high-RC lines, `7.8 kbps` raw) via `dsl phy <dmt|css>`. The Slave automatically detects and locks onto whichever PHY the Master dials with.
 
@@ -122,17 +122,17 @@ To release, update `VERSION`, commit the change, tag the commit as `vMAJOR.MINOR
 ### Node A — Pico 2 W (RP2350, Master, `SPLDSL-RP2350-A`)
 ```bash
 cd firmware/pico-sdk
-cmake -B build-rp2350 -DPICO_BOARD=pico2_w -DSPLDSL_NODE_ROLE=MASTER
-cmake --build build-rp2350 -j
-# Copy build-rp2350/spldsl_pico.uf2 to the RP2350 drive
+cmake -B build-master -DPICO_BOARD=pico2_w -DSPLDSL_NODE_ROLE=MASTER
+cmake --build build-master -j
+# Copy build-master/spldsl_pico.uf2 to the RP2350 drive
 ```
 
-### Node B — Pico W (RP2040, Slave, `SPLDSL-RP2040-B`)
+### Node B — Pico 2 W (RP2350, Slave, `SPLDSL-RP2350-B`)
 ```bash
 cd firmware/pico-sdk
-cmake -B build-rp2040 -DPICO_BOARD=pico_w -DSPLDSL_NODE_ROLE=SLAVE
-cmake --build build-rp2040 -j
-# Copy build-rp2040/spldsl_pico.uf2 to the RPI-RP2 drive
+cmake -B build-slave -DPICO_BOARD=pico2_w -DSPLDSL_NODE_ROLE=SLAVE
+cmake --build build-slave -j
+# Copy build-slave/spldsl_pico.uf2 to the RP2350 drive
 ```
 
 ## License

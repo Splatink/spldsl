@@ -11,7 +11,7 @@ namespace {
 
 static_assert(sizeof(PersistedConfig) <= FLASH_PAGE_SIZE, "PersistedConfig must fit in a single 256B flash page");
 
-// Reserve the final 4 KB flash sector (2 MB - 4 KB on RP2040, 4 MB - 4 KB on RP2350).
+// Reserve the final 4 KB flash sector (4 MB - 4 KB on RP2350).
 constexpr uint32_t kConfigFlashOffset = PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE;
 
 bool ops_load(PersistedConfig& out, void*) {
