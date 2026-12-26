@@ -4,13 +4,13 @@ SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`
 
 ## Hardware Wiring (Both Boards — Differential TDD)
 - **Power Decoupling**: `100 nF` (`104`) ceramic capacitor between `3V3` and `GND` close to each Pico.
-- **TX+ / TX− (2-stage passive RC filter)**:
-  - `GPIO20` (Pin 26, `TX+`) → `10 kΩ + 5.1 kΩ` (`15.1 kΩ`) → mid node (`22 pF` → `GND`) → `10 kΩ` → local **`Line+`** node (`22 pF` → `GND`)
-  - `GPIO21` (Pin 27, `TX-`) → `10 kΩ + 5.1 kΩ` (`15.1 kΩ`) → mid node (`22 pF` → `GND`) → `10 kΩ` → local **`Line-`** node (`22 pF` → `GND`)
-  - Driven in exact lockstep by a 32.000 MHz DMA-fed **PIO1 complementary 1-bit Sigma-Delta DAC** (`out pins, 2`, OSR = 128 at 250 kHz baseband, 0 ppm on RP2040 & RP2350); both TX pins switch to **High-Z** during RX (isolating the first RC stage behind `10 kΩ`).
+- **TX+ / TX− (2-stage passive RC filter, ADC at mid node)**:
+  - `GPIO20` (Pin 26, `TX+`) → `10 kΩ` → mid node `X+` (`22 pF` → `GND`, `GPIO26 / ADC0` connected here) → `10 kΩ` → local **`Line+`** node (`22 pF` → `GND`)
+  - `GPIO21` (Pin 27, `TX-`) → `10 kΩ` → mid node `X-` (`22 pF` → `GND`, `GPIO27 / ADC1` connected here) → `10 kΩ` → local **`Line-`** node (`22 pF` → `GND`)
+  - Driven in exact lockstep by a 32.000 MHz DMA-fed **PIO1 complementary 1-bit Sigma-Delta DAC** (`out pins, 2`, OSR = 128 at 250 kHz baseband, 0 ppm on RP2040 & RP2350); both TX pins switch to **High-Z** during RX, so the incoming signal also passes through the local `10 kΩ / 22 pF` RX anti-alias stage.
 - **RX+ / RX−**:
-  - `GPIO26` (Pin 31, `ADC0`) connected directly to the local **`Line+`** node.
-  - `GPIO27` (Pin 32, `ADC1`) connected directly to the local **`Line-`** node.
+  - `GPIO26` (Pin 31, `ADC0`) connected to the local **`X+`** mid node.
+  - `GPIO27` (Pin 32, `ADC1`) connected to the local **`X-`** mid node.
   - Sampled in hardware round-robin ADC DMA at **500.000 kS/s** (`48 MHz / 96`, 250.000 kS/s per wire, 0 ppm) and combined differentially (`2048 + (ADC0 - ADC1) / 2`) with early silence stop.
 - **Twisted Pair & Ground**: Connect Pico A `Line+` ↔ Pico B `Line+`, Pico A `Line-` ↔ Pico B `Line-` (e.g. twisted 30 cm leads for bench testing, or twisted pair with optional matched inline series resistors to simulate cable loss), plus shared `GND`.
 - **Status LED (`GPIO15`, Pin 20)**:
