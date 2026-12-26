@@ -5,6 +5,7 @@
 #include "hardware/pwm.h"
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
+#include "pico/bootrom.h"
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
 #ifdef CYW43_WL_GPIO_SMPS_PIN
@@ -12,9 +13,11 @@
 #endif
 #include "tusb.h"
 #include "flash_config.hpp"
+#include "pico_fdd_hal.hpp"
 #include "pico_line_hal.hpp"
 #include "serial_console.hpp"
 #include "spldsl/ble_protocol.hpp"
+#include "spldsl/g992_2_modem.hpp"
 #include "spldsl/modem.hpp"
 
 namespace {
@@ -126,7 +129,7 @@ private:
 static uint32_t g_core1_stack[6144]; // 24,576 bytes
 
 spldsl::pico::PicoClockHal g_clock_hal;
-spldsl::pico::PicoLineHal g_line_hal(20, 21, 26, 27);
+spldsl::pico::PicoFddHal g_fdd_hal(SPLDSL_IS_MASTER != 0, 20, 21, 26);
 
 // Control/CLI SPSC rings (Core 0 <-> Core 1).
 SpscPacketRing<8, 256> g_c0_to_c1_tx;
@@ -144,47 +147,106 @@ volatile uint8_t g_active_max_mod = 6;
 volatile uint32_t g_active_tone_mask = spldsl::kDefaultToneMask;
 spldsl::ModemConfig g_boot_modem_cfg = {};
 
-class Core1HostProxy : public spldsl::IBleHal {
-public:
-    bool send_rx_notification(const uint8_t* data, size_t len) override {
-        return g_c1_to_c0_rx.push(data, len);
-    }
+void core1_host_rx_cb(const uint8_t* data, size_t len, void* /*user*/) {
+    g_c1_to_c0_rx.push(data, len);
+}
 
-    bool send_stats_notification(const uint8_t* data, size_t len) override {
-        spldsl::StatsSnapshot snap;
-        spldsl::deserialize_stats(data, len, snap);
-        g_c1_to_c0_stats.publish(snap);
-        return true;
-    }
-};
-
-Core1HostProxy g_core1_host_proxy;
-
-// Core 1: Dedicated real-time TDD-DMT / OFDM / CSS modem.
+// Core 1: Dedicated real-time ITU-T G.994.1 + G.992.2 (G.lite Annex A) full-duplex modem.
 void core1_entry() {
     multicore_lockout_victim_init();
-    g_line_hal.init();
+    g_fdd_hal.init();
 
-    static spldsl::Modem modem(g_line_hal, g_core1_host_proxy, g_clock_hal, g_boot_modem_cfg);
+    spldsl::g992::G992Config gcfg{};
+    gcfg.is_atu_c = (SPLDSL_IS_MASTER != 0);
+    gcfg.rx_subnyquist_276k = !gcfg.is_atu_c; // RP2040 ATU-R uses 276 kHz Zone-2 bandpass RX
+    gcfg.admin_up = g_boot_modem_cfg.admin_up;
+    gcfg.target_snr_margin_db = (g_boot_modem_cfg.snr_margin_db > 0) ? g_boot_modem_cfg.snr_margin_db : 6;
+    gcfg.max_bits_per_tone = (g_boot_modem_cfg.max_mod_bits >= 2 && g_boot_modem_cfg.max_mod_bits <= 8)
+                                 ? g_boot_modem_cfg.max_mod_bits : 6;
+    gcfg.rs_parity_bytes = 4;
+    gcfg.echo_cancel_enabled = true;
 
-    static uint8_t tx_buf[256];
+    static spldsl::g992::G992Modem modem;
+    modem.init(gcfg, core1_host_rx_cb, nullptr);
+
+    bool hal_active = false;
+    bool hal_in_g994 = true;
+    uint64_t last_stats_us = 0;
+
+    static uint8_t host_tx_buf[256];
+    static int16_t tx_q15[spldsl::g992::kDsSymLen + 8] = {};
+    static int16_t rx_q15[spldsl::g992::kDsSymLen + 8] = {};
+    size_t next_tx_len = gcfg.is_atu_c ? 276u : 69u;
+
     while (true) {
+        uint64_t now_us = g_clock_hal.now_us();
+
+        // Drain Core 0 -> Core 1 CLI/host commands.
         size_t len = 0;
-        while (g_c0_to_c1_tx.pop(tx_buf, sizeof(tx_buf), len)) {
-            modem.on_ble_tx_write(tx_buf, len);
+        while (g_c0_to_c1_tx.pop(host_tx_buf, sizeof(host_tx_buf), len)) {
+            if (len >= 2 && host_tx_buf[0] == static_cast<uint8_t>(spldsl::BleMsgType::Config)) {
+                if (host_tx_buf[1] == 2 && len >= 14) {
+                    // Full config update from CLI (admin_up, target margin, max_mod_bits).
+                    auto c = modem.config();
+                    c.admin_up = (host_tx_buf[11] != 0);
+                    if (host_tx_buf[12] <= 12) c.target_snr_margin_db = host_tx_buf[12];
+                    if (host_tx_buf[13] >= 2 && host_tx_buf[13] <= 8) c.max_bits_per_tone = host_tx_buf[13];
+                    modem.set_config(c);
+                } else {
+                    modem.on_host_tx_write(host_tx_buf, len, now_us);
+                }
+            } else {
+                modem.on_host_tx_write(host_tx_buf, len, now_us);
+            }
         }
 
-        modem.tick();
-        g_live_link_state = static_cast<uint8_t>(modem.stats().link_state);
-        for (size_t i = 1; i < 7; ++i) g_fail_stages[i] = modem.fail_stage_count(i);
-        g_adc_overs = g_line_hal.adc_over_count();
-        g_tx_stalls = g_line_hal.tx_stall_count();
-        g_tx_dur_us = modem.last_tx_dur_us();
-        g_demod_us = modem.last_demod_us();
-        g_active_snr_margin = modem.active_snr_margin_db();
-        g_active_max_mod = modem.active_max_mod_bits();
-        g_active_tone_mask = modem.active_tone_mask();
-        tight_loop_contents();
+        if (modem.state() == spldsl::g992::InitState::Offline) {
+            if (hal_active) {
+                g_fdd_hal.set_offline();
+                hal_active = false;
+            }
+            sleep_us(500);
+        } else {
+            bool want_g994 = modem.in_g994_phase();
+            if (!hal_active || hal_in_g994 != want_g994) {
+                g_fdd_hal.configure_phase(want_g994);
+                hal_active = true;
+                hal_in_g994 = want_g994;
+                next_tx_len = g_fdd_hal.tx_block_samples();
+                std::memset(tx_q15, 0, next_tx_len * sizeof(int16_t));
+            }
+
+            uint64_t t0 = g_clock_hal.now_us();
+            size_t n_rx = g_fdd_hal.exchange_block(tx_q15, next_tx_len, rx_q15, sizeof(rx_q15) / sizeof(rx_q15[0]));
+            uint64_t t1 = g_clock_hal.now_us();
+            if (want_g994) {
+                next_tx_len = modem.step_g994_baud(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
+            } else {
+                next_tx_len = modem.step_dmt_symbol(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
+            }
+            uint64_t t2 = g_clock_hal.now_us();
+            g_tx_dur_us = static_cast<uint32_t>(t1 - t0);
+            g_demod_us = static_cast<uint32_t>(t2 - t1);
+        }
+
+        // Publish telemetry snapshot to Core 0 at 4 Hz.
+        if (now_us - last_stats_us >= g_boot_modem_cfg.stats_interval_us) {
+            last_stats_us = now_us;
+            auto snap = modem.to_stats_snapshot();
+            g_c1_to_c0_stats.publish(snap);
+            g_live_link_state = static_cast<uint8_t>(snap.link_state);
+            auto tel = modem.telemetry();
+            g_fail_stages[1] = static_cast<uint32_t>(tel.init_state);
+            g_fail_stages[2] = static_cast<uint32_t>(tel.g994_state);
+            g_fail_stages[3] = tel.atm_rx_cells;
+            g_fail_stages[4] = tel.atm_hec_errors;
+            g_fail_stages[5] = tel.rs_corrected_bytes;
+            g_fail_stages[6] = tel.rs_uncorrectable;
+            g_adc_overs = g_fdd_hal.adc_over_count();
+            g_tx_stalls = g_fdd_hal.tx_stall_count();
+            g_active_snr_margin = modem.config().target_snr_margin_db;
+            g_active_max_mod = modem.config().max_bits_per_tone;
+        }
     }
 }
 
@@ -248,12 +310,21 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 } // namespace
 
+// Standard 1200-baud CDC touch enters USB BOOTSEL for iterative firmware flashing.
+extern "C" void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const* p_line_coding) {
+    if (itf == 0 && p_line_coding && p_line_coding->bit_rate == 1200) {
+        reset_usb_boot(0, 0);
+    }
+}
+
 // Core 0: Single-threaded TinyUSB (CDC-ACM CLI) and GPIO15 LED.
 int main() {
-    // Run clk_sys at 128.000 MHz on both RP2040 and RP2350 (12 MHz XOSC * 128 / 12, VCO 1536 MHz).
-    // Gives an exact integer PIO1 divider of 4 for the 32.000 MHz Sigma-Delta DAC (zero fractional
-    // cycle-to-cycle edge jitter), while pll_usb keeps USB and ADC at 48.000 MHz exact.
-    set_sys_clock_khz(128000, true);
+    // Run clk_sys at 110.400 MHz exact on both RP2040 and RP2350 (12 MHz XOSC * 92 / 10, VCO 1104 MHz).
+    // Gives exact 0 ppm ITU-T G.992.2 (G.lite) clocks:
+    // - PIO1 TX: 55.200 MHz (ATU-C @ 1.104 MHz baseband) / 27.600 MHz (ATU-R @ 276 kHz baseband)
+    // - ADC0 RX: clk_adc = pll_sys/4 = 27.600 MHz -> 276.000 kHz exact (0 ppm, phase-locked to PIO1),
+    //   while pll_usb remains at 48.000 MHz exact for TinyUSB CDC (and 480 kHz G.994.1 RX on RP2040).
+    set_sys_clock_khz(spldsl::pico::kG992SysClockKhz, true);
 
 #ifdef CYW43_WL_GPIO_SMPS_PIN
     // Force onboard SMPS regulator into low-ripple PWM mode (WL_GPIO1 = 1) to lower ADC noise floor.

@@ -45,6 +45,7 @@ add_executable(spldsl_pico
     src/main.cpp
     src/flash_config.cpp
     src/modem_audio.cpp
+    src/pico_fdd_hal.cpp
     src/pico_line_hal.cpp
     src/serial_console.cpp
     src/serial_cli.cpp

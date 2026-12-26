@@ -1,0 +1,259 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include "spldsl/ble_protocol.hpp"
+#include "spldsl/config.hpp"
+#include "spldsl/g992_2_phy.hpp"
+#include "spldsl/g994_1.hpp"
+
+namespace spldsl::g992 {
+
+// Detailed ITU-T G.992.2 / G.994.1 initialization and Showtime states.
+enum class InitState : uint8_t {
+    Offline = 0,
+    // Phase 1: ITU-T G.994.1 (G.hs) Handshake
+    G994_Handshake,
+    // Phase 2: Transceiver Training
+    Quiet2,        // C-QUIET2 / R-QUIET2
+    Pilot1,        // C-PILOT1 (ATU-C sends tone 64; ATU-R acquires)
+    Reverb1,       // C-REVERB1 / R-REVERB1 (AGC, echo canceller training, coarse FEQ)
+    Segue1,        // C-SEGUE1 / R-SEGUE1 (10-symbol inverted REVERB boundary)
+    // Phase 3: Channel Analysis
+    Rates1,        // C-RATES1 / R-RATES1 (rate options)
+    Msg1,          // C-MSG1 / R-MSG1 (48-bit config message)
+    Medley,        // C-MEDLEY / R-MEDLEY (wideband per-tone SNR estimation)
+    Segue2,        // C-SEGUE2 / R-SEGUE2 (10-symbol boundary)
+    // Phase 4: Exchange
+    Rates2,        // C-RATES2 / R-RATES2 (selected rate option)
+    Msg2,          // C-MSG2 / R-MSG2 (48-bit final framing confirmation)
+    BitsAndGains,  // C-B&G / R-B&G (per-tone bit-loading & 12-bit fine gains)
+    Segue3,        // C-SEGUE3 / R-SEGUE3 (10-symbol Showtime entry boundary)
+    // Phase 5: Showtime (69-symbol superframes, RS FEC, ATM TC)
+    Showtime,
+};
+
+const char* init_state_name(InitState s);
+
+// User-plane ATM PVC (VPI=0, VCI=35) sub-frame types carried inside 48-byte ATM payloads
+// for Pico-to-Pico CLI text/ping/speedtest (ignored as standard user PVC by a Cisco 877).
+enum class AtmUserTag : uint8_t {
+    Text      = 0x01,
+    TextAck   = 0x02,
+    PingReq   = 0x03,
+    PingReply = 0x04,
+    SpeedData = 0x05,
+};
+
+struct G992Config {
+    bool is_atu_c = true;            // true = ATU-C (RP2350 Master), false = ATU-R (RP2040 Slave)
+    bool rx_subnyquist_276k = false; // true on RP2040 ATU-R (276 kHz Zone-2 bandpass RX for DS tones 33..63)
+    bool admin_up = true;
+    uint8_t target_snr_margin_db = 6; // ITU-T G.992.2 default target margin = 6 dB
+    uint8_t max_bits_per_tone = 6;    // Max QAM bits/tone (2..8; default 6 = 64-QAM)
+    uint8_t rs_parity_bytes = 4;      // Reed-Solomon parity bytes per codeword (0, 2, 4, 8, 16)
+    bool echo_cancel_enabled = true;  // Frequency-domain echo cancellation for simultaneous FDD
+};
+
+struct G992Telemetry {
+    InitState init_state = InitState::Offline;
+    g994::State g994_state = g994::State::Idle;
+    LinkState link_state = LinkState::Idle;
+    bool is_atu_c = true;
+    uint32_t tx_bitrate_bps = 0;      // Negotiated Showtime TX payload bitrate (bps)
+    uint32_t rx_bitrate_bps = 0;      // Negotiated Showtime RX payload bitrate (bps)
+    uint8_t tx_active_tones = 0;
+    uint8_t rx_active_tones = 0;
+    uint8_t max_mod_bits = 0;
+    float snr_db = 0.0f;
+    float attenuation_db = 0.0f;
+    uint32_t superframes_tx = 0;
+    uint32_t superframes_rx = 0;
+    uint32_t crc8_errors = 0;
+    uint32_t rs_corrected_bytes = 0;
+    uint32_t rs_uncorrectable = 0;
+    uint32_t atm_rx_cells = 0;
+    uint32_t atm_idle_cells = 0;
+    uint32_t atm_hec_errors = 0;
+    bool atm_sync = false;
+    uint8_t bits_tx[kDsNumTones] = {};
+    uint8_t bits_rx[kDsNumTones] = {};
+    uint8_t snr_per_tone_q2[kDsNumTones] = {}; // 0.25 dB units
+};
+
+// Callback for decoded user-plane packets (compatible with SPLDSL CLI/SerialConsole host packets).
+using HostRxCallback = void (*)(const uint8_t* data, size_t len, void* user);
+
+// Complete ITU-T G.994.1 + G.992.2 (G.lite Annex A) Full-Duplex Transceiver Engine.
+//
+// Operates in two sample-synchronous phases:
+// 1. G.994.1 Handshake: step_g994_baud() called every 250 us (4000 baud).
+// 2. G.992.2 DMT Init & Showtime: step_dmt_symbol() called every 246.377 us (4058.8235 sym/s).
+class G992Modem {
+public:
+    void init(const G992Config& cfg, HostRxCallback rx_cb = nullptr, void* rx_user = nullptr);
+    void reset();
+    void retrain();
+    void set_config(const G992Config& cfg);
+    const G992Config& config() const { return cfg_; }
+
+    // True while in G.994.1 (4000 baud DPSK) phase; false when in G.992.2 DMT phase (or Offline).
+    bool in_g994_phase() const { return state_ == InitState::G994_Handshake; }
+    bool is_showtime() const { return state_ == InitState::Showtime; }
+    InitState state() const { return state_; }
+    InitState tx_state() const { return tx_state_; }
+    InitState rx_state() const { return rx_state_; }
+
+    // --- Phase 1: G.994.1 (250 us per baud) ---
+    // `rx_samples` has length `rx_sample_rate / 4000` (69 @ 276 kHz, 120 @ 480 kHz).
+    // Writes `tx_sample_rate / 4000` Q15 samples (276 @ 1.104 MHz, 69 @ 276 kHz) to `out_tx`.
+    size_t step_g994_baud(const int16_t* rx_samples, size_t rx_count,
+                          int16_t* out_tx_q15, size_t max_tx);
+
+    // --- Phase 2..5: G.992.2 DMT (246.377 us per DMT symbol) ---
+    // `rx_samples`: 68 samples @ 276 kHz (ATU-C US or RP2040 Zone-2 DS) OR 272 samples @ 1.104 MHz (full-rate DS).
+    // `out_tx_q15`: writes 272 samples @ 1.104 MHz (ATU-C DS) OR 68 samples @ 276 kHz (ATU-R US).
+    size_t step_dmt_symbol(const int16_t* rx_samples, size_t rx_count,
+                           int16_t* out_tx_q15, size_t max_tx);
+
+    // Host/CLI TX commands (text, ping, speedtest, config).
+    void on_host_tx_write(const uint8_t* data, size_t len, uint64_t now_us = 0);
+
+    // Queue a user ATM cell payload (48 bytes) on VPI=0, VCI=35.
+    bool enqueue_user_cell(const uint8_t payload[kAtmPayloadBytes]);
+
+    // Populate telemetry snapshot (both native G992Telemetry and legacy StatsSnapshot for SerialConsole).
+    G992Telemetry telemetry() const;
+    StatsSnapshot to_stats_snapshot() const;
+
+    // Access negotiated tables for inspection/testing.
+    const uint8_t* tx_bits_table() const { return bits_tx_; }
+    const uint8_t* rx_bits_table() const { return bits_rx_; }
+
+private:
+    void enter_tx_state(InitState next);
+    void enter_rx_state(InitState next);
+    void update_overall_state();
+    void build_reverb_patterns();
+    void load_init_msg_bits(const uint8_t* bytes, size_t num_bits);
+    void build_rates1_msg(uint8_t* out, size_t& out_bits) const;
+    void build_msg1(uint8_t* out, size_t& out_bits) const;
+    void build_rates2_msg(uint8_t* out, size_t& out_bits) const;
+    void build_msg2(uint8_t* out, size_t& out_bits) const;
+    void build_bg_msg(uint8_t* out, size_t& out_bits) const;
+    void parse_bg_msg(const uint8_t* bits, size_t num_bits);
+    void compute_rx_bit_loading();
+
+    // DMT symbol TX & RX helpers
+    void synthesize_dmt_tx(const ComplexF* tones, bool with_cp, int16_t* out_tx);
+    void analyze_dmt_rx(const int16_t* rx_samples, size_t rx_count, bool with_cp, ComplexF* out_tones);
+    void encode_showtime_symbol(ComplexF* tones);
+    void decode_showtime_symbol(const ComplexF* rx_tones);
+    void handle_rx_atm_cell(const uint8_t cell[kAtmCellBytes]);
+
+    // TX/RX band helpers (abstracts ATU-C vs ATU-R symmetry)
+    size_t tx_num_tones() const { return cfg_.is_atu_c ? kDsNumTones : kUsNumTones; }
+    size_t tx_first_tone() const { return cfg_.is_atu_c ? kDsFirstTone : kUsFirstTone; }
+    size_t tx_last_tone() const { return cfg_.is_atu_c ? kDsLastTone : kUsLastTone; }
+    size_t tx_pilot_tone() const { return cfg_.is_atu_c ? kDsPilotTone : kUsPilotTone; }
+
+    size_t rx_num_tones() const { return cfg_.is_atu_c ? kUsNumTones : kDsNumTones; }
+    size_t rx_first_tone() const { return cfg_.is_atu_c ? kUsFirstTone : (cfg_.rx_subnyquist_276k ? 33 : kDsFirstTone); }
+    size_t rx_last_tone() const { return cfg_.is_atu_c ? kUsLastTone : (cfg_.rx_subnyquist_276k ? 63 : kDsLastTone); }
+    size_t rx_pilot_tone() const { return cfg_.is_atu_c ? kUsPilotTone : kDsPilotTone; }
+
+    G992Config cfg_{};
+    HostRxCallback rx_cb_ = nullptr;
+    void* rx_user_ = nullptr;
+
+    InitState state_ = InitState::Offline;
+    InitState tx_state_ = InitState::Offline;
+    InitState rx_state_ = InitState::Offline;
+    uint32_t tx_syms_ = 0;
+    uint32_t rx_syms_ = 0;
+    bool rx_feq_valid_ = false;
+    bool rx_bits_ready_ = false;
+    bool tx_bits_ready_ = false;
+
+    // Phase 1: G.994.1
+    g994::DpskModulator g994_mod_;
+    g994::DpskDemodulator g994_demod_;
+    g994::HandshakeSession g994_session_;
+
+    // DMT DSP state
+    ComplexF reverb_tx_[kDsNumTones] = {};
+    ComplexF reverb_rx_[kDsNumTones] = {};
+    int16_t last_tx_276k_[kUsSymLen] = {}; // Decimated local TX for time-domain echo cancellation
+    int16_t last_tx_full_[kDsSymLen] = {}; // Full-rate local TX (used if RX is 1.104 MHz)
+    ComplexF feq_[kDsNumTones] = {};       // 1-tap FEQ used during init (matched filter for REVERB/SEGUE/MSG)
+    ComplexF feq_showtime_[kDsNumTones] = {}; // Alias-free 1-tap FEQ learned from MEDLEY for Showtime
+    ComplexF h_est_[kDsNumTones] = {};     // Estimated channel H[k]
+    ComplexF medley_h_acc_[kDsNumTones] = {}; // Orthogonal PRBS channel accumulator during MEDLEY
+    ComplexF medley_h_z3_[kUsNumTones] = {};  // Zone 3 (64+b) channel estimate for RP2040 sub-Nyquist MEDLEY
+    ComplexF medley_h_z4_[kUsNumTones] = {};  // Zone 4 (128-b) channel estimate for RP2040 sub-Nyquist MEDLEY
+    float snr_acc_sig_[kDsNumTones] = {};
+    float snr_acc_err_[kDsNumTones] = {};
+    float snr_db_tone_[kDsNumTones] = {};
+    uint32_t medley_syms_rx_ = 0;
+    uint32_t medley_sym_idx_tx_ = 0;
+    InitPrbs9 medley_prbs_tx_;
+    InitPrbs9 medley_prbs_rx_;
+    TimeEchoCanceller tdec_;
+
+    // Initialization message TX/RX bit buffers (1 bit/DMT symbol repetition across active tones)
+    static constexpr size_t kMaxInitMsgBits = 2048; // Enough for 128 tones * 16 bits C-B&G/R-B&G
+    uint8_t init_tx_bits_[kMaxInitMsgBits] = {};
+    size_t init_tx_len_ = 0;
+    size_t init_tx_pos_ = 0;
+    uint8_t init_rx_bits_[kMaxInitMsgBits] = {};
+    size_t init_rx_len_ = 0;
+    uint32_t segue_detect_count_ = 0;
+    uint32_t pilot_detect_count_ = 0;
+
+    // Negotiated Showtime bit-loading & gains
+    uint8_t bits_tx_[kDsNumTones] = {};
+    uint8_t bits_rx_[kDsNumTones] = {};
+    uint16_t gain_tx_[kDsNumTones] = {};
+    uint16_t gain_rx_[kDsNumTones] = {};
+    size_t tx_bytes_per_sym_ = 0;
+    size_t rx_bytes_per_sym_ = 0;
+    uint8_t rs_r_ = 4;
+
+    // Showtime framing, RS FEC, scrambler, and ATM TC
+    uint8_t sf_sym_tx_ = 0; // 0..68 (68 = sync symbol)
+    uint8_t sf_sym_rx_ = 0;
+    ShowtimeScrambler23 tx_scram_;
+    ShowtimeScrambler23 rx_scram_;
+    uint8_t tx_crc8_ = 0;
+    uint8_t rx_crc8_ = 0;
+    AtmScrambler43 atm_tx_scram_;
+    AtmCellDelineator atm_rx_delin_;
+
+    // Byte-stream FIFOs bridging ATM 53-byte cells <-> DMT symbols
+    uint8_t tx_atm_cell_[kAtmCellBytes] = {};
+    size_t tx_atm_pos_ = kAtmCellBytes;
+
+    // Small user cell ring buffer (8 cells = 384 user bytes)
+    static constexpr size_t kUserCellQueueDepth = 8;
+    uint8_t user_tx_q_[kUserCellQueueDepth][kAtmPayloadBytes] = {};
+    size_t user_tx_head_ = 0;
+    size_t user_tx_tail_ = 0;
+
+    // Telemetry & link-loss tracking
+    uint32_t sf_tx_total_ = 0;
+    uint32_t sf_rx_total_ = 0;
+    uint32_t crc8_errors_ = 0;
+    uint32_t rs_corrected_ = 0;
+    uint32_t rs_uncorr_ = 0;
+    uint32_t los_syms_ = 0;
+    float avg_snr_db_ = 0.0f;
+    float avg_atten_db_ = 0.0f;
+    int8_t last_scope_[kScopeSamples] = {};
+    uint8_t last_spectrum_[kSpectrumBins] = {};
+    uint16_t last_ping_id_ = 0;
+    bool speedtest_active_ = false;
+    uint32_t speedtest_tx_bytes_ = 0;
+    uint32_t speedtest_rx_bytes_ = 0;
+};
+
+} // namespace spldsl::g992

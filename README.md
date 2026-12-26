@@ -1,3 +1,24 @@
+# SPLDSL — Experimental ITU-T G.992.2 (G.lite) Branch
+
+> **Experimental Branch (`experimental/g992-2-glite`)**: This branch replaces the custom TDD Splat-DSL air interface on the Pico boards with a full-duplex **ITU-T G.994.1 (G.hs) + ITU-T G.992.2 (G.lite Annex A)** modem (`core/src/g994_1.cpp`, `core/src/g992_2_phy.cpp`, `core/src/g992_2_modem.cpp`, `firmware/pico-sdk/src/pico_fdd_hal.cpp`) designed to run on the **existing unmodified Pico analog front-end** (`GPIO20/21` → `10 kΩ / 22 pF` → `X+/X- (ADC0/1)` → `10 kΩ / 22 pF` → `Line+/Line-`) and interoperate with both **Pico 2 W (RP2350, ATU-C)** ↔ **Pico W (RP2040, ATU-R)** and a real **Cisco 877** (`dsl operating-mode g-lite` / `auto`).
+
+## ITU-T G.994.1 + G.992.2 (G.lite Annex A) Architecture
+
+- **System Clock (`110.400 MHz` exact, 0 ppm)**: Both RP2350 and RP2040 run `clk_sys` at `110.400 MHz` (`12 MHz XOSC × 92 / 10`), keeping `pll_usb` at `48.000 MHz` exact for TinyUSB CDC and `clk_adc`.
+- **Full-Duplex Hardware-Ring DMA (`PicoFddHal`)**:
+  - **ATU-C (RP2350 Master, Downstream TX)**: `1.104 MHz` baseband (`256`-point real IFFT, `CP = 16`, `272` samples/symbol = `4058.8235 sym/s`, tones `32..127`, Pilot = Tone `64` at `276.0 kHz`), driven via `PIO1` at `22.080 MHz` (`clkdiv = 5`, `20` complementary bit-pairs/sample, 2nd-order noise shaping) from an `8 KB` hardware-wrapped DMA ring.
+  - **ATU-R (RP2040 Slave, Upstream TX)**: `276.000 kHz` baseband (`64`-point real IFFT in Q15 SRAM, `CP = 4`, `68` samples/symbol = `4058.8235 sym/s`, tones `7..31`, Pilot = Tone `16` at `69.0 kHz`), driven via `PIO1` at `13.800 MHz` (`clkdiv = 8`, `50` complementary bit-pairs/sample).
+  - **Simultaneous ADC0 RX**: `512 B` hardware-wrapped DMA ring from `48.000 MHz` `clk_adc`: `276.000 kHz` (`-5.8 ppm`) for all G.992.2 DMT symbols (and ATU-C G.994.1), and `480.000 kHz` (`0 ppm`) during G.994.1 on RP2040 ATU-R so all three downstream A43 carriers (`40, 56, 64`) separate cleanly without aliasing collision.
+  - **RP2040 Zone-2 Sub-Nyquist Downstream Reception**: RP2040 samples downstream at `276 kHz` (Zone 2 maps tones `33..63` to bins `31..1`). During `C-MEDLEY`, a 3-zone orthogonal PRBS NLMS estimator separates Zones 2/3/4 to measure true per-tone SNR, and `R-B&G` assigns bits to tones `33..63` (`b_i = 0` on `65..127`), making Showtime 100% alias-free on RP2040 while RP2350 ATU-C still supports full `32..127` downstream tones for a real **Cisco 877**!
+  - **Time-Domain Echo Cancellation (`TimeEchoCanceller`)**: 8-tap Q15 integer NLMS FIR cancels simultaneous local TX leakage at `X+` (`75%` local TX + `25%` remote TX on the bench RC divider) during dedicated `Pilot1` half-duplex training windows, then freezes weights for Showtime.
+- **Protocol Stack**:
+  - **ITU-T G.994.1 (G.hs)**: Carrier set **A43** (`9, 17, 25` upstream; `40, 56, 64` downstream), `4000 baud` DBPSK, HDLC (`0x7E` flags, `0x81` GALF, bit stuffing, CRC-16-CCITT), `R-TONES-REQ` → `C-TONES` → `R-SILENT1` → `R-TONE1` → `C-GALF1` → `R-FLAG1` → `C-FLAG1` → `CLR` → `CL` → `ACK(1)` → `MS (G.992.2 Annex A)` → `ACK(1)`.
+  - **ITU-T G.992.2 Initialization & Showtime**: `QUIET2` → `PILOT1` → `REVERB1` → `SEGUE1` (10-symbol boundary sync) → `RATES1` → `MSG1` → `MEDLEY` (512 symbols) → `SEGUE2` → `RATES2` → `MSG2` → `B&G` → `SEGUE3` → **Showtime** (`68` data symbols + `1` sync symbol = `69`-symbol `17.000 ms` superframes, `1 + x^18 + x^23` scrambler, QAM `2..8` bits/tone, Reed-Solomon `GF(2^8)/0x11D` with Berlekamp-Massey/Chien/Forney correction, superframe CRC-8).
+  - **ITU-T I.432.1 ATM TC Sublayer**: `53`-byte ATM cells, HEC `x^8 + x^2 + x + 1` XOR `0x55`, idle cells (`00 00 00 01 52`), `x^43 + 1` self-synchronizing payload scrambler, `HUNT → PRESYNC → SYNC` delineation. Pico-to-Pico CLI text/ping/speedtest ride on standard PVC `VPI=0, VCI=35`.
+- **Connecting to a Real Cisco 877**: Configure `interface ATM0` with `dsl operating-mode g-lite` (or `auto`) and connect `Line+`/`Line-` to the RJ11 center pair (pins 3 & 4). Note that a Cisco 877 presents a `100 Ω` AC-coupled hybrid impedance; through the Pico's bench `10 kΩ + 10 kΩ` series resistors that is ~`-46 dB` (~`-36 dBm`, within ADSL receiver sensitivity), and lower series resistors (e.g. `470 Ω`–`1 kΩ` with DC-blocking caps) will further improve SNR margin if needed.
+
+---
+
 # SPLDSL (Splat-DSL) Copper Wireline Modem
 
 SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico 2 W (RP2350, Master, `SPLDSL-RP2350-A`)** and **Pico W (RP2040, Slave, `SPLDSL-RP2040-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
