@@ -420,10 +420,14 @@ bool Modem::process_rx_digital(const uint8_t* wire_bytes, size_t count) {
     last_demod_us_ = static_cast<uint32_t>(clock_hal_.now_us() - demod_t0);
 
     if (!res.valid) {
-        if (res.fail_stage < 7) ++fail_stages_[res.fail_stage];
         if (res.fail_stage == 2 && mac_.link_state() != LinkState::Showtime) {
             line_hal_.on_digital_sync_fail();
         }
+        // While scanning, analog traffic may look like isolated UART bytes.
+        // Without a digital header there is no digital frame to reject.
+        if (!is_master && mac_.phy_mode() != PhyMode::Digital &&
+            (res.fail_stage == 1 || res.fail_stage == 2)) return false;
+        if (res.fail_stage < 7) ++fail_stages_[res.fail_stage];
         mac_.on_rx_failure(now_us);
         sync_stats_from_mac();
         publish_stats_if_due(now_us);

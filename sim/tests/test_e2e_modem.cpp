@@ -115,6 +115,11 @@ int main() {
     Modem nodeA(lineA, bleA, clock, cfgA);
     Modem nodeB(lineB, bleB, clock, cfgB);
 
+    const uint8_t probe_noise[] = {0, 1, 2, 3, 4, 5, 6};
+    CHECK(!nodeB.process_rx_digital(probe_noise, 1));
+    CHECK(!nodeB.process_rx_digital(probe_noise, sizeof(probe_noise)));
+    CHECK(nodeB.stats().crc_errors_total == 0);
+
     // A settings update mid-turn must not cause another TX before the reply.
     nodeA.tick();
     const auto first_tx = nodeA.stats().tx_frames_total;
@@ -338,6 +343,10 @@ int main() {
     CHECK(ack_received_at_A);
     std::cout << "[PASS] E2E Explicit Master Digital PIO on bench_10cm (raw="
               << nodeA.stats().tx_bitrate_bps << " bps, 44B ARQ text)\n";
+
+    const auto errors = nodeB.stats().crc_errors_total;
+    CHECK(!nodeB.process_rx_digital(probe_noise, 1));
+    CHECK(nodeB.stats().crc_errors_total == errors + 1);
 
     // Restore Master to default DMT for the unplug/replug test below.
     ModemConfig dmt_cfg = nodeA.config();

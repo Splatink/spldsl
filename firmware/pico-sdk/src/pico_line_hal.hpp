@@ -67,6 +67,7 @@ private:
     bool dma_active_ = false;
     uint64_t blank_until_us_ = 0;
     size_t last_checked_written_ = 0;
+    uint16_t wake_vpp_ = 0;
     uint8_t quiet_chunks_ = 0;
     uint32_t tx_stalls_ = 0;
     uint32_t adc_overs_ = 0;

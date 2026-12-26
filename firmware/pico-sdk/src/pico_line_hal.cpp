@@ -90,7 +90,7 @@ bool PicoLineHal::init() {
     adc_gpio_init(rx_neg_gpio_);
     adc_select_input(adc_pos_input_);
     adc_set_round_robin(0);
-    adc_fifo_setup(true, true, 1, false, false);
+    adc_fifo_setup(false, false, 1, false, false);
     adc_set_clkdiv(0.0f); // 48 MHz / 96 cycles = 500,000 conv/s -> 250,000 differential pairs/s exact
 
     // Claim unused DMA channels for ADC RX and PIO1 Differential Sigma-Delta TX.
@@ -103,7 +103,10 @@ bool PicoLineHal::init() {
 void PicoLineHal::start_adc_dma() {
     adc_run(false);
     adc_fifo_drain();
-    hw_set_bits(&adc_hw->fcs, ADC_FCS_OVER_BITS);
+    // Enable FIFO/DREQ only for DMA. Clear sticky W1C flags with the
+    // configuration write before the first conversion of this capture.
+    adc_hw->fcs = ADC_FCS_EN_BITS | ADC_FCS_DREQ_EN_BITS |
+                  (1u << ADC_FCS_THRESH_LSB) | ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS;
     adc_set_round_robin(0);
     adc_select_input(adc_pos_input_);
     adc_set_round_robin((1u << adc_pos_input_) | (1u << adc_neg_input_));
@@ -395,7 +398,7 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
                     prev = cur;
                 }
                 last_checked_written_ = written;
-                if (quiet_window(sum_abs_diff)) {
+                if (quiet_window(sum_abs_diff, wake_vpp_)) {
                     ++quiet_chunks_;
                 } else {
                     quiet_chunks_ = 0;
@@ -429,6 +432,8 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
         return 0;
     }
 
+    // Single-shot reads consume RESULT directly and would fill the FIFO.
+    adc_fifo_setup(false, false, 1, false, false);
     // Fast ~40 us differential energy/slew trigger: rejects common-mode hum & RF glitches, triggers cleanly on chirp.
     adc_set_round_robin(0);
     uint16_t min_v = 4095, max_v = 0;
@@ -450,6 +455,7 @@ size_t PicoLineHal::receive_adc(uint16_t* out_adc, size_t max_count) {
         if (i < 7) sleep_us(1);
     }
     if (wake_detected(max_v - min_v, slew_sum)) {
+        wake_vpp_ = max_v - min_v;
         start_adc_dma();
     }
     return 0;

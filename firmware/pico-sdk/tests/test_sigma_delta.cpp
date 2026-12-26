@@ -25,11 +25,12 @@ static std::vector<uint32_t> render(const std::vector<int16_t>& samples, size_t 
 }
 
 static void test_weak_css_capture() {
-    // At 1/20 amplitude the full-swing wake is ~205 ADC counts p-p.
-    CHECK(wake_detected(205, 3 * 205));
+    // At 1/10 amplitude the full-swing wake is ~410 ADC counts p-p.
+    CHECK(wake_detected(410, 3 * 410));
+    CHECK(!wake_detected(240, 720));
     CHECK(!wake_detected(205, 100));
     CHECK(!wake_detected(24, 150));
-    CHECK(quiet_window(95 * 5));
+    CHECK(quiet_window(95 * 5, 410));
 
     const uint8_t bytes[] = {0, 0xff, 0x55, 0xaa};
     auto samples = spldsl::PhyCss::modulate(bytes, sizeof(bytes));
@@ -39,10 +40,10 @@ static void test_weak_css_capture() {
     for (size_t i = 0; i + 96 <= samples.size(); i += 96) {
         uint32_t slew = 0;
         for (size_t j = i + 1; j < i + 96; ++j)
-            slew += std::abs(samples[j] / 320 - samples[j - 1] / 320);
+            slew += std::abs(samples[j] / 160 - samples[j - 1] / 160);
         below_old_threshold |= slew < 95 * 40;
-        CHECK(!(previous_quiet && quiet_window(slew)));
-        previous_quiet = quiet_window(slew);
+        CHECK(!(previous_quiet && quiet_window(slew, 410)));
+        previous_quiet = quiet_window(slew, 410);
     }
     CHECK(below_old_threshold);
 }
