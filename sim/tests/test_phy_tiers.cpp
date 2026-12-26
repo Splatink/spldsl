@@ -402,6 +402,7 @@ int main() {
     CHECK(PhyDmt::select_fec_rate(true, 52, 191) == FecRate::R1_2);
     CHECK(PhyDmt::select_fec_rate(true, 52, 256) == FecRate::R1_2);
     CHECK(PhyDmt::select_fec_rate(true, 52, 257) == FecRate::R2_3);
+    CHECK(PhyDmt::select_fec_rate(true, 94, 900) == FecRate::R2_3);
     CHECK(PhyDmt::select_fec_rate(true, 104, 1024) == FecRate::R3_4);
     test_bit_loading_thresholds();
     test_bit_loading_pack_roundtrip();

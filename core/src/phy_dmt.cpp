@@ -1032,7 +1032,7 @@ FecRate PhyDmt::select_fec_rate(bool use_bitload, size_t bits_per_sym, size_t pa
     // Voice is best effort. Protect short frames (including a full voice field)
     // with the unpunctured code. Length is known from the robust PHY header.
     if (!use_bitload || payload_bytes <= 256) return FecRate::R1_2;
-    if (bits_per_sym >= 88) return FecRate::R3_4;  // Clean high-SNR 16-QAM / 64-QAM
+    if (bits_per_sym >= 104) return FecRate::R3_4; // Clean full 16-QAM / 64-QAM links only
     if (bits_per_sym >= 36) return FecRate::R2_3;  // Mid-SNR QPSK / mixed 16-QAM
     return FecRate::R1_2;                          // Low-SNR / harsh line BPSK (d_free=8)
 }
