@@ -8,7 +8,12 @@ namespace spldsl::g994 {
 
 // ITU-T G.994.1 (G.hs) Carrier Set A43 (4.3125 kHz signalling family, Annex A / G.992.2).
 constexpr float kToneSpacingHz = 4312.5f;
-constexpr uint32_t kBaudRateHz = 4000; // 250 us per DPSK bit
+constexpr size_t kBlocksPerSymbol = 8;
+constexpr float kBaudRateHz = kToneSpacingHz / kBlocksPerSymbol;
+constexpr float kRxRateHz = kToneSpacingHz * 103; // 103 samples per block at nominal 444187.5 Hz.
+constexpr size_t kRxBlock = 103;
+constexpr size_t kDsBlock = 256;
+constexpr size_t kUsBlock = 128;
 
 // Carrier indices N (frequency = N * 4312.5 Hz).
 constexpr uint8_t kUpstreamCarriers[3]   = {9, 17, 25};   // 38.8125, 73.3125, 107.8125 kHz
@@ -79,6 +84,7 @@ struct ParsedMessage {
     uint8_t revision = 0;
     bool supports_g992_2_a = false;
     bool supports_rs16 = false;
+    bool is_spldsl_peer = false;
     bool valid = false;
 };
 
@@ -116,35 +122,28 @@ private:
     uint32_t crc_errors_ = 0;
 };
 
-// Multi-carrier 4000-baud DBPSK Modulator for G.994.1 Carrier Set A43.
-// Generates Q15 baseband samples at any configured sample rate (1.104 MHz for ATU-C, 276 kHz for ATU-R).
+// Multi-carrier 539.0625-baud DBPSK Modulator for G.994.1 Carrier Set A43.
+// Generates Q15 baseband samples at any configured sample rate (1.104 MHz for ATU-C, 552 kHz for ATU-R).
 class DpskModulator {
 public:
-    void init(bool is_atu_c, uint32_t sample_rate_hz);
+    void init(bool is_atu_c);
     void reset();
 
-    // Synthesize one 250 us baud interval (sample_rate_hz / 4000 samples).
-    // If `unmodulated` is true, phase does not change (pure tones).
-    // If `phase_flip` is true, rotates phase by 180 deg (used for R-TONES-REQ and DPSK bit '1').
-    // Returns number of samples written to `out_q15`.
-    size_t synthesize_baud(bool silent, bool phase_flip, int16_t* out_q15, size_t max_samples);
+    // One carrier period block. Reverse polarity only on a symbol boundary.
+    size_t synthesize_block(bool silent, bool phase_flip, int16_t* out_q15, size_t max_samples);
 
-    size_t samples_per_baud() const { return samples_per_baud_; }
+    size_t samples_per_block() const { return samples_per_block_; }
 
 private:
-    bool is_atu_c_ = true;
-    uint32_t sample_rate_hz_ = 1104000;
-    size_t samples_per_baud_ = 276;
-    uint32_t phase_acc_[3] = {};   // Q32 phase accumulators
-    uint32_t phase_inc_[3] = {};   // Q32 phase increments per sample
+    int16_t waveform_[kDsBlock] = {};
+    size_t samples_per_block_ = kDsBlock;
     int8_t polarity_ = 1;          // +1 or -1 (180 deg DPSK state)
 };
 
-// Multi-carrier 4000-baud DBPSK Demodulator for G.994.1 Carrier Set A43.
-// Works at 276 kHz (ATU-C receiving upstream 9,17,25) or 480 kHz (ATU-R receiving downstream 40,56,64).
+// Multi-carrier 539.0625-baud DBPSK Demodulator for G.994.1 Carrier Set A43.
 class DpskDemodulator {
 public:
-    void init(bool rx_is_atu_c, uint32_t rx_sample_rate_hz);
+    void init(bool rx_is_atu_c);
     void reset();
 
     struct BaudResult {
@@ -154,38 +153,29 @@ public:
         float metric = 0.0f;    // Positive = 0 deg (bit 0), negative = 180 deg (bit 1)
     };
 
-    // Process one 250 us baud interval (rx_sample_rate_hz / 4000 samples) of zero-mean Q12/Q15 samples.
-    BaudResult process_baud(const int16_t* samples, size_t count);
-
-    size_t samples_per_baud() const { return samples_per_baud_; }
+    // Correlate one block and deliver one differential decision per eight blocks.
+    bool process_block(const int16_t* samples, size_t count, BaudResult& result);
 
 private:
-    bool rx_is_atu_c_ = true;
-    uint32_t rx_sample_rate_hz_ = 480000;
-    size_t samples_per_baud_ = 120;
-    static constexpr size_t kMaxBaudSamples = 280;
-    int16_t cos_q15_[3][kMaxBaudSamples] = {};
-    int16_t sin_q15_[3][kMaxBaudSamples] = {};
-    int32_t rot_cos_q15_[3] = {};
-    int32_t rot_sin_q15_[3] = {};
-    // 2-phase half-baud eye tracker (Phase 0 = full [cur_A + cur_B], Phase 1 = straddled [prev_B + cur_A])
-    // guarantees >= 75% DPSK eye opening regardless of arbitrary peer boot/baud timing offset!
-    int32_t prev_b_i_[3] = {};
-    int32_t prev_b_q_[3] = {};
-    int32_t prev_sym_i_[2][3] = {};
-    int32_t prev_sym_q_[2][3] = {};
-    int64_t eye_score_[2] = {};
-    int active_phase_ = 0;
-    bool has_prev_ = false;
+    int16_t cos_q15_[3][kRxBlock] = {};
+    int16_t sin_q15_[3][kRxBlock] = {};
+    int32_t history_[kBlocksPerSymbol][6] = {};
+    int32_t sum_[6] = {};
+    int32_t previous_[kBlocksPerSymbol][6] = {};
+    int32_t dot_[kBlocksPerSymbol] = {};
+    int32_t power_[kBlocksPerSymbol] = {};
+    int32_t score_[kBlocksPerSymbol] = {};
+    size_t phase_ = 0;
+    size_t active_phase_ = 0;
 };
 
-// Complete G.994.1 Handshake Controller (runs 1 baud = 250 us per step).
+// Complete G.994.1 Handshake Controller (runs one DBPSK symbol per step).
 class HandshakeSession {
 public:
     void init(bool is_atu_c);
     void reset();
 
-    // Advance by one 250 us baud interval given RX demodulator result.
+    // Advance by one symbol given RX demodulator result.
     // Outputs whether TX should be silent and whether to flip phase (DPSK bit = 1).
     void step_baud(const DpskDemodulator::BaudResult& rx, bool& out_tx_silent, bool& out_tx_phase_flip);
 
@@ -193,6 +183,7 @@ public:
     bool is_complete() const { return state_ == State::Complete; }
     bool negotiated_g992_2_a() const { return negotiated_g992_2_a_; }
     bool negotiated_rs16() const { return negotiated_rs16_; }
+    bool peer_is_spldsl() const { return peer_is_spldsl_; }
     uint32_t bauds_in_state() const { return state_bauds_; }
     uint32_t rx_valid_frames() const { return rx_valid_frames_; }
     uint32_t tx_frames() const { return tx_frames_; }
@@ -208,6 +199,7 @@ private:
 
     bool is_atu_c_ = true;
     State state_ = State::Idle;
+    uint32_t ack_tail_ = 0;
     uint32_t state_bauds_ = 0;
     uint32_t total_bauds_ = 0;
     uint32_t tone_detect_bauds_ = 0;
@@ -219,6 +211,7 @@ private:
     uint32_t tx_frames_ = 0;
     bool negotiated_g992_2_a_ = false;
     bool negotiated_rs16_ = false;
+    bool peer_is_spldsl_ = false;
 
     HdlcDecoder hdlc_;
     uint8_t tx_bits_[1024] = {};

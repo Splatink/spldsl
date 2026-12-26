@@ -158,7 +158,7 @@ void core1_entry() {
 
     spldsl::g992::G992Config gcfg{};
     gcfg.is_atu_c = (SPLDSL_IS_MASTER != 0);
-    gcfg.rx_subnyquist_276k = !gcfg.is_atu_c; // RP2040 ATU-R uses 276 kHz Zone-2 bandpass RX
+    gcfg.rx_414k = true;
     gcfg.admin_up = g_boot_modem_cfg.admin_up;
     gcfg.target_snr_margin_db = (g_boot_modem_cfg.snr_margin_db > 0) ? g_boot_modem_cfg.snr_margin_db : 6;
     gcfg.max_bits_per_tone = (g_boot_modem_cfg.max_mod_bits >= 2 && g_boot_modem_cfg.max_mod_bits <= 8)
@@ -176,7 +176,7 @@ void core1_entry() {
     static uint8_t host_tx_buf[256];
     static int16_t tx_q15[spldsl::g992::kDsSymLen + 8] = {};
     static int16_t rx_q15[spldsl::g992::kDsSymLen + 8] = {};
-    size_t next_tx_len = gcfg.is_atu_c ? 276u : 69u;
+    size_t next_tx_len = gcfg.is_atu_c ? spldsl::g994::kDsBlock : spldsl::g994::kUsBlock;
 
     while (true) {
         uint64_t now_us = g_clock_hal.now_us();
@@ -220,7 +220,7 @@ void core1_entry() {
             size_t n_rx = g_fdd_hal.exchange_block(tx_q15, next_tx_len, rx_q15, sizeof(rx_q15) / sizeof(rx_q15[0]));
             uint64_t t1 = g_clock_hal.now_us();
             if (want_g994) {
-                next_tx_len = modem.step_g994_baud(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
+                next_tx_len = modem.step_g994_block(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
             } else {
                 next_tx_len = modem.step_dmt_symbol(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
             }
@@ -326,11 +326,8 @@ extern "C" void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const* p_l
 
 // Core 0: Single-threaded TinyUSB (CDC-ACM CLI) and GPIO15 LED.
 int main() {
-    // Run clk_sys at 110.400 MHz exact on both RP2040 and RP2350 (12 MHz XOSC * 92 / 10, VCO 1104 MHz).
-    // Gives exact 0 ppm ITU-T G.992.2 (G.lite) clocks:
-    // - PIO1 TX: 55.200 MHz (ATU-C @ 1.104 MHz baseband) / 27.600 MHz (ATU-R @ 276 kHz baseband)
-    // - ADC0 RX: clk_adc = pll_sys/4 = 27.600 MHz -> 276.000 kHz exact (0 ppm, phase-locked to PIO1),
-    //   while pll_usb remains at 48.000 MHz exact for TinyUSB CDC (and 480 kHz G.994.1 RX on RP2040).
+    // PIO1 uses clk_sys divided by 10 (central) or 20 (remote).
+    // ADC0 and USB remain on the 48 MHz USB PLL.
     set_sys_clock_khz(spldsl::pico::kG992SysClockKhz, true);
 
 #ifdef CYW43_WL_GPIO_SMPS_PIN

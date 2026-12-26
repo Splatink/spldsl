@@ -204,7 +204,27 @@ void on_host_rx(const uint8_t* data, size_t len, void* user) {
     }
 }
 
-// End-to-end FDD simulation: ATU-C (RP2350) <-> ATU-R (either full-rate Cisco 877 model OR RP2040 276 kHz Zone-2).
+int handshake(G992Modem& c, G992Modem& r) {
+    int16_t ds[g994::kDsBlock] = {}, us[g994::kUsBlock] = {};
+    int16_t rx_c[g994::kRxBlock], rx_r[g994::kRxBlock];
+    int blocks = 0;
+    while ((c.in_g994_phase() || r.in_g994_phase()) && blocks < 24000) {
+        for (size_t n = 0; n < g994::kRxBlock; ++n) {
+            int a = ds[n * g994::kDsBlock / g994::kRxBlock];
+            int b = us[n * g994::kUsBlock / g994::kRxBlock];
+            rx_c[n] = (3*a + b) / 4;
+            rx_r[n] = (3*b + a) / 4;
+        }
+        assert(c.step_g994_block(rx_c, g994::kRxBlock, ds, g994::kDsBlock) == g994::kDsBlock);
+        assert(r.step_g994_block(rx_r, g994::kRxBlock, us, g994::kUsBlock) == g994::kUsBlock);
+        ++blocks;
+    }
+    assert(!c.in_g994_phase() && !r.in_g994_phase());
+    assert(c.g994_session().peer_is_spldsl() && r.g994_session().peer_is_spldsl());
+    return blocks / g994::kBlocksPerSymbol;
+}
+
+// End-to-end FDD simulation: ATU-C (RP2350) <-> ATU-R (either full-rate simulated peer OR RP2040 276 kHz Zone-2).
 void run_e2e_fdd_test(bool rp2040_subnyquist, bool add_echo_and_noise, const char* label) {
     RxCapture cap_c{}, cap_r{};
     G992Modem atu_c, atu_r;
@@ -229,49 +249,10 @@ void run_e2e_fdd_test(bool rp2040_subnyquist, bool add_echo_and_noise, const cha
     atu_r.init(cfg_r, on_host_rx, &cap_r);
 
     std::mt19937 rng(42);
-    std::normal_distribution<float> awgn(0.0f, add_echo_and_noise ? 25.0f : 0.0f);
+    std::normal_distribution<float> noise(0.0f, 25.0f);
+    auto awgn = [&](auto& gen) { return add_echo_and_noise ? noise(gen) : 0.0f; };
 
-    // Phase 1: ITU-T G.994.1 (G.hs) Handshake (4000 baud, 250 us per step).
-    int16_t tx_c_g994[276] = {};
-    int16_t tx_r_g994[69] = {};
-    int16_t rx_c_g994[69] = {};
-    int16_t rx_r_g994[276] = {};
-
-    int g994_bauds = 0;
-    while ((atu_c.in_g994_phase() || atu_r.in_g994_phase()) && g994_bauds < 6000) {
-        // Channel: ATU-C TX (1.104 MHz, 276 samples) -> ATU-R RX (either 1.104 MHz or 480 kHz resampled)
-        size_t rx_r_n = rp2040_subnyquist ? 120u : 276u;
-        for (size_t i = 0; i < rx_r_n; ++i) {
-            size_t src_i = rp2040_subnyquist ? ((i * 276) / 120) : i;
-            float remote = 0.25f * static_cast<float>(tx_c_g994[src_i]);
-            float n = awgn(rng);
-            int32_t v = static_cast<int32_t>(std::lround(remote + n));
-            if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
-            rx_r_g994[i] = static_cast<int16_t>(v);
-        }
-        // Channel: ATU-R TX (276 kHz, 69 samples) -> ATU-C RX (276 kHz, 69 samples)
-        for (size_t i = 0; i < 69; ++i) {
-            float remote = 0.25f * static_cast<float>(tx_r_g994[i]);
-            float n = awgn(rng);
-            int32_t v = static_cast<int32_t>(std::lround(remote + n));
-            if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
-            rx_c_g994[i] = static_cast<int16_t>(v);
-        }
-
-        if (atu_c.in_g994_phase()) {
-            atu_c.step_g994_baud(rx_c_g994, 69, tx_c_g994, 276);
-        } else {
-            std::memset(tx_c_g994, 0, sizeof(tx_c_g994));
-        }
-        if (atu_r.in_g994_phase()) {
-            atu_r.step_g994_baud(rx_r_g994, rx_r_n, tx_r_g994, 69);
-        } else {
-            std::memset(tx_r_g994, 0, sizeof(tx_r_g994));
-        }
-        ++g994_bauds;
-    }
-    assert(!atu_c.in_g994_phase() && !atu_r.in_g994_phase());
-
+    int g994_bauds = handshake(atu_c, atu_r);
     // Phase 2..5: ITU-T G.992.2 DMT Initialization & Showtime (4058.8235 sym/s).
     int16_t tx_c[kDsSymLen] = {};
     int16_t tx_r[kUsSymLen] = {};
@@ -308,7 +289,7 @@ void run_e2e_fdd_test(bool rp2040_subnyquist, bool add_echo_and_noise, const cha
 
         if (atu_c.is_showtime() && atu_r.is_showtime()) {
             ++showtime_syms;
-            if (!sent_user_data && showtime_syms == 40) {
+            if (!sent_user_data && showtime_syms >= 40 && atu_c.telemetry().atm_sync && atu_r.telemetry().atm_sync) {
                 // Send text Master -> Slave, text Slave -> Master, and Ping Master -> Slave!
                 auto pkt1 = make_ble_text_packet(1, reinterpret_cast<const uint8_t*>("G992.2-DS-OK"), 12);
                 auto pkt2 = make_ble_text_packet(2, reinterpret_cast<const uint8_t*>("G992.2-US-OK"), 12);
@@ -342,19 +323,230 @@ void run_e2e_fdd_test(bool rp2040_subnyquist, bool add_echo_and_noise, const cha
                 tc.snr_db, tr.snr_db);
 }
 
+void test_fft96() {
+    // Generate multi-tone 414 kHz signal (US tone 15 + DS tone 40) and compare real_fft_96 against exact DFT!
+    int16_t sig[kRx414FftN] = {};
+    for (size_t n = 0; n < kRx414FftN; ++n) {
+        double v = 8000.0 * std::cos(2.0 * 3.14159265358979323846 * 15.0 * n / 96.0 + 0.5)
+                 + 6000.0 * std::sin(2.0 * 3.14159265358979323846 * 40.0 * n / 96.0 - 0.3);
+        sig[n] = static_cast<int16_t>(std::llround(v));
+    }
+    ComplexF out[kRx414NumTones] = {};
+    real_fft_96(sig, out);
+
+    double max_err = 0.0;
+    for (size_t k = 1; k < kRx414NumTones; ++k) {
+        double dr = 0.0, di = 0.0;
+        for (size_t n = 0; n < kRx414FftN; ++n) {
+            double ang = 2.0 * 3.14159265358979323846 * static_cast<double>(k * n) / 96.0;
+            dr += sig[n] * std::cos(ang);
+            di -= sig[n] * std::sin(ang);
+        }
+        double err = std::hypot(out[k].re - dr, out[k].im - di);
+        if (err > max_err) max_err = err;
+    }
+    std::printf("  [%s] 96-pt Real FFT vs exact DFT (max_err=%.1f, tone15=(%.0f,%.0f), tone40=(%.0f,%.0f))\n",
+                (max_err < 1000.0) ? "PASS" : "FAIL", max_err,
+                out[15].re, out[15].im, out[40].re, out[40].im);
+    assert(max_err < 1000.0);
+
+    // Check headroom at the highest active bin with a near full-scale tone.
+    for (size_t n = 0; n < kRx414FftN; ++n)
+        sig[n] = static_cast<int16_t>(32767 * std::cos(6.283185307179586 * 47 * n / kRx414FftN));
+    real_fft_96(sig, out);
+    assert(std::fabs(out[47].re - 32767 * 48) < 1500);
+    assert(std::fabs(out[47].im) < 1500);
+}
+
+void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, bool lose_table = false) {
+    G992Config cfg_c{};
+    cfg_c.is_atu_c = true;
+    cfg_c.rx_414k = true;
+    cfg_c.target_snr_margin_db = 6;
+    cfg_c.max_bits_per_tone = 6;
+    cfg_c.rs_parity_bytes = 4;
+
+    G992Config cfg_r{};
+    cfg_r.is_atu_c = false;
+    cfg_r.rx_414k = true;
+    cfg_r.target_snr_margin_db = 6;
+    cfg_r.max_bits_per_tone = 6;
+    cfg_r.rs_parity_bytes = 4;
+
+    RxCapture cap_c, cap_r;
+    G992Modem atu_c, atu_r;
+    atu_c.init(cfg_c, on_host_rx, &cap_c);
+    atu_r.init(cfg_r, on_host_rx, &cap_r);
+
+    handshake(atu_c, atu_r);
+    // Phase 2..5: 414 kHz Zone-1 FDD with arbitrary timing offset (delay_samples) + crystal drift (sco_ppm) + 75% echo!
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> awgn(0.0f, 35.0f);
+    std::vector<float> wire_c(4096, 0.0f), wire_r(4096, 0.0f); // Continuous 414 kHz streams!
+    size_t wr_pos = 512;
+    double rd_r_pos = static_cast<double>(512 - kRx414SymLen - delay_samples);
+    double rd_c_pos = static_cast<double>(512 - kRx414SymLen - delay_samples);
+    const double step_r = 1.0 + sco_ppm * 1e-6;
+    const double step_c = 1.0 - sco_ppm * 1e-6;
+
+    // One symbol of propagation latency keeps both sides of the interpolation
+    // kernel in the recorded stream. Linear interpolation introduces a deep
+    // artificial notch near the downstream band at half-sample delays.
+    auto sample = [](const std::vector<float>& wire, double pos) {
+        const int center = static_cast<int>(std::floor(pos));
+        double sum = 0, norm = 0;
+        for (int j = center - 15; j <= center + 16; ++j) {
+            double x = 3.141592653589793 * (pos - j);
+            double w = (x == 0 ? 1 : std::sin(x) / x) * (1 + std::cos(x / 16));
+            sum += wire[j & 4095] * w;
+            norm += w;
+        }
+        return static_cast<float>(sum / norm);
+    };
+
+    int16_t tx_c[kDsSymLen] = {}, tx_r[kUsSymLen] = {};
+    int16_t rx_c[kRx414SymLen] = {}, rx_r[kRx414SymLen] = {};
+    int dmt_syms = 0, showtime_syms = 0;
+    bool sent_user = false;
+    while (dmt_syms < 2500 && showtime_syms < 600) {
+        // Resample tx_c (272 @ 1.104 MHz) -> 102 @ 414 kHz (linear interp) and tx_r (68 @ 276 kHz) -> 102 @ 414 kHz
+        for (size_t i = 0; i < kRx414SymLen; ++i) {
+            double fc = static_cast<double>(i) * (272.0 / 102.0);
+            size_t ic = static_cast<size_t>(fc);
+            double frac_c = fc - ic;
+            double vc = tx_c[ic] * (1.0 - frac_c) + tx_c[(ic + 1 < kDsSymLen) ? ic + 1 : ic] * frac_c;
+
+            double fr = static_cast<double>(i) * (68.0 / 102.0);
+            size_t ir = static_cast<size_t>(fr);
+            double frac_r = fr - ir;
+            double vr = tx_r[ir] * (1.0 - frac_r) + tx_r[(ir + 1 < kUsSymLen) ? ir + 1 : ir] * frac_r;
+
+            wire_c[(wr_pos + i) & 4095u] = static_cast<float>(vc);
+            wire_r[(wr_pos + i) & 4095u] = static_cast<float>(vr);
+        }
+        for (size_t i = 0; i < kRx414SymLen; ++i) {
+            // ATU-C receives 0.75 * local DS + 0.25 * remote US (with delay & SCO)
+            double pr = rd_r_pos + i * step_r;
+            float rem_r = sample(wire_r, pr);
+            float vc = 0.75f * wire_c[(wr_pos + i) & 4095u] + 0.25f * rem_r + awgn(rng);
+            int32_t vci = static_cast<int32_t>(std::lround(vc));
+            rx_c[i] = static_cast<int16_t>(vci > 32767 ? 32767 : (vci < -32767 ? -32767 : vci));
+
+            // ATU-R receives 0.75 * local US + 0.25 * remote DS (with delay & SCO)
+            double pc = rd_c_pos + i * step_c;
+            float rem_c = sample(wire_c, pc);
+            float vr = 0.75f * wire_r[(wr_pos + i) & 4095u] + 0.25f * rem_c + awgn(rng);
+            int32_t vri = static_cast<int32_t>(std::lround(vr));
+            rx_r[i] = static_cast<int16_t>(vri > 32767 ? 32767 : (vri < -32767 ? -32767 : vri));
+        }
+        wr_pos = (wr_pos + kRx414SymLen) & 4095u;
+        rd_r_pos += kRx414SymLen * step_r;
+        rd_c_pos += kRx414SymLen * step_c;
+
+        // A missing bit allocation must never result in a usable link.
+        if (lose_table && atu_c.rx_state() == InitState::BitsAndGains)
+            std::memset(rx_c, 0, sizeof(rx_c));
+        atu_c.step_dmt_symbol(rx_c, kRx414SymLen, tx_c, kDsSymLen);
+        atu_r.step_dmt_symbol(rx_r, kRx414SymLen, tx_r, kUsSymLen);
+
+        if (lose_table) {
+            assert(!atu_c.is_showtime());
+            if (atu_c.in_g994_phase()) {
+                auto failed = atu_c.telemetry();
+                assert(failed.link_state == LinkState::Dialing);
+                assert(!failed.tx_bitrate_bps && !failed.rx_bitrate_bps);
+                return;
+            }
+        }
+
+        if (atu_c.is_showtime() && atu_r.is_showtime()) {
+            ++showtime_syms;
+            if (!sent_user && atu_c.telemetry().atm_sync && atu_r.telemetry().atm_sync) {
+                auto pkt1 = make_ble_text_packet(1, reinterpret_cast<const uint8_t*>("414K-DS-OK"), 10);
+                auto pkt2 = make_ble_text_packet(2, reinterpret_cast<const uint8_t*>("414K-US-OK"), 10);
+                atu_c.on_host_tx_write(pkt1.data(), pkt1.size());
+                atu_r.on_host_tx_write(pkt2.data(), pkt2.size());
+                sent_user = true;
+            }
+        }
+        ++dmt_syms;
+    }
+
+    auto tc = atu_c.telemetry();
+    auto tr = atu_r.telemetry();
+    assert(!lose_table && showtime_syms == 600);
+    assert(tc.link_state == LinkState::Showtime && tr.link_state == LinkState::Showtime);
+    assert(tc.atm_sync && tr.atm_sync);
+    assert(tc.tx_bitrate_bps && tc.tx_bitrate_bps == tr.rx_bitrate_bps);
+    assert(tc.rx_bitrate_bps && tc.rx_bitrate_bps == tr.tx_bitrate_bps);
+    assert(cap_r.texts.size() == 1 && cap_r.texts[0] == "414K-DS-OK");
+    assert(cap_c.texts.size() == 1 && cap_c.texts[0] == "414K-US-OK");
+    assert(cap_c.text_acks && cap_r.text_acks);
+    std::printf("  [PASS] 414k %s (delay=%d, sco=%.0fppm): state=%d/%d, DS=%ukbps(%ut), US=%ukbps(%ut), SNR=%.1f/%.1fdB, CP=%u/%u, ATM=%d/%d, hec=%u/%u, txt=%zu/%zu\n",
+                label, delay_samples, sco_ppm,
+                (int)tc.init_state, (int)tr.init_state,
+                tc.tx_bitrate_bps / 1000, tc.tx_active_tones,
+                tc.rx_bitrate_bps / 1000, tc.rx_active_tones,
+                tc.snr_db, tr.snr_db,
+                atu_c.diag_cp_offset, atu_r.diag_cp_offset,
+                tc.atm_sync ? 1 : 0, tr.atm_sync ? 1 : 0,
+                tc.atm_hec_errors, tr.atm_hec_errors,
+                cap_r.texts.size(), cap_c.texts.size());
+
+    // Disconnect after synchronization. No stale rates or link-up after LOS.
+    std::memset(rx_c, 0, sizeof(rx_c));
+    for (size_t i = 0; i < 6 * kSuperframeTotalSyms; ++i)
+        atu_c.step_dmt_symbol(rx_c, kRx414SymLen, tx_c, kDsSymLen);
+    assert(atu_c.in_g994_phase());
+    assert(!atu_c.telemetry().atm_sync && !atu_c.telemetry().tx_bitrate_bps);
+}
+
+void test_a43_timing() {
+    static_assert(g994::kBaudRateHz == 539.0625f);
+    static_assert(g994::kRxRateHz == g994::kRxBlock * g994::kToneSpacingHz);
+    for (bool central : {false, true}) {
+        g994::DpskDemodulator demod;
+        demod.init(central);
+        g994::DpskDemodulator::BaudResult result{};
+        int16_t block[g994::kRxBlock] = {};
+        assert(!demod.process_block(block, g994::kRxBlock - 1, result));
+        for (int symbol = 0; symbol < 48; ++symbol) {
+            for (size_t n = 0; n < g994::kRxBlock; ++n) {
+                double phase = 6.283185307179586 * n / g994::kRxBlock;
+                double x = central ? std::sin(9*phase) + std::sin(17*phase) + std::sin(25*phase)
+                                   : std::sin(40*phase) + std::sin(56*phase) + std::sin(64*phase);
+                block[n] = static_cast<int16_t>((symbol % 3 == 0 ? -2000 : 2000) * x);
+            }
+            for (size_t i = 0; i < g994::kBlocksPerSymbol; ++i)
+                assert(demod.process_block(block, g994::kRxBlock, result) == (i == 7));
+            if (symbol > 16) {
+                assert(result.tone_present);
+                assert(result.bit == (symbol % 3 != 2));
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     std::printf("Running ITU-T G.994.1 + G.992.2 (G.lite) test suite...\n");
     test_fft_roundtrip();
+    test_fft96();
+    test_a43_timing();
     test_qam_constellations();
     test_reed_solomon();
     test_atm_tc_and_scrambler();
     test_g994_hdlc_and_messages();
-    run_e2e_fdd_test(false, false, "RP2350 ATU-C <-> Full-Rate Cisco877 ATU-R (clean)");
-    run_e2e_fdd_test(false, true,  "RP2350 ATU-C <-> Full-Rate Cisco877 ATU-R (echo+AWGN)");
+    run_e2e_fdd_test(false, false, "RP2350 ATU-C <-> Full-Rate simulated ATU-R (clean)");
+    run_e2e_fdd_test(false, true,  "RP2350 ATU-C <-> Full-Rate simulated ATU-R (echo+AWGN)");
     run_e2e_fdd_test(true,  false, "RP2350 ATU-C <-> RP2040 276k Zone-2 ATU-R (clean)");
     run_e2e_fdd_test(true,  true,  "RP2350 ATU-C <-> RP2040 276k Zone-2 ATU-R (echo+AWGN)");
+    run_e2e_414k_test(0, 0.0, "missing allocation", true);
+    run_e2e_414k_test(0,  0.0,  "aligned+0ppm");
+    run_e2e_414k_test(37, 0.0,  "delay37+0ppm");
+    run_e2e_414k_test(37, 30.0, "delay37+30ppm");
+    run_e2e_414k_test(37, -30.0, "delay37-30ppm");
     std::printf("All ITU-T G.992.2 tests PASSED!\n");
     return 0;
 }

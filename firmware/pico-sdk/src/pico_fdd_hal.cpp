@@ -1,3 +1,4 @@
+#include "spldsl/g994_1.hpp"
 #include "pico_fdd_hal.hpp"
 
 #include <cstring>
@@ -59,12 +60,8 @@ bool PicoFddHal::init() {
     sm_config_set_out_shift(&c, true, true, 20); // Shift right, autopull at 20 bits (10 pairs/word)
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
 
-    // Exact integer PIO divider from 110.400 MHz clk_sys (11.040 MHz bit-pair clock on BOTH boards!):
-    // - ATU-C (1.104 MHz baseband): clkdiv = 10 -> 11.040 MHz (10 pairs/sample = 1 word/sample)
-    // - ATU-R (276 kHz baseband):   clkdiv = 10 -> 11.040 MHz (40 pairs/sample = 4 words/sample,
-    //   1.104 MHz noise-shaping rate keeps local TX quantization noise out of 172..276 kHz DS RX band!)
-    const float div = 10.0f;
-    words_per_sample_ = is_atu_c_ ? 1u : 4u;
+    // 110.4 MHz system clock gives 11.04 MHz downstream and 5.52 MHz upstream.
+    const float div = is_atu_c_ ? 10.0f : 20.0f;
     sm_config_set_clkdiv(&c, div);
     pio_sm_init(pio_, sm_, pio_offset_, &c);
 
@@ -103,21 +100,17 @@ void PicoFddHal::configure_phase(bool g994_mode) {
     g994_mode_ = g994_mode;
 
     if (g994_mode_) {
-        tx_block_samples_ = is_atu_c_ ? 276u : 69u; // 250 us @ 1.104 MHz / 276 kHz
-        rx_block_samples_ = 120u;                   // 250 us @ 480 kHz on BOTH boards (65 kHz local-TX guard!)
+        tx_block_samples_ = is_atu_c_ ? g994::kDsBlock : g994::kUsBlock;
+        words_per_sample_ = 1u;
+        rx_block_samples_ = g994::kRxBlock;
     } else {
         tx_block_samples_ = is_atu_c_ ? g992::kDsSymLen : g992::kUsSymLen; // 272 / 68 samples
-        rx_block_samples_ = g992::kUsSymLen;                               // 68 samples @ 276 kHz
+        words_per_sample_ = is_atu_c_ ? 1u : 2u;
+        rx_block_samples_ = g992::kRx414SymLen;                            // 102 samples @ 414 kHz (Zone-1 FDD!)
     }
 
-    // Keep clk_adc on 48.000 MHz pll_usb on both RP2040 and RP2350 (100% within datasheet spec):
-    // - 480.000 kHz (both boards during G.994.1): DIV = 99.0 -> 48 MHz / 100 = 480,000.00 Hz (0 ppm)
-    // - 276.000 kHz (both boards during G.992.2 DMT): DIV = 172.91304 -> 275,998.38 Hz (-5.8 ppm)
-    if (g994_mode_) {
-        adc_set_clkdiv(99.0f);
-    } else {
-        adc_set_clkdiv(48000000.0f / 276000.0f - 1.0f);
-    }
+    const float rate = g994_mode_ ? g994::kRxRateHz : g992::kRx414SampleRateHz;
+    adc_set_clkdiv(static_cast<uint32_t>(48000000.0f * 256 / rate + 0.5f) / 256.0f - 1.0f);
 
     for (uint pin : {tx_pos_gpio_, tx_neg_gpio_}) {
         pio_gpio_init(pio_, pin);
@@ -132,7 +125,7 @@ void PicoFddHal::configure_phase(bool g994_mode) {
     for (size_t w = 0; w < kTxRingWords; ++w) tx_ring_[w] = kPdmDiff10[5];
     std::memset(rx_ring_, 0, sizeof(rx_ring_));
     sd_e1_ = 0;
-    sd_e2_ = 0;
+    prev_xs_ = 5120;
     tx_wr_idx_ = tx_block_samples_ * words_per_sample_;
     rx_rd_idx_ = 0;
 
@@ -172,35 +165,27 @@ void PicoFddHal::configure_phase(bool g994_mode) {
 }
 
 void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_10bit_ring)(const int16_t* samples_q15, size_t count) {
-    int32_t e1 = sd_e1_;
-    int32_t e2 = sd_e2_;
+    uint32_t residual = sd_e1_;
+    uint32_t prev = prev_xs_;
     size_t wr = tx_wr_idx_;
-    const bool four_words = (words_per_sample_ == 4u);
-
-    auto step_pdm = [&](int32_t xs) {
-        int32_t u = xs + (e1 << 1) - e2;
-        int32_t k = (u + 512) >> 10;
-        if (k < 0) k = 0; else if (k > 10) k = 10;
-        int32_t err = u - (k << 10);
-        if (err > 1024) err = 1024; else if (err < -1024) err = -1024;
-        e2 = e1; e1 = err;
-        tx_ring_[wr] = kPdmDiff10[k];
+    // Carry fractional pulse counts to the next word. Each word encodes ten
+    // complementary pin pairs. Even at full scale the index cannot exceed 10.
+    auto emit = [&](uint32_t x) {
+        residual += x;
+        tx_ring_[wr] = kPdmDiff10[residual >> 10];
+        residual &= 1023u;
         wr = (wr + 1u) & (kTxRingWords - 1u);
     };
-
+    const bool interpolate = words_per_sample_ == 2;
     for (size_t i = 0; i < count; ++i) {
-        int32_t xs = ((static_cast<int32_t>(samples_q15[i]) + 32768) * 5) >> 5;
-        step_pdm(xs);
-        if (four_words) {
-            step_pdm(xs);
-            step_pdm(xs);
-            step_pdm(xs);
-        }
+        uint32_t x = ((samples_q15[i] + 32768u) * 5u) >> 5;
+        if (interpolate) emit((prev + x) >> 1);
+        emit(x);
+        prev = x;
     }
-
     tx_wr_idx_ = wr;
-    sd_e1_ = e1;
-    sd_e2_ = e2;
+    sd_e1_ = residual;
+    prev_xs_ = prev;
 }
 
 size_t SPLDSL_RAM_FUNC(PicoFddHal::exchange_block)(const int16_t* tx_samples_q15, size_t tx_count,
@@ -253,20 +238,19 @@ size_t SPLDSL_RAM_FUNC(PicoFddHal::exchange_block)(const int16_t* tx_samples_q15
         adc_hw->fcs |= ADC_FCS_OVER_BITS;
     }
 
-    // If Core 1 ever fell behind by > 1 block, snap read cursor to latest block to avoid stale latency.
     if (avail >= kRxRingSamples - 16u) {
-        size_t rx_wr = ((dma_hw->ch[rx_dma_chan_].write_addr - rx_base) >> 1) & (kRxRingSamples - 1u);
-        rx_rd_idx_ = (rx_wr - rx_block_samples_) & (kRxRingSamples - 1u);
+        rx_rd_idx_ = (rx_rd_idx_ + avail - rx_block_samples_) & (kRxRingSamples - 1u);
     }
 
     const size_t n_rx = (rx_block_samples_ < max_rx) ? rx_block_samples_ : max_rx;
     size_t rd = rx_rd_idx_;
     for (size_t i = 0; i < n_rx; ++i) {
         int32_t centered = static_cast<int32_t>(rx_ring_[rd] & 0x0FFFu) - 2048;
-        out_rx_q15[i] = static_cast<int16_t>(centered << 4);
+        out_rx_q15[i] = static_cast<int16_t>(centered * 16);
         rd = (rd + 1u) & (kRxRingSamples - 1u);
     }
     rx_rd_idx_ = (rx_rd_idx_ + rx_block_samples_) & (kRxRingSamples - 1u);
+
     return n_rx;
 }
 

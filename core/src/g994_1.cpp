@@ -129,6 +129,7 @@ ParsedMessage parse_message(const uint8_t* data, size_t len) {
     // Must have at least MsgType(1) + Rev(1) + Vendor(8) + ID NPar(1) + ID SPar(1) = 12 bytes.
     if (len < 12) return m;
     m.revision = data[1];
+    m.is_spldsl_peer = (data[4] == 'S' && data[5] == 'P' && data[6] == 'L' && data[7] == 'D');
 
     // Skip Identification field NPar(1) and SPar(1) blocks (bit 8 = 1 terminates each block).
     size_t pos = 10;
@@ -303,187 +304,88 @@ bool HdlcDecoder::push_bit(uint8_t bit, uint8_t* out_frame, size_t max_len, size
     return false;
 }
 
-void DpskModulator::init(bool is_atu_c, uint32_t sample_rate_hz) {
+void DpskModulator::init(bool is_atu_c) {
     init_sin_lut();
-    is_atu_c_ = is_atu_c;
-    sample_rate_hz_ = sample_rate_hz;
-    samples_per_baud_ = sample_rate_hz / kBaudRateHz;
-    const uint8_t* tones = is_atu_c ? kDownstreamCarriers : kUpstreamCarriers;
-    for (int i = 0; i < 3; ++i) {
-        double freq = static_cast<double>(tones[i]) * static_cast<double>(kToneSpacingHz);
-        double inc = (freq / static_cast<double>(sample_rate_hz)) * 4294967296.0;
-        phase_inc_[i] = static_cast<uint32_t>(std::llround(inc));
+    samples_per_block_ = is_atu_c ? kDsBlock : kUsBlock;
+    const auto* tones = is_atu_c ? kDownstreamCarriers : kUpstreamCarriers;
+    for (size_t n = 0; n < samples_per_block_; ++n) {
+        int32_t acc = 0;
+        for (size_t c = 0; c < 3; ++c)
+            acc += g_sin_lut[(n * tones[c] * 256 / samples_per_block_) & 255];
+        waveform_[n] = static_cast<int16_t>(acc / 4);
     }
     reset();
 }
 
 void DpskModulator::reset() {
-    phase_acc_[0] = 0;
-    phase_acc_[1] = 0;
-    phase_acc_[2] = 0;
     polarity_ = 1;
 }
 
-size_t SPLDSL_RAM_FUNC(DpskModulator::synthesize_baud)(bool silent, bool phase_flip, int16_t* out_q15, size_t max_samples) {
-    size_t n = (samples_per_baud_ < max_samples) ? samples_per_baud_ : max_samples;
-    if (phase_flip) polarity_ = static_cast<int8_t>(-polarity_);
-
-    if (silent) {
-        std::memset(out_q15, 0, n * sizeof(int16_t));
-        for (int i = 0; i < 3; ++i) {
-            phase_acc_[i] += phase_inc_[i] * static_cast<uint32_t>(n);
-        }
-        return n;
-    }
-
-    uint32_t p0 = phase_acc_[0], p1 = phase_acc_[1], p2 = phase_acc_[2];
-    const uint32_t i0 = phase_inc_[0], i1 = phase_inc_[1], i2 = phase_inc_[2];
-    const int32_t pol = polarity_;
-    for (size_t s = 0; s < n; ++s) {
-        int32_t acc = static_cast<int32_t>(g_sin_lut[p0 >> 24]) +
-                      static_cast<int32_t>(g_sin_lut[p1 >> 24]) +
-                      static_cast<int32_t>(g_sin_lut[p2 >> 24]);
-        p0 += i0; p1 += i1; p2 += i2;
-        int32_t v = (acc * pol) >> 2;
-        if (v > 32767) v = 32767;
-        else if (v < -32767) v = -32767;
-        out_q15[s] = static_cast<int16_t>(v);
-    }
-    phase_acc_[0] = p0; phase_acc_[1] = p1; phase_acc_[2] = p2;
-    return n;
+size_t SPLDSL_RAM_FUNC(DpskModulator::synthesize_block)(bool silent, bool phase_flip,
+                                                       int16_t* out, size_t capacity) {
+    if (!out || capacity < samples_per_block_) return 0;
+    if (phase_flip) polarity_ = -polarity_;
+    const int sign = silent ? 0 : polarity_;
+    for (size_t n = 0; n < samples_per_block_; ++n) out[n] = waveform_[n] * sign;
+    return samples_per_block_;
 }
 
-void DpskDemodulator::init(bool rx_is_atu_c, uint32_t rx_sample_rate_hz) {
-    rx_is_atu_c_ = rx_is_atu_c;
-    rx_sample_rate_hz_ = rx_sample_rate_hz;
-    samples_per_baud_ = rx_sample_rate_hz / kBaudRateHz;
-    if (samples_per_baud_ > kMaxBaudSamples) samples_per_baud_ = kMaxBaudSamples;
-    const uint8_t* tones = rx_is_atu_c ? kUpstreamCarriers : kDownstreamCarriers;
-    for (int c = 0; c < 3; ++c) {
-        float freq = static_cast<float>(tones[c]) * kToneSpacingHz;
-        float w = kTwoPi * freq / static_cast<float>(rx_sample_rate_hz);
-        for (size_t s = 0; s < samples_per_baud_; ++s) {
-            cos_q15_[c][s] = static_cast<int16_t>(std::lround(std::cos(w * static_cast<float>(s)) * 32767.0f));
-            sin_q15_[c][s] = static_cast<int16_t>(std::lround(std::sin(w * static_cast<float>(s)) * 32767.0f));
+void DpskDemodulator::init(bool rx_is_atu_c) {
+    const auto* tones = rx_is_atu_c ? kUpstreamCarriers : kDownstreamCarriers;
+    for (size_t c = 0; c < 3; ++c) {
+        for (size_t n = 0; n < kRxBlock; ++n) {
+            float angle = kTwoPi * tones[c] * n / kRxBlock;
+            cos_q15_[c][n] = static_cast<int16_t>(std::lround(std::cos(angle) * 32767));
+            sin_q15_[c][n] = static_cast<int16_t>(std::lround(std::sin(angle) * 32767));
         }
-        float cycles = freq * (static_cast<float>(samples_per_baud_) / static_cast<float>(rx_sample_rate_hz));
-        float phi = kTwoPi * (cycles - std::floor(cycles));
-        rot_cos_q15_[c] = static_cast<int32_t>(std::lround(std::cos(phi) * 32767.0f));
-        rot_sin_q15_[c] = static_cast<int32_t>(std::lround(std::sin(phi) * 32767.0f));
     }
     reset();
 }
 
 void DpskDemodulator::reset() {
-    for (int i = 0; i < 3; ++i) {
-        prev_b_i_[i] = 0;
-        prev_b_q_[i] = 0;
-        prev_sym_i_[0][i] = 0; prev_sym_q_[0][i] = 0;
-        prev_sym_i_[1][i] = 0; prev_sym_q_[1][i] = 0;
-    }
-    eye_score_[0] = 0;
-    eye_score_[1] = 0;
-    active_phase_ = 0;
-    has_prev_ = false;
+    std::memset(history_, 0, sizeof(history_));
+    std::memset(sum_, 0, sizeof(sum_));
+    std::memset(previous_, 0, sizeof(previous_));
+    std::memset(score_, 0, sizeof(score_));
+    phase_ = active_phase_ = 0;
 }
 
-DpskDemodulator::BaudResult SPLDSL_RAM_FUNC(DpskDemodulator::process_baud)(const int16_t* samples, size_t count) {
-    BaudResult res{};
-    if (!samples || count == 0) return res;
-    if (count > samples_per_baud_) count = samples_per_baud_;
-
-    const size_t half = count / 2;
-    int32_t cur_a_i[3] = {}, cur_a_q[3] = {};
-    int32_t cur_b_i[3] = {}, cur_b_q[3] = {};
-
-    // Pre-shift samples by >> 6 so 120 * (x >> 6) * 32767 <= 2.0e9 < INT32_MAX (zero shift in inner loop!).
-    int16_t xs[kMaxBaudSamples];
-    for (size_t s = 0; s < count; ++s) xs[s] = static_cast<int16_t>(samples[s] >> 6);
-
-    // Compute I/Q correlation separately on first half [0..half) and second half [half..count).
-    for (int c = 0; c < 3; ++c) {
-        const int16_t* cs = cos_q15_[c];
-        const int16_t* sn = sin_q15_[c];
-        int32_t ai = 0, aq = 0, bi = 0, bq = 0;
-        for (size_t s = 0; s < half; ++s) {
-            int32_t x = xs[s];
-            ai += x * cs[s];
-            aq += x * sn[s];
+bool SPLDSL_RAM_FUNC(DpskDemodulator::process_block)(const int16_t* samples, size_t count,
+                                                     BaudResult& result) {
+    if (!samples || count != kRxBlock) return false;
+    // Each block spans an integer number of cycles on all three carriers.
+    // Slide an eight-block integration window, testing one timing phase per call.
+    int32_t dot = 0, power = 0;
+    for (size_t c = 0; c < 3; ++c) {
+        int32_t i = 0, q = 0;
+        for (size_t n = 0; n < count; ++n) {
+            int32_t x = samples[n] >> 6;
+            i += x * cos_q15_[c][n];
+            q += x * sin_q15_[c][n];
         }
-        for (size_t s = half; s < count; ++s) {
-            int32_t x = xs[s];
-            bi += x * cs[s];
-            bq += x * sn[s];
-        }
-        cur_a_i[c] = ai >> 15;
-        cur_a_q[c] = aq >> 15;
-        cur_b_i[c] = bi >> 15;
-        cur_b_q[c] = bq >> 15;
-    }
-
-    // Form two candidate full-baud phasors:
-    // Phase 0: aligned to [cur_A + cur_B]
-    // Phase 1: straddled [prev_B_rotated + cur_A] (shifted by half a baud = 125 us)
-    int32_t sym_i[2][3] = {}, sym_q[2][3] = {};
-    int64_t pow_p[2] = {};
-    for (int c = 0; c < 3; ++c) {
-        sym_i[0][c] = cur_a_i[c] + cur_b_i[c];
-        sym_q[0][c] = cur_a_q[c] + cur_b_q[c];
-        pow_p[0] += static_cast<int64_t>(sym_i[0][c]) * sym_i[0][c] +
-                    static_cast<int64_t>(sym_q[0][c]) * sym_q[0][c];
-
-        // Rotate prev_B forward by 1 full baud so its reference phase matches cur_A!
-        int32_t cp = rot_cos_q15_[c];
-        int32_t sp = rot_sin_q15_[c];
-        int32_t pb_i = (prev_b_i_[c] * cp + prev_b_q_[c] * sp) >> 15;
-        int32_t pb_q = (-prev_b_i_[c] * sp + prev_b_q_[c] * cp) >> 15;
-        sym_i[1][c] = pb_i + cur_a_i[c];
-        sym_q[1][c] = pb_q + cur_a_q[c];
-        pow_p[1] += static_cast<int64_t>(sym_i[1][c]) * sym_i[1][c] +
-                    static_cast<int64_t>(sym_q[1][c]) * sym_q[1][c];
-    }
-
-    // At 480 kHz RX on ATU-R, Tone 56 (241.5 kHz) beats with its Nyquist image (238.5 kHz),
-    // and Tone 64 (276 kHz) is heavily attenuated by the 2-stage 10k/22pF RC filter + Zone-2 folding.
-    // Demodulate clean Zone-1 Tone 40 (172.5 kHz) at 480 kHz (ATU-C still transmits all 3 A43 tones!).
-    const bool tone40_only = (!rx_is_atu_c_ && rx_sample_rate_hz_ == 480000u);
-
-    int64_t dot[2] = {};
-    if (has_prev_) {
-        for (int p = 0; p < 2; ++p) {
-            for (int c = 0; c < 3; ++c) {
-                if (tone40_only && c != 0) continue;
-                int32_t cp = rot_cos_q15_[c];
-                int32_t sp = rot_sin_q15_[c];
-                int32_t rot_i = (prev_sym_i_[p][c] * cp + prev_sym_q_[p][c] * sp) >> 15;
-                int32_t rot_q = (-prev_sym_i_[p][c] * sp + prev_sym_q_[p][c] * cp) >> 15;
-                dot[p] += static_cast<int64_t>(sym_i[p][c]) * rot_i +
-                          static_cast<int64_t>(sym_q[p][c]) * rot_q;
-            }
-            int64_t mag = (dot[p] < 0) ? -dot[p] : dot[p];
-            eye_score_[p] = (eye_score_[p] * 31 + mag) >> 5;
-        }
-        // Switch active phase only with strong hysteresis (50%) so it never chatters mid-HDLC-frame!
-        int other = active_phase_ ^ 1;
-        if (eye_score_[other] > eye_score_[active_phase_] + (eye_score_[active_phase_] >> 1)) {
-            active_phase_ = other;
+        for (size_t j = 2*c; j < 2*c + 2; ++j) {
+            int32_t block = (j & 1 ? q : i) >> 15;
+            sum_[j] += block - history_[phase_][j];
+            history_[phase_][j] = block;
+            int32_t value = sum_[j] >> 5;
+            dot += value * previous_[phase_][j];
+            power += value * value;
+            previous_[phase_][j] = value;
         }
     }
-
-    for (int c = 0; c < 3; ++c) {
-        prev_b_i_[c] = cur_b_i[c];
-        prev_b_q_[c] = cur_b_q[c];
-        prev_sym_i_[0][c] = sym_i[0][c]; prev_sym_q_[0][c] = sym_q[0][c];
-        prev_sym_i_[1][c] = sym_i[1][c]; prev_sym_q_[1][c] = sym_q[1][c];
+    dot_[phase_] = dot;
+    power_[phase_] = power;
+    score_[phase_] += (std::abs(dot) - score_[phase_]) >> 4;
+    if (++phase_ < kBlocksPerSymbol) return false;
+    phase_ = 0;
+    for (size_t p = 0; p < kBlocksPerSymbol; ++p) {
+        if (score_[p] > score_[active_phase_] + score_[active_phase_] / 8) active_phase_ = p;
     }
-    has_prev_ = true;
-
-    int64_t best_pow = (pow_p[0] > pow_p[1]) ? pow_p[0] : pow_p[1];
-    res.signal_power = static_cast<float>(best_pow);
-    res.tone_present = (best_pow > 250);
-    res.metric = static_cast<float>(dot[active_phase_]);
-    res.bit = (dot[active_phase_] < 0) ? 1u : 0u;
-    return res;
+    result.signal_power = static_cast<float>(power_[active_phase_]);
+    result.tone_present = power_[active_phase_] > 250;
+    result.metric = static_cast<float>(dot_[active_phase_]);
+    result.bit = dot_[active_phase_] < 0;
+    return true;
 }
 
 void HandshakeSession::init(bool is_atu_c) {
@@ -503,8 +405,10 @@ void HandshakeSession::reset() {
     galf_start_count_ = 0;
     rx_valid_frames_ = 0;
     tx_frames_ = 0;
+    ack_tail_ = 0;
     negotiated_g992_2_a_ = false;
     negotiated_rs16_ = false;
+    peer_is_spldsl_ = false;
     tx_bit_len_ = 0;
     tx_bit_pos_ = 0;
     tx_repeat_ = false;
@@ -522,6 +426,7 @@ void HandshakeSession::enter_state(State next) {
     tx_bit_pos_ = 0;
     tx_repeat_ = false;
 
+    if (next == State::Tx_MS) ack_tail_ = 0;
     if (next == State::C_Galf1) {
         load_tx_octet_stream(kHdlcGalf);
     } else if (next == State::R_Flag1 || next == State::C_Flag1) {
@@ -600,7 +505,7 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
             case State::Idle:
                 // Wait for ATU-R R-TONES-REQ (16 ms phase-reversed A43 upstream tones).
                 out_tx_silent = true;
-                if (tone_detect_bauds_ >= 24) { // >= 6 ms of upstream A43 tones
+                if (tone_detect_bauds_ >= 24) {
                     enter_state(State::C_Tones);
                 }
                 break;
@@ -609,7 +514,7 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 // Send unmodulated C-TONES; wait for R-SILENT1 then R-TONE1, or direct R-TONE1.
                 out_tx_silent = false;
                 out_tx_phase_flip = false;
-                // Wait until ATU-R goes silent (R-SILENT1) OR sends steady unmodulated R-TONE1 after >= 60 ms.
+                // Wait until ATU-R goes silent (R-SILENT1) OR sends steady unmodulated R-TONE1.
                 if (state_bauds_ >= 80 && silent_detect_bauds_ >= 16) {
                     enter_state(State::R_Silent1);
                 } else if (state_bauds_ >= 200 && tone_detect_bauds_ >= 40) {
@@ -643,9 +548,10 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 // Send HDLC flags (0x7E) until we receive CLR from ATU-R.
                 out_tx_silent = false;
                 out_tx_phase_flip = next_tx_bit();
-                if (got_frame && parsed.valid && parsed.type == MsgType::CLR) {
+                if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::CLR) {
                     negotiated_g992_2_a_ = parsed.supports_g992_2_a;
                     negotiated_rs16_ = parsed.supports_rs16;
+                    peer_is_spldsl_ = parsed.is_spldsl_peer;
                     enter_state(State::Tx_CL);
                 } else if (state_bauds_ > 4000) {
                     enter_state(State::Idle);
@@ -668,7 +574,11 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 // transmitted so we don't accept a stale ACK(1) from the previous CL transaction.
                 out_tx_silent = false;
                 out_tx_phase_flip = next_tx_bit();
-                if (state_bauds_ >= tx_bit_len_ && got_frame && parsed.valid && parsed.type == MsgType::ACK1) {
+                if (state_bauds_ >= tx_bit_len_ && got_frame && parsed.valid && parsed.type == MsgType::ACK1)
+                    ack_tail_ = 1;
+                // The HDLC receiver reports the first closing flag. Allow the
+                // remaining three flags to pass before switching sample rates.
+                if (ack_tail_ && ++ack_tail_ >= 26) {
                     negotiated_g992_2_a_ = true;
                     enter_state(State::Complete);
                 } else if (state_bauds_ > 4000) {
@@ -690,18 +600,18 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 break;
 
             case State::R_TonesReq:
-                // Transmit A43 upstream tones with 180 deg phase reversal every 64 bauds (16 ms).
+                // Transmit A43 upstream tones with 180 deg phase reversal every nine symbols.
                 out_tx_silent = false;
-                out_tx_phase_flip = ((state_bauds_ % 64) == 0);
+                out_tx_phase_flip = ((state_bauds_ % 9) == 0);
                 if (tone_detect_bauds_ >= 24) { // Detected C-TONES from ATU-C
                     enter_state(State::R_Silent1);
                 }
                 break;
 
             case State::R_Silent1:
-                // Go silent for 50 ms (200 bauds) per G.994.1, then transmit R-TONE1.
+                // Bench silence interval before R-TONE1.
                 out_tx_silent = true;
-                if (state_bauds_ >= 80) { // 20 ms fast bench silence (within G.994.1 50 ms window)
+                if (state_bauds_ >= 80) {
                     enter_state(State::R_Tone1);
                 }
                 break;
@@ -732,9 +642,10 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 // Send CLR until we receive CL from ATU-C.
                 out_tx_silent = false;
                 out_tx_phase_flip = next_tx_bit();
-                if (got_frame && parsed.valid && parsed.type == MsgType::CL) {
+                if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::CL) {
                     negotiated_g992_2_a_ = parsed.supports_g992_2_a;
                     negotiated_rs16_ = parsed.supports_rs16;
+                    peer_is_spldsl_ = parsed.is_spldsl_peer;
                     enter_state(State::Tx_Ack1_CL);
                 } else if (state_bauds_ > 4000) {
                     enter_state(State::R_TonesReq);
@@ -744,8 +655,11 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
             case State::Tx_Ack1_CL:
                 // Send ACK(1) for CL until we receive MS from ATU-C.
                 out_tx_silent = false;
-                out_tx_phase_flip = next_tx_bit();
-                if (got_frame && parsed.valid && parsed.type == MsgType::MS) {
+                // Do not repeat the CL acknowledgement during mode selection.
+                // A repeated ACK could be mistaken for acceptance of MS.
+                out_tx_phase_flip = state_bauds_ <= tx_bit_len_ ? next_tx_bit()
+                    : ((kHdlcFlag >> ((state_bauds_ - tx_bit_len_ - 1) & 7)) & 1);
+                if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::MS) {
                     negotiated_g992_2_a_ = parsed.supports_g992_2_a;
                     negotiated_rs16_ = parsed.supports_rs16;
                     enter_state(State::Tx_Ack1_MS);
@@ -755,10 +669,10 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 break;
 
             case State::Tx_Ack1_MS:
-                // Send ACK(1) for MS for 2 full frames (~40 ms), then transition to Complete!
+                // Send ACK(1) for MS for one full frame, then transition to Complete!
                 out_tx_silent = false;
                 out_tx_phase_flip = next_tx_bit();
-                if (state_bauds_ >= tx_bit_len_ * 2 && tx_bit_len_ > 0) {
+                if (state_bauds_ >= tx_bit_len_ && tx_bit_len_ > 0) {
                     enter_state(State::Complete);
                 }
                 break;

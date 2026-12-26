@@ -14,10 +14,10 @@ constexpr uint32_t kG992SysClockKhz = 110400;
 // Full-Duplex (FDD) Copper Line HAL for ITU-T G.994.1 + G.992.2 (G.lite) on Pico W & Pico 2 W:
 // - Uses hardware-wrapped DMA ring buffers (512 B RX ring, 8 KB TX ring) for zero-gap continuous
 //   full-duplex streaming with hardware-enforced memory bounds (impossible to overrun SRAM).
-// - PIO1 differential 1-bit Sigma-Delta DAC TX (GPIO20 TX+, GPIO21 TX-) at 22.080 MHz (ATU-C,
-//   20 bit-pairs/sample @ 1.104 MHz) or 13.800 MHz (ATU-R, 50 bit-pairs/sample @ 276 kHz).
-// - ADC0 RX (GPIO26 X+) from 48.000 MHz pll_usb at 276.000 kHz (-5.8 ppm) for G.992.2 DMT
-//   (and 480.000 kHz exact for RP2040 ATU-R G.994.1 A43 reception).
+// - PIO1 differential 1-bit Sigma-Delta DAC TX (GPIO20 TX+, GPIO21 TX-) at 11.040 MHz (ATU-C,
+//   10 bit-pairs/sample @ 1.104 MHz) or 5.520 MHz (ATU-R, 20 bit-pairs/sample @ 276 kHz).
+// - ADC0 RX (GPIO26 X+) from 48.000 MHz pll_usb at 414 kHz nominal for G.992.2 DMT
+//   (and 444.1875 kHz nominal for G.994.1 A43 reception).
 class PicoFddHal {
 public:
     explicit PicoFddHal(bool is_atu_c,
@@ -26,7 +26,7 @@ public:
 
     bool init();
 
-    // Switch between G.994.1 (4000 baud, 250 us) and G.992.2 DMT (4058.8235 sym/s, 246.377 us).
+    // Switch between G.994.1 (539.0625 baud) and G.992.2 DMT (4058.8235 sym/s, 246.377 us).
     void configure_phase(bool g994_mode);
 
     // Stop TX/RX and put TX pins into High-Z (used when interface is shutdown).
@@ -64,11 +64,11 @@ private:
 
     size_t tx_block_samples_ = 276;
     size_t rx_block_samples_ = 69;
-    size_t words_per_sample_ = 2; // 2 words (20 pairs) @ 1.104 MHz ATU-C; 5 words (50 pairs) @ 276 kHz ATU-R
+    size_t words_per_sample_ = 2; // 1 word (10 pairs) @ 1.104 MHz ATU-C; 2 words (20 pairs) @ 276 kHz ATU-R
 
-    // 2nd-order error-feedback Sigma-Delta state
+    // First-order error-feedback Sigma-Delta state
+    int32_t prev_xs_ = 5120;
     int32_t sd_e1_ = 0;
-    int32_t sd_e2_ = 0;
 
     // Hardware-wrapped ring buffers (size & alignment MUST be powers of 2!).
     static constexpr size_t kTxRingWords = 2048; // 8192 bytes (2^13)

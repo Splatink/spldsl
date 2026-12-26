@@ -47,7 +47,8 @@ enum class AtmUserTag : uint8_t {
 
 struct G992Config {
     bool is_atu_c = true;            // true = ATU-C (RP2350 Master), false = ATU-R (RP2040 Slave)
-    bool rx_subnyquist_276k = false; // true on RP2040 ATU-R (276 kHz Zone-2 bandpass RX for DS tones 33..63)
+    bool rx_subnyquist_276k = false; // true on 276 kHz Zone-2 bandpass RX (sim / legacy)
+    bool rx_414k = false;            // true on Pico hardware: 414 kHz 96-pt Zone-1 FDD
     bool admin_up = true;
     uint8_t target_snr_margin_db = 6; // ITU-T G.992.2 default target margin = 6 dB
     uint8_t max_bits_per_tone = 6;    // Max QAM bits/tone (2..8; default 6 = 64-QAM)
@@ -84,10 +85,10 @@ struct G992Telemetry {
 // Callback for decoded user-plane packets (compatible with SPLDSL CLI/SerialConsole host packets).
 using HostRxCallback = void (*)(const uint8_t* data, size_t len, void* user);
 
-// Complete ITU-T G.994.1 + G.992.2 (G.lite Annex A) Full-Duplex Transceiver Engine.
+// Experimental A43 and G.lite full-duplex transceiver.
 //
 // Operates in two sample-synchronous phases:
-// 1. G.994.1 Handshake: step_g994_baud() called every 250 us (4000 baud).
+// 1. G.994.1 Handshake: step_g994_block() called every 1/4312.5 seconds.
 // 2. G.992.2 DMT Init & Showtime: step_dmt_symbol() called every 246.377 us (4058.8235 sym/s).
 class G992Modem {
 public:
@@ -97,21 +98,19 @@ public:
     void set_config(const G992Config& cfg);
     const G992Config& config() const { return cfg_; }
 
-    // True while in G.994.1 (4000 baud DPSK) phase; false when in G.992.2 DMT phase (or Offline).
+    // True while in G.994.1 (539.0625 baud DPSK) phase; false when in G.992.2 DMT phase (or Offline).
     bool in_g994_phase() const { return state_ == InitState::G994_Handshake; }
     bool is_showtime() const { return state_ == InitState::Showtime; }
     InitState state() const { return state_; }
     InitState tx_state() const { return tx_state_; }
     InitState rx_state() const { return rx_state_; }
 
-    // --- Phase 1: G.994.1 (250 us per baud) ---
-    // `rx_samples` has length `rx_sample_rate / 4000` (69 @ 276 kHz, 120 @ 480 kHz).
-    // Writes `tx_sample_rate / 4000` Q15 samples (276 @ 1.104 MHz, 69 @ 276 kHz) to `out_tx`.
-    size_t step_g994_baud(const int16_t* rx_samples, size_t rx_count,
+    // One eighth of an A43 symbol. RX 103 samples, TX 256 (C) or 128 (R).
+    size_t step_g994_block(const int16_t* rx_samples, size_t rx_count,
                           int16_t* out_tx_q15, size_t max_tx);
 
     // --- Phase 2..5: G.992.2 DMT (246.377 us per DMT symbol) ---
-    // `rx_samples`: 68 samples @ 276 kHz (ATU-C US or RP2040 Zone-2 DS) OR 272 samples @ 1.104 MHz (full-rate DS).
+    // RX takes 102 samples at 414 kHz, 68 at 276 kHz or 272 at 1.104 MHz.
     // `out_tx_q15`: writes 272 samples @ 1.104 MHz (ATU-C DS) OR 68 samples @ 276 kHz (ATU-R US).
     size_t step_dmt_symbol(const int16_t* rx_samples, size_t rx_count,
                            int16_t* out_tx_q15, size_t max_tx);
@@ -131,6 +130,8 @@ public:
     const uint8_t* rx_bits_table() const { return bits_rx_; }
     const g994::HandshakeSession& g994_session() const { return g994_session_; }
 
+    uint32_t diag_cp_offset = 0;
+
 private:
     void enter_tx_state(InitState next);
     void enter_rx_state(InitState next);
@@ -147,21 +148,36 @@ private:
 
     // DMT symbol TX & RX helpers
     void synthesize_dmt_tx(const ComplexF* tones, bool with_cp, int16_t* out_tx);
-    void analyze_dmt_rx(const int16_t* rx_samples, size_t rx_count, bool with_cp, ComplexF* out_tones);
+    void analyze_dmt_rx(const int16_t* rx_samples, size_t rx_count, bool with_cp,
+                        ComplexF* out_tones);
     void encode_showtime_symbol(ComplexF* tones);
     void decode_showtime_symbol(const ComplexF* rx_tones);
     void handle_rx_atm_cell(const uint8_t cell[kAtmCellBytes]);
 
     // TX/RX band helpers (abstracts ATU-C vs ATU-R symmetry)
     size_t tx_num_tones() const { return cfg_.is_atu_c ? kDsNumTones : kUsNumTones; }
-    size_t tx_first_tone() const { return cfg_.is_atu_c ? kDsFirstTone : kUsFirstTone; }
-    size_t tx_last_tone() const { return cfg_.is_atu_c ? kDsLastTone : kUsLastTone; }
+    size_t tx_first_tone() const {
+        if (!cfg_.is_atu_c) return kUsFirstTone;
+        return (cfg_.rx_414k && g994_session_.peer_is_spldsl()) ? kRx414DsFirstTone : kDsFirstTone;
+    }
+    size_t tx_last_tone() const {
+        if (!cfg_.is_atu_c) return cfg_.rx_414k && g994_session_.peer_is_spldsl() ? kRx414UsLastTone : kUsLastTone;
+        return (cfg_.rx_414k && g994_session_.peer_is_spldsl()) ? kRx414DsLastTone : kDsLastTone;
+    }
     size_t tx_pilot_tone() const { return cfg_.is_atu_c ? kDsPilotTone : kUsPilotTone; }
 
     size_t rx_num_tones() const { return cfg_.is_atu_c ? kUsNumTones : kDsNumTones; }
-    size_t rx_first_tone() const { return cfg_.is_atu_c ? kUsFirstTone : (cfg_.rx_subnyquist_276k ? 33 : kDsFirstTone); }
-    size_t rx_last_tone() const { return cfg_.is_atu_c ? kUsLastTone : (cfg_.rx_subnyquist_276k ? 63 : kDsLastTone); }
+    size_t rx_first_tone() const {
+        if (cfg_.is_atu_c) return kUsFirstTone;
+        return cfg_.rx_414k ? kRx414DsFirstTone : (cfg_.rx_subnyquist_276k ? 33 : kDsFirstTone);
+    }
+    size_t rx_last_tone() const {
+        if (cfg_.is_atu_c) return cfg_.rx_414k && g994_session_.peer_is_spldsl() ? kRx414UsLastTone : kUsLastTone;
+        if (cfg_.rx_414k) return kRx414DsLastTone;
+        return cfg_.rx_subnyquist_276k ? 63 : kDsLastTone;
+    }
     size_t rx_pilot_tone() const { return cfg_.is_atu_c ? kUsPilotTone : kDsPilotTone; }
+    size_t rx_sym_len() const { return cfg_.rx_414k ? kRx414SymLen : kUsSymLen; }
 
     G992Config cfg_{};
     HostRxCallback rx_cb_ = nullptr;
@@ -176,6 +192,7 @@ private:
     bool rx_bits_ready_ = false;
     bool tx_bits_ready_ = false;
 
+    bool handshake_silent_ = true;
     // Phase 1: G.994.1
     g994::DpskModulator g994_mod_;
     g994::DpskDemodulator g994_demod_;
@@ -186,6 +203,18 @@ private:
     ComplexF reverb_rx_[kDsNumTones] = {};
     int16_t last_tx_276k_[kUsSymLen] = {}; // Decimated local TX for time-domain echo cancellation
     int16_t last_tx_full_[kDsSymLen] = {}; // Full-rate local TX (used if RX is 1.104 MHz)
+    int16_t reverb_wave_[kDsSymLen] = {};
+    int16_t reverb_reference_[kRx414FftN] = {};
+    ComplexF timing_ref_[kRx414NumTones] = {};
+    ComplexF sample_phase_[kRx414NumTones] = {};
+    float drift_per_symbol_ = 0;
+    float timing_error_ = 0;
+    int32_t best_reverb_corr_ = 0;
+    int16_t fir_hist_[10] = {};            // 11-tap band-split FIR state for 414 kHz Zone-1 FDD
+    int16_t rx_hist_[kRx414SymLen * 2] = {};  // 2-symbol RX sliding window for CP alignment (68 or 102)
+    int64_t cp_corr_acc_[kUsSymLen] = {};  // CP autocorrelation accumulator for offsets 1..rx_sym_len
+    size_t rx_sym_offset_ = kUsSymLen;        // Aligned symbol start in rx_hist_ (rx_sym_len = current symbol)
+    bool medley_slip_one_ = false;
     ComplexF feq_[kDsNumTones] = {};       // 1-tap FEQ used during init (matched filter for REVERB/SEGUE/MSG)
     ComplexF feq_showtime_[kDsNumTones] = {}; // Alias-free 1-tap FEQ learned from MEDLEY for Showtime
     ComplexF h_est_[kDsNumTones] = {};     // Estimated channel H[k]
@@ -197,12 +226,15 @@ private:
     float snr_db_tone_[kDsNumTones] = {};
     uint32_t medley_syms_rx_ = 0;
     uint32_t medley_sym_idx_tx_ = 0;
-    InitPrbs9 medley_prbs_tx_;
-    InitPrbs9 medley_prbs_rx_;
+    // The 9-bit PRBS repeats after 511 QAM pairs. Index the active
+    // bins directly while preserving the full-band phase progression.
+    ComplexF medley_pattern_[511] = {};
+    size_t medley_tx_pos_ = 0;
+    size_t medley_rx_pos_ = 0;
     TimeEchoCanceller tdec_;
 
     // Initialization message TX/RX bit buffers (1 bit/DMT symbol repetition across active tones)
-    static constexpr size_t kMaxInitMsgBits = 2048; // Enough for 128 tones * 16 bits C-B&G/R-B&G
+    static constexpr size_t kMaxInitMsgBits = 512; // SPLDSL compact bit allocation, 128 nibbles
     uint8_t init_tx_bits_[kMaxInitMsgBits] = {};
     size_t init_tx_len_ = 0;
     size_t init_tx_pos_ = 0;
@@ -242,6 +274,7 @@ private:
 
     // Telemetry & link-loss tracking
     uint32_t sf_tx_total_ = 0;
+    uint32_t unsynced_frames_ = 0;
     uint32_t sf_rx_total_ = 0;
     uint32_t crc8_errors_ = 0;
     uint32_t rs_corrected_ = 0;

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-
 namespace spldsl::g992 {
 
 namespace {
@@ -67,7 +66,7 @@ void G992Modem::init(const G992Config& cfg, HostRxCallback rx_cb, void* rx_user)
 }
 
 void G992Modem::set_config(const G992Config& cfg) {
-    bool role_changed = (cfg.is_atu_c != cfg_.is_atu_c) ||
+    bool role_changed = (cfg.rx_414k != cfg_.rx_414k) || (cfg.is_atu_c != cfg_.is_atu_c) ||
                         (cfg.rx_subnyquist_276k != cfg_.rx_subnyquist_276k) ||
                         (cfg.admin_up != cfg_.admin_up);
     cfg_ = cfg;
@@ -83,6 +82,9 @@ void G992Modem::build_reverb_patterns() {
 
     // ITU-T G.992.2 Section 10.2: REVERB assigns 4-QAM points from the 9-bit PRBS (x^9 + x^4 + 1)
     // to every tone index 0..N/2-1, keeping only active band tones non-zero.
+    InitPrbs9 training;
+    for (auto& point : medley_pattern_) point = training.next_4qam();
+
     InitPrbs9 prbs_ds;
     prbs_ds.reset();
     ComplexF ds_pat[kDsNumTones] = {};
@@ -106,23 +108,46 @@ void G992Modem::build_reverb_patterns() {
         std::memcpy(reverb_tx_, us_pat, sizeof(us_pat));
         std::memcpy(reverb_rx_, ds_pat, sizeof(ds_pat));
     }
+    // Build one period at the receiver sample rate, outside the real-time loop.
+    if (cfg_.rx_414k) {
+        for (size_t k = 0; k < kRx414NumTones; ++k) {
+            float angle = 6.283185307f * k / kRx414FftN;
+            sample_phase_[k] = {std::cos(angle), std::sin(angle)};
+        }
+        ComplexF active[kDsNumTones] = {};
+        for (size_t k = cfg_.is_atu_c ? kRx414DsFirstTone : kUsFirstTone; k <= (cfg_.is_atu_c ? kRx414DsLastTone : kRx414UsLastTone); ++k)
+            active[k] = reverb_tx_[k];
+        if (cfg_.is_atu_c)
+            real_ifft_256(active, reverb_wave_ + kDsCp, 112000.0f);
+        else
+            real_ifft_64(active, reverb_wave_ + kUsCp, 28000.0f);
+        size_t body = cfg_.is_atu_c ? kDsFftN : kUsFftN;
+        size_t cp = cfg_.is_atu_c ? kDsCp : kUsCp;
+        std::memcpy(reverb_wave_, reverb_wave_ + body, cp * sizeof(int16_t));
+        for (size_t n = 0; n < kRx414FftN; ++n) {
+            double sample = 0;
+            for (size_t k = cfg_.is_atu_c ? kUsFirstTone : kRx414DsFirstTone; k <= (cfg_.is_atu_c ? kRx414UsLastTone : kRx414DsLastTone); ++k) {
+                double phase = 6.283185307179586 * n * k / kRx414FftN;
+                sample += reverb_rx_[k].re * std::cos(phase) - reverb_rx_[k].im * std::sin(phase);
+            }
+            reverb_reference_[n] = static_cast<int16_t>(sample * 128);
+        }
+    }
 }
 
 void G992Modem::reset() {
-    uint32_t tx_fs = cfg_.is_atu_c ? kDsSampleRateHz : kUsSampleRateHz;
-    // Use 480 kHz for G.994.1 RX when rx_subnyquist_276k or on Pico hardware (65 kHz separation from local TX).
-    // Note: pass 480 kHz on ATU-C too when on Pico hardware (PICO_ON_DEVICE).
-#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
-    uint32_t g994_rx_fs = 480000u;
-#else
-    uint32_t g994_rx_fs = cfg_.is_atu_c ? kUsSampleRateHz : (cfg_.rx_subnyquist_276k ? 480000u : kDsSampleRateHz);
-#endif
-    g994_mod_.init(cfg_.is_atu_c, tx_fs);
-    g994_demod_.init(cfg_.is_atu_c, g994_rx_fs);
+    handshake_silent_ = true;
+    g994_mod_.init(cfg_.is_atu_c);
+    g994_demod_.init(cfg_.is_atu_c);
     g994_session_.init(cfg_.is_atu_c);
 
     std::memset(last_tx_276k_, 0, sizeof(last_tx_276k_));
     std::memset(last_tx_full_, 0, sizeof(last_tx_full_));
+    std::memset(fir_hist_, 0, sizeof(fir_hist_));
+    std::memset(rx_hist_, 0, sizeof(rx_hist_));
+    std::memset(cp_corr_acc_, 0, sizeof(cp_corr_acc_));
+    rx_sym_offset_ = rx_sym_len();
+    medley_slip_one_ = false;
     std::memset(feq_, 0, sizeof(feq_));
     std::memset(feq_showtime_, 0, sizeof(feq_showtime_));
     std::memset(h_est_, 0, sizeof(h_est_));
@@ -153,6 +178,7 @@ void G992Modem::reset() {
     rx_crc8_ = 0;
     sf_tx_total_ = 0;
     sf_rx_total_ = 0;
+    unsynced_frames_ = 0;
     crc8_errors_ = 0;
     rs_corrected_ = 0;
     rs_uncorr_ = 0;
@@ -163,6 +189,9 @@ void G992Modem::reset() {
     speedtest_tx_bytes_ = 0;
     speedtest_rx_bytes_ = 0;
 
+    drift_per_symbol_ = timing_error_ = 0;
+    best_reverb_corr_ = 0;
+    diag_cp_offset = 0;
     rx_feq_valid_ = false;
     rx_bits_ready_ = false;
     tx_bits_ready_ = false;
@@ -200,7 +229,7 @@ void G992Modem::enter_tx_state(InitState next) {
         g994_demod_.reset();
         g994_session_.reset();
     } else if (next == InitState::Medley) {
-        medley_prbs_tx_.reset();
+        medley_tx_pos_ = 0;
         medley_sym_idx_tx_ = 0;
     } else if (next == InitState::Rates1) {
         uint8_t buf[64] = {};
@@ -251,8 +280,11 @@ void G992Modem::enter_rx_state(InitState next) {
     init_rx_len_ = 0;
 
     if (next == InitState::Medley) {
-        medley_prbs_rx_.reset();
+        medley_rx_pos_ = 0;
         medley_syms_rx_ = 0;
+        std::memset(cp_corr_acc_, 0, sizeof(cp_corr_acc_));
+        if (!cfg_.rx_414k) rx_sym_offset_ = rx_sym_len();
+        medley_slip_one_ = false;
         std::memset(medley_h_acc_, 0, sizeof(medley_h_acc_));
         std::memset(medley_h_z3_, 0, sizeof(medley_h_z3_));
         std::memset(medley_h_z4_, 0, sizeof(medley_h_z4_));
@@ -320,15 +352,8 @@ void G992Modem::build_msg2(uint8_t* out, size_t& out_bits) const {
 }
 
 void G992Modem::build_bg_msg(uint8_t* out, size_t& out_bits) const {
-    // ITU-T G.992.2 C-B&G / R-B&G: sends our computed RX bit-loading table (b_i: 4 bits)
-    // and fine gain (g_i: 12 bits) for each tone the peer will transmit to us!
-    // Compact encoding for tones [rx_first..rx_last]:
-    // Actually, for full ITU-T G.992.2 symmetry, transmit 16 bits per tone for tones 0..rx_num_tones-1
-    // (128 tones for R-B&G? That's 2048 bits = 0.5 s; 32 tones for C-B&G = 512 bits = 0.126 s).
-    // Wait: to keep symmetric exchange duration aligned between ATU-C (32 tones) and ATU-R (128 tones),
-    // send 128 tones * 4 bits = 512 bits (b_i only) or 32 tones * 16 bits = 512 bits!
-    // Even better: send full 4-bit b_i for all 128 tone slots = 512 bits (64 bytes) on both sides
-    // (tones 32..127 zero on C-B&G), taking exact 512 DMT symbols (126 ms) on both sides!
+    // SPLDSL compact table. Send 128 four-bit allocations with nominal
+    // gains in both directions. This differs from standard bits and gains.
     std::memset(out, 0, 64);
     for (size_t k = 0; k < kDsNumTones; ++k) {
         uint8_t b = (k < rx_num_tones()) ? (bits_rx_[k] & 0x0Fu) : 0u;
@@ -339,8 +364,11 @@ void G992Modem::build_bg_msg(uint8_t* out, size_t& out_bits) const {
 }
 
 void G992Modem::parse_bg_msg(const uint8_t* bits, size_t num_bits) {
-    if (num_bits < 512) return;
     std::memset(bits_tx_, 0, sizeof(bits_tx_));
+    if (num_bits < 512) return;
+    // A nonzero allocation in the reserved low band indicates a bad table.
+    for (size_t i = 0; i < 4 * kUsFirstTone; ++i)
+        if (bits[i]) return;
     size_t n_tones = tx_num_tones();
     for (size_t k = 0; k < n_tones; ++k) {
         uint8_t b = 0;
@@ -406,20 +434,21 @@ void G992Modem::compute_rx_bit_loading() {
     avg_atten_db_ = (mean_h > 1.0f) ? std::max(0.0f, 20.0f * std::log10(2000.0f / mean_h)) : 60.0f;
 }
 
-size_t G992Modem::step_g994_baud(const int16_t* rx_samples, size_t rx_count,
+size_t G992Modem::step_g994_block(const int16_t* rx_samples, size_t rx_count,
                                  int16_t* out_tx_q15, size_t max_tx) {
     if (state_ != InitState::G994_Handshake) {
-        size_t n = std::min(g994_mod_.samples_per_baud(), max_tx);
+        size_t n = std::min(g994_mod_.samples_per_block(), max_tx);
         std::memset(out_tx_q15, 0, n * sizeof(int16_t));
         return n;
     }
 
-    auto rx_res = g994_demod_.process_baud(rx_samples, rx_count);
-    bool tx_silent = true;
-    bool tx_flip = false;
-    g994_session_.step_baud(rx_res, tx_silent, tx_flip);
-
-    size_t written = g994_mod_.synthesize_baud(tx_silent, tx_flip, out_tx_q15, max_tx);
+    if (!rx_samples || rx_count != g994::kRxBlock || !out_tx_q15 ||
+        max_tx < g994_mod_.samples_per_block()) return 0;
+    g994::DpskDemodulator::BaudResult result{};
+    bool flip = false;
+    if (g994_demod_.process_block(rx_samples, rx_count, result))
+        g994_session_.step_baud(result, handshake_silent_, flip);
+    size_t written = g994_mod_.synthesize_block(handshake_silent_, flip, out_tx_q15, max_tx);
 
     if (g994_session_.is_complete()) {
         // G.994.1 Handshake succeeded! Transition immediately to G.992.2 Initialization!
@@ -432,7 +461,7 @@ size_t G992Modem::step_g994_baud(const int16_t* rx_samples, size_t rx_count,
 void SPLDSL_RAM_FUNC(G992Modem::synthesize_dmt_tx)(const ComplexF* tones, bool with_cp, int16_t* out_tx) {
     if (cfg_.is_atu_c) {
         int16_t body[kDsFftN];
-        real_ifft_256(tones, body, 60000.0f);
+        real_ifft_256(tones, body, cfg_.rx_414k && g994_session_.peer_is_spldsl() ? 112000.0f : 60000.0f);
         (void)with_cp;
         std::memcpy(out_tx, body + (kDsFftN - kDsCp), kDsCp * sizeof(int16_t));
         std::memcpy(out_tx + kDsCp, body, kDsFftN * sizeof(int16_t));
@@ -459,17 +488,19 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_dmt_rx)(const int16_t* rx_samples, size_
     // Apply time-domain echo cancellation directly on the incoming ADC samples!
     int16_t cleaned[kDsSymLen] = {};
     size_t n_copy = std::min(rx_count, kDsSymLen);
-    // Remove per-symbol DC bias (32-bit fast sum; 68/272 samples fit easily in int32_t).
+    // Remove per-symbol DC bias (32-bit fast sum).
     int32_t dc_sum = 0;
     for (size_t i = 0; i < n_copy; ++i) dc_sum += rx_samples[i];
-    int32_t dc = (n_copy == 68) ? ((dc_sum * 482) >> 15) : ((n_copy > 0) ? (dc_sum / static_cast<int32_t>(n_copy)) : 0);
+    int32_t dc = (n_copy == 68) ? ((dc_sum * 482) >> 15) :
+                 (n_copy == 102) ? ((dc_sum * 321) >> 15) :
+                 ((n_copy > 0) ? (dc_sum / static_cast<int32_t>(n_copy)) : 0);
     for (size_t i = 0; i < n_copy; ++i) {
         int32_t v = static_cast<int32_t>(rx_samples[i]) - dc;
         if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
         cleaned[i] = static_cast<int16_t>(v);
     }
 
-    if (cfg_.echo_cancel_enabled) {
+    if (cfg_.echo_cancel_enabled && !cfg_.rx_414k) {
         // Train echo canceller cleanly during dedicated half-duplex Pilot1 windows:
         // - ATU-C trains during Pilot1 symbols 0..31 (while ATU-R is silent).
         // - ATU-R trains during Pilot1 symbols 32..63 (while ATU-C sends only Tone 64 pilot).
@@ -493,13 +524,55 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_dmt_rx)(const int16_t* rx_samples, size_
         last_scope_[i] = static_cast<int8_t>(v);
     }
 
-    if (n_copy >= kDsSymLen && !cfg_.is_atu_c && !cfg_.rx_subnyquist_276k) {
+    if (n_copy >= kDsSymLen && !cfg_.is_atu_c && !cfg_.rx_subnyquist_276k && !cfg_.rx_414k) {
         // Full-rate 1.104 MHz downstream receiver (256-pt FFT, bins 0..127).
         real_fft_256(cleaned + kDsCp, out_tones);
+    } else if (cfg_.rx_414k && n_copy >= kRx414SymLen) {
+        // Filter continuously before selecting the remote FFT window. The
+        // complementary 11-tap filters have a five-sample group delay.
+        int16_t ext[10 + kRx414SymLen];
+        std::memcpy(ext, fir_hist_, 10 * sizeof(int16_t));
+        std::memcpy(ext + 10, cleaned, kRx414SymLen * sizeof(int16_t));
+        std::memcpy(fir_hist_, cleaned + (kRx414SymLen - 10), 10 * sizeof(int16_t));
+
+        int16_t band[kRx414SymLen];
+        if (cfg_.is_atu_c) {
+            for (size_t i = 0; i < kRx414SymLen; ++i) {
+                const int16_t* p = ext + i + 5;
+                int32_t acc = 21845 * p[0]
+                            +  8169 * (p[-1] + p[1])
+                            -  2959 * (p[-2] + p[2])
+                            +   374 * (p[-4] + p[4])
+                            -   144 * (p[-5] + p[5]);
+                int32_t v = acc >> 15;
+                if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
+                band[i] = static_cast<int16_t>(v);
+            }
+        } else {
+            for (size_t i = 0; i < kRx414SymLen; ++i) {
+                const int16_t* p = ext + i + 5;
+                int32_t acc = 10923 * p[0]
+                            -  8169 * (p[-1] + p[1])
+                            +  2959 * (p[-2] + p[2])
+                            -   374 * (p[-4] + p[4])
+                            +   144 * (p[-5] + p[5]);
+                int32_t v = acc >> 15;
+                if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
+                band[i] = static_cast<int16_t>(v);
+            }
+        }
+
+        std::memmove(rx_hist_, rx_hist_ + kRx414SymLen, kRx414SymLen * sizeof(int16_t));
+        std::memcpy(rx_hist_ + kRx414SymLen, band, kRx414SymLen * sizeof(int16_t));
+        real_fft_96(rx_hist_ + rx_sym_offset_ + kRx414Cp, out_tones);
     } else if (n_copy >= kUsSymLen) {
-        // 276 kHz receiver (64-pt FFT, bins 0..31).
+        // Shift echo-cancelled 276 kHz samples into 2-symbol sliding window `rx_hist_[0..135]`.
+        std::memmove(rx_hist_, rx_hist_ + kUsSymLen, kUsSymLen * sizeof(int16_t));
+        std::memcpy(rx_hist_ + kUsSymLen, cleaned, kUsSymLen * sizeof(int16_t));
+
+        // 276 kHz receiver (64-pt FFT, bins 0..31) starting at CP-aligned `rx_sym_offset_`.
         ComplexF bins[kUsNumTones] = {};
-        real_fft_64(cleaned + kUsCp, bins);
+        real_fft_64(rx_hist_ + rx_sym_offset_ + kUsCp, bins);
 
         if (cfg_.is_atu_c) {
             // ATU-C receives Upstream directly in Zone 1 (tones 0..31).
@@ -532,11 +605,34 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_dmt_rx)(const int16_t* rx_samples, size_
 size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, size_t rx_count,
                                   int16_t* out_tx_q15, size_t max_tx) {
     const size_t sym_len = cfg_.is_atu_c ? kDsSymLen : kUsSymLen;
-    if (max_tx < sym_len) return 0;
+    if (!out_tx_q15 || max_tx < sym_len || (!rx_samples && rx_count)) return 0;
+    if (cfg_.rx_414k && rx_count != kRx414SymLen) return 0;
 
     if (state_ == InitState::Offline || state_ == InitState::G994_Handshake) {
         std::memset(out_tx_q15, 0, sym_len * sizeof(int16_t));
         return sym_len;
+    }
+
+    // A one-sample FFT displacement rotates tone k by 2*pi*k/N. Apply the
+    // reciprocal rotation to the equalizer when following the remote clock.
+    if (cfg_.rx_414k && drift_per_symbol_ != 0) {
+        timing_error_ += drift_per_symbol_;
+        if (std::fabs(timing_error_) >= 0.5f) {
+            int shift = timing_error_ > 0 ? -1 : 1;
+            if ((shift < 0 && rx_sym_offset_ == 0) || (shift > 0 && rx_sym_offset_ == kRx414SymLen)) {
+                retrain();
+                std::memset(out_tx_q15, 0, sym_len * sizeof(int16_t));
+                return sym_len;
+            }
+            rx_sym_offset_ += shift;
+            timing_error_ += shift;
+            for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
+                float c = sample_phase_[k].re, s = shift * sample_phase_[k].im;
+                auto h = h_est_[k], f = feq_showtime_[k];
+                h_est_[k] = {c*h.re - s*h.im, s*h.re + c*h.im};
+                feq_[k] = feq_showtime_[k] = {c*f.re + s*f.im, c*f.im - s*f.re};
+            }
+        }
     }
 
     // 1. Analyze incoming RX DMT symbol.
@@ -568,7 +664,8 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
         return e;
     };
 
-    // Helper: demodulate 1-bit/symbol initialization message bit across all active RX tones.
+    // Helper: demodulate 1-bit/symbol initialization message bit across all active RX tones,
+    // and track crystal phase drift (SCO) on h_est_/feq_ using the decided +/-1 symbol!
     auto demod_init_bit = [&]() -> uint8_t {
         float dot = 0.0f;
         for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
@@ -577,7 +674,25 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
             float yi = rx_tones[k].re * feq_[k].im + rx_tones[k].im * feq_[k].re;
             dot += yr * reverb_rx_[k].re + yi * reverb_rx_[k].im;
         }
-        return (dot < 0.0f) ? 1u : 0u;
+        uint8_t bit = (dot < 0.0f) ? 1u : 0u;
+        // Decision-directed phase tracking during RATES2/MSG2/B&G (140 ms = up to 250 deg crystal drift!).
+        if (rx_state_ >= InitState::Rates2 && !(cfg_.rx_subnyquist_276k && !cfg_.rx_414k && !cfg_.is_atu_c)) {
+            const float sgn = bit ? -1.0f : 1.0f;
+            const float alpha = 0.125f;
+            for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
+                if (k == rx_pilot_tone()) continue;
+                float hr = sgn * (rx_tones[k].re * reverb_rx_[k].re + rx_tones[k].im * reverb_rx_[k].im);
+                float hi = sgn * (rx_tones[k].im * reverb_rx_[k].re - rx_tones[k].re * reverb_rx_[k].im);
+                h_est_[k].re = (1.0f - alpha) * h_est_[k].re + alpha * hr;
+                h_est_[k].im = (1.0f - alpha) * h_est_[k].im + alpha * hi;
+                float mag2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
+                if (mag2 > 1e-3f) {
+                    feq_[k] = {h_est_[k].re / mag2, -h_est_[k].im / mag2};
+                    feq_showtime_[k] = feq_[k];
+                }
+            }
+        }
+        return bit;
     };
 
     // ==================== 2. RX State Machine (SEGUE1-locked to peer!) ====================
@@ -592,10 +707,26 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
             break;
 
         case InitState::Reverb1: {
+            // Search two offsets per repeated training symbol. Align before SEGUE
+            // so the PRBS and message boundaries follow the same FFT window.
+            if (cfg_.rx_414k && g994_session_.peer_is_spldsl() && rx_syms_ <= 67) {
+                if (rx_syms_ <= 16) break;
+                for (size_t d = (rx_syms_ - 17) * 2; d < (rx_syms_ - 16) * 2; ++d) {
+                    int32_t corr = 0;
+                    for (size_t n = 0; n < kRx414FftN; ++n)
+                        corr += (rx_hist_[d + kRx414Cp + n] >> 3) * reverb_reference_[n];
+                    if (corr > best_reverb_corr_) {
+                        best_reverb_corr_ = corr;
+                        rx_sym_offset_ = (d + kRx414SymLen - kRx414Cp / 2) % kRx414SymLen;
+                        diag_cp_offset = rx_sym_offset_;
+                    }
+                }
+                break;
+            }
             // Once peer's REVERB arrives (non-zero band energy), train H[k] & FEQ, then watch for SEGUE1!
             float e = rx_band_energy();
             if (e > 5000.0f) {
-                if (rx_feq_valid_ && check_segue_detected()) {
+                if (rx_syms_ >= kReverb1Syms / 2 && rx_feq_valid_ && check_segue_detected()) {
                     // Exact symbol 0 of peer's 10-symbol SEGUE1 detected!
                     enter_rx_state(InitState::Segue1);
                     rx_syms_ = 1; // Count this symbol as #1 of 10
@@ -640,17 +771,63 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
             break;
 
         case InitState::Medley: {
-            ComplexF exp_rx[kDsNumTones] = {};
-            for (size_t k = 0; k < rx_num_tones(); ++k) {
-                exp_rx[k] = medley_prbs_rx_.next_4qam();
+            // If CP alignment shifted rx_sym_offset_ into prev symbol (<= 34), skip advancing
+            // PRBS & rx_syms_ once to lock onto exact peer symbol k!
+            if (medley_slip_one_) {
+                medley_slip_one_ = false;
+                --rx_syms_;
+                break;
             }
-            // First half of MEDLEY: orthogonal PRBS correlation estimates exact alias-free H[k]
-            // (and Zone 3/4 channel responses on RP2040 276 kHz receiver so we can cancel them in 2nd half!).
-            if (medley_syms_rx_ < kMedleySyms / 2) {
-                if (cfg_.rx_subnyquist_276k && !cfg_.is_atu_c) {
+
+            ComplexF exp_rx[kDsNumTones];
+            const bool narrow = cfg_.rx_414k && g994_session_.peer_is_spldsl();
+            const auto end = narrow ? rx_last_tone() + 1 : rx_num_tones();
+            for (size_t k = narrow ? rx_first_tone() : 0; k < end; ++k)
+                exp_rx[k] = medley_pattern_[(medley_rx_pos_ + k) % 511];
+            medley_rx_pos_ = (medley_rx_pos_ + rx_num_tones()) % 511;
+
+            // The 276 kHz simulation uses cyclic prefix correlation. The
+            // 414 kHz path already aligned its window during REVERB.
+            constexpr uint32_t kEcTrainEnd  = 64;
+            constexpr uint32_t kCpAlignEnd  = 128;
+            constexpr uint32_t kHTrainEnd   = 320;
+            if (medley_syms_rx_ < kEcTrainEnd) {
+                ++medley_syms_rx_;
+            } else if (medley_syms_rx_ < kCpAlignEnd) {
+                if (!cfg_.rx_414k && (cfg_.is_atu_c || cfg_.rx_subnyquist_276k)) {
+                    constexpr size_t slen = kUsSymLen;
+                    constexpr size_t cp_n = kUsCp;
+                    constexpr size_t fft_n = kUsFftN;
+                    for (size_t d = 1; d <= slen; ++d) {
+                        int64_t c = 0;
+                        for (size_t m = 0; m < cp_n; ++m) {
+                            c += static_cast<int32_t>(rx_hist_[d + m]) *
+                                 static_cast<int32_t>(rx_hist_[d + m + fft_n]);
+                        }
+                        cp_corr_acc_[d - 1] += c;
+                    }
+                    if (medley_syms_rx_ == kCpAlignEnd - 1) {
+                        size_t best_d = slen;
+                        int64_t best_val = cp_corr_acc_[slen - 1];
+                        for (size_t d = 1; d <= slen; ++d) {
+                            if (cp_corr_acc_[d - 1] > best_val) {
+                                best_val = cp_corr_acc_[d - 1];
+                                best_d = d;
+                            }
+                        }
+                        rx_sym_offset_ = best_d;
+                        diag_cp_offset = static_cast<uint32_t>(best_d);
+                        if (best_d <= slen / 2) {
+                            medley_slip_one_ = true;
+                        }
+                    }
+                }
+                ++medley_syms_rx_;
+            } else if (medley_syms_rx_ < kHTrainEnd) {
+                if (cfg_.rx_subnyquist_276k && !cfg_.rx_414k && !cfg_.is_atu_c) {
                     // Joint 3-zone NLMS (Zone 2 = 64-b, Zone 3 = 64+b, Zone 4 = 128-b):
-                    // |z2|^2 = |z3|^2 = |z4|^2 = 1 -> total norm = 3.0; converges to <-50 dB in 256 syms!
-                    constexpr float kStep = 0.20f / 3.0f;
+                    // Three unit-energy QAM points give a total norm of three.
+                    constexpr float kStep = 0.22f / 3.0f;
                     for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
                         if (k == rx_pilot_tone()) continue;
                         size_t b = 64 - k;
@@ -673,32 +850,40 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
                         medley_h_z4_[b].im  += kStep * (ei * z4.re - er * z4.im);
                     }
                 } else {
+                    // Average the channel over recent symbols to track phase drift.
+                    const bool first_h = (medley_syms_rx_ == kCpAlignEnd);
+                    const float alpha = first_h ? 1.0f : 0.125f;
                     for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
                         if (k == rx_pilot_tone()) continue;
-                        medley_h_acc_[k].re += rx_tones[k].re * exp_rx[k].re + rx_tones[k].im * exp_rx[k].im;
-                        medley_h_acc_[k].im += rx_tones[k].im * exp_rx[k].re - rx_tones[k].re * exp_rx[k].im;
+                        float hr = rx_tones[k].re * exp_rx[k].re + rx_tones[k].im * exp_rx[k].im;
+                        float hi = rx_tones[k].im * exp_rx[k].re - rx_tones[k].re * exp_rx[k].im;
+                        if (first_h) {
+                            medley_h_acc_[k] = {hr, hi};
+                        } else {
+                            medley_h_acc_[k].re = (1.0f - alpha) * medley_h_acc_[k].re + alpha * hr;
+                            medley_h_acc_[k].im = (1.0f - alpha) * medley_h_acc_[k].im + alpha * hi;
+                        }
                     }
                 }
                 ++medley_syms_rx_;
-                if (medley_syms_rx_ == kMedleySyms / 2) {
-                    float scale = (cfg_.rx_subnyquist_276k && !cfg_.is_atu_c)
-                                      ? 1.0f
-                                      : (1.0f / static_cast<float>(kMedleySyms / 2));
+                if (medley_syms_rx_ == kHTrainEnd) {
                     for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
                         if (k == rx_pilot_tone()) continue;
-                        ComplexF hk = {medley_h_acc_[k].re * scale, medley_h_acc_[k].im * scale};
+                        ComplexF hk = medley_h_acc_[k];
                         h_est_[k] = hk;
                         float mag2 = hk.re * hk.re + hk.im * hk.im;
                         if (mag2 > 1e-3f) {
                             feq_showtime_[k] = {hk.re / mag2, -hk.im / mag2};
+                            feq_[k] = feq_showtime_[k]; // Update init FEQ to newly CP-aligned channel!
                         }
                     }
                 }
             } else {
+                const bool track_sco = !(cfg_.rx_subnyquist_276k && !cfg_.rx_414k && !cfg_.is_atu_c);
                 for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
                     if (k == rx_pilot_tone()) continue;
                     ComplexF rk = rx_tones[k];
-                    if (cfg_.rx_subnyquist_276k && !cfg_.is_atu_c) {
+                    if (!track_sco) {
                         // Cancel known aliased Zone 3 & Zone 4 MEDLEY tones to measure true Showtime SNR!
                         size_t b = 64 - k;
                         ComplexF z3 = {exp_rx[64 + b].re, -exp_rx[64 + b].im};
@@ -708,14 +893,48 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
                         rk.im -= (medley_h_z3_[b].re * z3.im + medley_h_z3_[b].im * z3.re) +
                                  (medley_h_z4_[b].re * z4.im + medley_h_z4_[b].im * z4.re);
                     }
+                    // 1. Measure out-of-sample prediction error BEFORE updating h_est_!
                     float yr = rk.re * feq_showtime_[k].re - rk.im * feq_showtime_[k].im;
                     float yi = rk.re * feq_showtime_[k].im + rk.im * feq_showtime_[k].re;
                     float er = yr - exp_rx[k].re;
                     float ei = yi - exp_rx[k].im;
                     snr_acc_sig_[k] += exp_rx[k].re * exp_rx[k].re + exp_rx[k].im * exp_rx[k].im;
                     snr_acc_err_[k] += er * er + ei * ei;
+
+                    // Update the channel only after measuring the prediction error.
+                    if (track_sco) {
+                        constexpr float kAlpha = 0.125f;
+                        float hr = rk.re * exp_rx[k].re + rk.im * exp_rx[k].im;
+                        float hi = rk.im * exp_rx[k].re - rk.re * exp_rx[k].im;
+                        h_est_[k].re = (1.0f - kAlpha) * h_est_[k].re + kAlpha * hr;
+                        h_est_[k].im = (1.0f - kAlpha) * h_est_[k].im + kAlpha * hi;
+                        float mag2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
+                        if (mag2 > 1e-3f) {
+                            feq_showtime_[k] = {h_est_[k].re / mag2, -h_est_[k].im / mag2};
+                            feq_[k] = feq_showtime_[k];
+                        }
+                    }
                 }
                 ++medley_syms_rx_;
+            }
+            // Estimate sampling clock offset over 96 symbols using the phase
+            // slope of the known MEDLEY tones. Ignore estimates outside 60 ppm.
+            if (cfg_.rx_414k && medley_syms_rx_ == 352)
+                std::copy_n(h_est_, kRx414NumTones, timing_ref_);
+            if (cfg_.rx_414k && medley_syms_rx_ == 448) {
+                float cross = 0, dot = 0;
+                for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
+                    if (k == rx_pilot_tone()) continue;
+                    auto a = timing_ref_[k], b = h_est_[k];
+                    cross += a.re*b.im - a.im*b.re;
+                    dot += a.re*b.re + a.im*b.im;
+                }
+                float center = 0.5f * (rx_first_tone() + rx_last_tone());
+                float slope = std::atan2(cross, dot) / (6.283185307f * center);
+                if (std::fabs(slope) < 60e-6f * kRx414SymLen) {
+                    drift_per_symbol_ = slope;
+                    timing_error_ = 448 * slope;
+                }
             }
             if (rx_syms_ >= kMedleySyms) {
                 compute_rx_bit_loading();
@@ -762,6 +981,7 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
 
     // ==================== 3. TX State Machine ====================
     ComplexF tx_tones[kDsNumTones] = {};
+    const InitState sending = tx_state_;
     ++tx_syms_;
     switch (tx_state_) {
         case InitState::Quiet2:
@@ -829,12 +1049,9 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
         }
 
         case InitState::Medley:
-            for (size_t k = 0; k < tx_num_tones(); ++k) {
-                ComplexF pt = medley_prbs_tx_.next_4qam();
-                if (k >= tx_first_tone() && k <= tx_last_tone()) {
-                    tx_tones[k] = pt;
-                }
-            }
+            for (size_t k = tx_first_tone(); k <= tx_last_tone(); ++k)
+                tx_tones[k] = medley_pattern_[(medley_tx_pos_ + k) % 511];
+            medley_tx_pos_ = (medley_tx_pos_ + tx_num_tones()) % 511;
             ++medley_sym_idx_tx_;
             if (tx_syms_ >= kMedleySyms) {
                 enter_tx_state(InitState::Segue2);
@@ -863,11 +1080,27 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
             break;
     }
 
+    if (state_ == InitState::Showtime && (!tx_bytes_per_sym_ || !rx_bytes_per_sym_)) {
+        retrain();
+    }
+    if (in_g994_phase()) {
+        std::memset(out_tx_q15, 0, sym_len * sizeof(int16_t));
+        return sym_len;
+    }
     if (state_ != InitState::Showtime && (tx_syms_ > kMaxInitSyms || rx_syms_ > kMaxInitSyms)) {
         retrain();
     }
 
-    synthesize_dmt_tx(tx_tones, true, out_tx_q15);
+    if (cfg_.rx_414k && g994_session_.peer_is_spldsl() && sending != InitState::Medley &&
+        sending != InitState::Showtime && sending != InitState::Pilot1) {
+        // All message and SEGUE symbols are signed copies of REVERB.
+        const auto k = tx_first_tone();
+        const int sign = sending == InitState::Quiet2 ? 0 :
+            (tx_tones[k].re == reverb_tx_[k].re ? 1 : -1);
+        for (size_t i = 0; i < sym_len; ++i) out_tx_q15[i] = sign * reverb_wave_[i];
+    } else {
+        synthesize_dmt_tx(tx_tones, true, out_tx_q15);
+    }
     return sym_len;
 }
 
@@ -875,7 +1108,9 @@ void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol)(ComplexF* tones) {
     // Symbol 68 of each 69-symbol superframe is the ITU-T G.992.2 Sync symbol (REVERB 4-QAM).
     if (sf_sym_tx_ == kSuperframeDataSyms) {
         for (size_t k = tx_first_tone(); k <= tx_last_tone(); ++k) {
-            tones[k] = reverb_tx_[k];
+            if (tx_bytes_per_sym_ == 0 || bits_tx_[k] >= kMinToneBits || k == tx_pilot_tone()) {
+                tones[k] = reverb_tx_[k];
+            }
         }
         sf_sym_tx_ = 0;
         ++sf_tx_total_;
@@ -936,24 +1171,30 @@ void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol)(ComplexF* tones) {
     // ITU-T G.992.2 23-bit frame scrambler (1 + x^18 + x^23).
     tx_scram_.scramble_bytes(cw, total_bytes);
 
-    // Map scrambled codeword bits onto active DMT tones according to negotiated bits_tx_[k].
-    size_t bit_pos = 0;
-    for (size_t k = tx_first_tone(); k <= tx_last_tone(); ++k) {
-        if (k == tx_pilot_tone()) {
+    // Map scrambled codeword bits onto active DMT tones using fast 32-bit bit-accumulator!
+    uint32_t bit_acc = 0;
+    int bit_avail = 0;
+    size_t byte_pos = 0;
+    const size_t t_first = tx_first_tone();
+    const size_t t_last = tx_last_tone();
+    const size_t t_pilot = tx_pilot_tone();
+
+    for (size_t k = t_first; k <= t_last; ++k) {
+        if (k == t_pilot) {
             tones[k] = {1.0f, 0.0f}; // Unmodulated pilot tone (Tone 64 DS / Tone 16 US)
             continue;
         }
         uint8_t nb = bits_tx_[k];
         if (nb < kMinToneBits) continue;
-        uint16_t sym_bits = 0;
-        for (uint8_t b = 0; b < nb; ++b) {
-            size_t idx = bit_pos++;
-            uint8_t bit = (idx / 8 < total_bytes) ? static_cast<uint8_t>((cw[idx / 8] >> (idx % 8)) & 1u) : 0u;
-            sym_bits |= static_cast<uint16_t>(bit << b);
+        while (bit_avail < nb) {
+            uint8_t bval = (byte_pos < total_bytes) ? cw[byte_pos++] : 0u;
+            bit_acc |= static_cast<uint32_t>(bval) << bit_avail;
+            bit_avail += 8;
         }
-        ComplexF pt = qam_encode(nb, sym_bits);
-        float g = static_cast<float>(gain_tx_[k]) / static_cast<float>(kNominalGainQ11);
-        tones[k] = {pt.re * g, pt.im * g};
+        uint16_t sym_bits = static_cast<uint16_t>(bit_acc & ((1u << nb) - 1u));
+        bit_acc >>= nb;
+        bit_avail -= nb;
+        tones[k] = qam_encode(nb, sym_bits);
     }
 
     ++sf_sym_tx_;
@@ -962,20 +1203,25 @@ void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol)(ComplexF* tones) {
 void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones) {
     // Symbol 68 is the Sync symbol: use it to gently refresh feq_showtime_ and check for LOS!
     if (sf_sym_rx_ == kSuperframeDataSyms) {
+        if (atm_rx_delin_.state() == AtmCellDelineator::State::Sync) {
+            unsynced_frames_ = 0;
+        } else if (++unsynced_frames_ >= 60) {
+            retrain();
+            return;
+        }
         float sig_e = 0.0f;
         for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
             if (k == rx_pilot_tone()) continue;
             float hr = rx_tones[k].re * reverb_rx_[k].re + rx_tones[k].im * reverb_rx_[k].im;
             float hi = rx_tones[k].im * reverb_rx_[k].re - rx_tones[k].re * reverb_rx_[k].im;
             sig_e += hr * hr + hi * hi;
-            if (!cfg_.rx_subnyquist_276k) {
-                const float alpha = 0.05f;
-                h_est_[k].re = (1.0f - alpha) * h_est_[k].re + alpha * hr;
-                h_est_[k].im = (1.0f - alpha) * h_est_[k].im + alpha * hi;
-                float mag2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
-                if (mag2 > 1e-3f) {
-                    feq_showtime_[k] = {h_est_[k].re / mag2, -h_est_[k].im / mag2};
-                }
+            if (cfg_.rx_subnyquist_276k) continue;
+            const float alpha = 0.25f;
+            h_est_[k].re = (1.0f - alpha) * h_est_[k].re + alpha * hr;
+            h_est_[k].im = (1.0f - alpha) * h_est_[k].im + alpha * hi;
+            float mag2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
+            if (mag2 > 1e-3f) {
+                feq_showtime_[k] = {h_est_[k].re / mag2, -h_est_[k].im / mag2};
             }
         }
         if (sig_e < 100.0f) {
@@ -998,28 +1244,62 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
         return;
     }
 
-    // Demap QAM constellations using 1-tap FEQ.
+    // Estimate phase slope from the decided QAM points every fourth symbol.
     uint8_t cw[128] = {};
-    size_t bit_pos = 0;
+    uint32_t bit_acc = 0;
+    int bit_cnt = 0;
+    size_t byte_pos = 0;
     float err_sum = 0.0f;
     size_t active_cnt = 0;
+    float dd_im_acc = 0.0f;
+    float dd_re_acc = 0.0f;
+    const bool measure_err = ((sf_sym_rx_ & 0x07u) == 0);
+    const size_t r_first = rx_first_tone();
+    const size_t r_last = rx_last_tone();
+    const size_t r_pilot = rx_pilot_tone();
 
-    for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
-        if (k == rx_pilot_tone()) continue;
+    for (size_t k = r_first; k <= r_last; ++k) {
+        if (k == r_pilot) continue;
         uint8_t nb = bits_rx_[k];
         if (nb < kMinToneBits) continue;
         float yr = rx_tones[k].re * feq_showtime_[k].re - rx_tones[k].im * feq_showtime_[k].im;
         float yi = rx_tones[k].re * feq_showtime_[k].im + rx_tones[k].im * feq_showtime_[k].re;
         float err_sq = 0.0f;
-        uint16_t sym_bits = qam_decode(nb, {yr, yi}, &err_sq);
-        err_sum += err_sq;
-        ++active_cnt;
+        uint16_t sym_bits = qam_decode(nb, {yr, yi}, measure_err ? &err_sq : nullptr);
+        if (measure_err) {
+            err_sum += err_sq;
+            ++active_cnt;
+        }
+        // Decision-directed phase error weighted by tone index k (for SCO slope dphi/tone).
+        if (cfg_.rx_414k && (sf_sym_rx_ & 0x03u) == 0) {
+            ComplexF ref = qam_encode(nb, sym_bits);
+            float fk = static_cast<float>(k);
+            dd_im_acc += fk * (yi * ref.re - yr * ref.im);
+            dd_re_acc += fk * fk * (yr * ref.re + yi * ref.im);
+        }
+        bit_acc |= static_cast<uint32_t>(sym_bits) << bit_cnt;
+        bit_cnt += nb;
+        while (bit_cnt >= 8) {
+            if (byte_pos < total_bytes) cw[byte_pos++] = static_cast<uint8_t>(bit_acc & 0xFFu);
+            bit_acc >>= 8;
+            bit_cnt -= 8;
+        }
+    }
 
-        for (uint8_t b = 0; b < nb; ++b) {
-            size_t idx = bit_pos++;
-            if (idx / 8 < total_bytes && ((sym_bits >> b) & 1u)) {
-                cw[idx / 8] |= static_cast<uint8_t>(1u << (idx % 8));
-            }
+    // Apply small-angle SCO phase rotation to feq_showtime_[k] every 4th symbol (~1 ms)!
+    if (cfg_.rx_414k && (sf_sym_rx_ & 0x03u) == 0 && dd_re_acc > 1.0f) {
+        float dphi_per_tone = 0.65f * (dd_im_acc / dd_re_acc);
+        if (dphi_per_tone > 0.02f) dphi_per_tone = 0.02f;
+        else if (dphi_per_tone < -0.02f) dphi_per_tone = -0.02f;
+        for (size_t k = r_first; k <= r_last; ++k) {
+            if (k == r_pilot || bits_rx_[k] < kMinToneBits) continue;
+            float ang = -dphi_per_tone * static_cast<float>(k);
+            float fr = feq_showtime_[k].re;
+            float fi = feq_showtime_[k].im;
+            auto h = h_est_[k];
+            h_est_[k] = {h.re + ang*h.im, h.im - ang*h.re};
+            feq_showtime_[k].re = fr - ang * fi;
+            feq_showtime_[k].im = fi + ang * fr;
         }
     }
 
@@ -1159,7 +1439,8 @@ G992Telemetry G992Modem::telemetry() const {
 
     if (state_ == InitState::Offline) t.link_state = LinkState::Idle;
     else if (state_ == InitState::G994_Handshake) t.link_state = LinkState::Dialing;
-    else if (state_ == InitState::Showtime) t.link_state = LinkState::Showtime;
+    else if (state_ == InitState::Showtime && atm_rx_delin_.state() == AtmCellDelineator::State::Sync)
+        t.link_state = LinkState::Showtime;
     else t.link_state = LinkState::Training;
 
     // Effective payload bitrate: 4000 data symbols/sec * payload bytes/symbol * 8 bits/byte.
@@ -1172,13 +1453,15 @@ G992Telemetry G992Modem::telemetry() const {
                            ? static_cast<uint32_t>((rx_bytes_per_sym_ - rx_r) * 8u * 4000u)
                            : 0u;
 
+    if (in_g994_phase() || state_ == InitState::Offline) return t;
     for (size_t k = 0; k < kDsNumTones; ++k) {
         t.bits_tx[k] = bits_tx_[k];
         t.bits_rx[k] = bits_rx_[k];
         if (bits_tx_[k] >= kMinToneBits) ++t.tx_active_tones;
         if (bits_rx_[k] >= kMinToneBits) ++t.rx_active_tones;
         if (bits_rx_[k] > t.max_mod_bits) t.max_mod_bits = bits_rx_[k];
-        int q2 = static_cast<int>(std::lround(snr_db_tone_[k] * 4.0f));
+        if (snr_db_tone_[k] == 0) continue;
+        int q2 = static_cast<int>(snr_db_tone_[k] * 4.0f + 0.5f);
         if (q2 < 0) q2 = 0; else if (q2 > 255) q2 = 255;
         t.snr_per_tone_q2[k] = static_cast<uint8_t>(q2);
     }

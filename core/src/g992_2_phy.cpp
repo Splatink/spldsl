@@ -17,6 +17,8 @@ struct FftTwiddles {
     float sin_n256[128] = {};
     int16_t cos_q15[128] = {};
     int16_t sin_q15[128] = {};
+    int16_t cos96_q15[96] = {};
+    int16_t sin96_q15[96] = {};
     bool inited = false;
 
     void init() {
@@ -27,6 +29,11 @@ struct FftTwiddles {
             sin_n256[k] = std::sin(ang);
             cos_q15[k] = static_cast<int16_t>(std::lround(cos_n256[k] * 32767.0f));
             sin_q15[k] = static_cast<int16_t>(std::lround(sin_n256[k] * 32767.0f));
+        }
+        for (size_t k = 0; k < 96; ++k) {
+            float ang = kTwoPi * static_cast<float>(k) / 96.0f;
+            cos96_q15[k] = static_cast<int16_t>(std::lround(std::cos(ang) * 32767.0f));
+            sin96_q15[k] = static_cast<int16_t>(std::lround(std::sin(ang) * 32767.0f));
         }
         inited = true;
     }
@@ -58,8 +65,8 @@ void SPLDSL_RAM_FUNC(complex_fft32_q15)(int32_t re[32], int32_t im[32], bool inv
                 int32_t wi = sign * g_twiddles.sin_q15[idx];
                 int32_t ur = re[i + j], ui = im[i + j];
                 int32_t xr = re[i + j + half], xi = im[i + j + half];
-                int32_t vr = (xr * wr - xi * wi) >> 15;
-                int32_t vi = (xr * wi + xi * wr) >> 15;
+                int32_t vr = (int64_t(xr) * wr - int64_t(xi) * wi) >> 15;
+                int32_t vi = (int64_t(xr) * wi + int64_t(xi) * wr) >> 15;
                 re[i + j]        = ur + vr;
                 im[i + j]        = ui + vi;
                 re[i + j + half] = ur - vr;
@@ -77,6 +84,7 @@ void SPLDSL_RAM_FUNC(complex_fft32_q15)(int32_t re[32], int32_t im[32], bool inv
 #endif
 
 // In-place radix-2 Cooley-Tukey complex FFT/IFFT for power-of-2 sizes (N = 32 or 128), zero trig calls!
+// Unrolls stage 1 (len=2, W=1) and stage 2 (len=4, W=1, +/-j) for zero multiplies on the first 2 stages!
 void SPLDSL_RAM_FUNC(complex_fft)(ComplexF* x, size_t n, bool inverse) {
     if (!g_twiddles.inited) g_twiddles.init();
 
@@ -85,34 +93,68 @@ void SPLDSL_RAM_FUNC(complex_fft)(ComplexF* x, size_t n, bool inverse) {
         size_t bit = n >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;
         j ^= bit;
-        if (i < j) std::swap(x[i], x[j]);
-    }
-
-    const float sign = inverse ? 1.0f : -1.0f;
-    for (size_t len = 2; len <= n; len <<= 1) {
-        size_t half = len >> 1;
-        size_t step = 256 / len; // Stride into 256-entry table (len <= 128)
-        for (size_t i = 0; i < n; i += len) {
-            for (size_t j = 0; j < half; ++j) {
-                size_t idx = j * step;
-                float w_re = g_twiddles.cos_n256[idx];
-                float w_im = sign * g_twiddles.sin_n256[idx];
-                ComplexF u = x[i + j];
-                ComplexF v = {
-                    x[i + j + half].re * w_re - x[i + j + half].im * w_im,
-                    x[i + j + half].re * w_im + x[i + j + half].im * w_re
-                };
-                x[i + j]        = {u.re + v.re, u.im + v.im};
-                x[i + j + half] = {u.re - v.re, u.im - v.im};
-            }
+        if (i < j) {
+            ComplexF tmp = x[i];
+            x[i] = x[j];
+            x[j] = tmp;
         }
     }
 
+    // Stage 1 (len = 2): W = 1 (pure add/sub, zero multiplies!)
+    for (size_t i = 0; i < n; i += 2) {
+        float ur = x[i].re, ui = x[i].im;
+        float vr = x[i + 1].re, vi = x[i + 1].im;
+        x[i].re = ur + vr; x[i].im = ui + vi;
+        x[i + 1].re = ur - vr; x[i + 1].im = ui - vi;
+    }
+
+    // Stage 2 (len = 4): W0 = 1, W1 = +j (inverse) or -j (forward) (zero multiplies!)
     if (inverse) {
-        float inv_n = 1.0f / static_cast<float>(n);
-        for (size_t i = 0; i < n; ++i) {
-            x[i].re *= inv_n;
-            x[i].im *= inv_n;
+        for (size_t i = 0; i < n; i += 4) {
+            float u0r = x[i].re,     u0i = x[i].im;
+            float v0r = x[i + 2].re, v0i = x[i + 2].im;
+            x[i].re     = u0r + v0r; x[i].im     = u0i + v0i;
+            x[i + 2].re = u0r - v0r; x[i + 2].im = u0i - v0i;
+
+            float u1r = x[i + 1].re, u1i = x[i + 1].im;
+            float v1r = -x[i + 3].im, v1i = x[i + 3].re; // * (+j)
+            x[i + 1].re = u1r + v1r; x[i + 1].im = u1i + v1i;
+            x[i + 3].re = u1r - v1r; x[i + 3].im = u1i - v1i;
+        }
+    } else {
+        for (size_t i = 0; i < n; i += 4) {
+            float u0r = x[i].re,     u0i = x[i].im;
+            float v0r = x[i + 2].re, v0i = x[i + 2].im;
+            x[i].re     = u0r + v0r; x[i].im     = u0i + v0i;
+            x[i + 2].re = u0r - v0r; x[i + 2].im = u0i - v0i;
+
+            float u1r = x[i + 1].re, u1i = x[i + 1].im;
+            float v1r = x[i + 3].im, v1i = -x[i + 3].re; // * (-j)
+            x[i + 1].re = u1r + v1r; x[i + 1].im = u1i + v1i;
+            x[i + 3].re = u1r - v1r; x[i + 3].im = u1i - v1i;
+        }
+    }
+
+    // Stages 3..log2(n)
+    const float* cos_t = g_twiddles.cos_n256;
+    const float* sin_t = g_twiddles.sin_n256;
+    for (size_t len = 8; len <= n; len <<= 1) {
+        size_t half = len >> 1;
+        size_t step = 256 / len;
+        for (size_t j = 0; j < half; ++j) {
+            size_t idx = j * step;
+            float w_re = cos_t[idx];
+            float w_im = inverse ? sin_t[idx] : -sin_t[idx];
+            for (size_t i = j; i < n; i += len) {
+                float ur = x[i].re, ui = x[i].im;
+                float xr = x[i + half].re, xi = x[i + half].im;
+                float vr = xr * w_re - xi * w_im;
+                float vi = xr * w_im + xi * w_re;
+                x[i].re        = ur + vr;
+                x[i].im        = ui + vi;
+                x[i + half].re = ur - vr;
+                x[i + half].im = ui - vi;
+            }
         }
     }
 }
@@ -150,9 +192,11 @@ static __attribute__((always_inline)) inline void real_ifft_impl(const ComplexF 
 
     complex_fft(c, M, true);
 
+    // Fuse 1/M inverse scaling with output Q15 scaling in a single pass!
+    const float fused_scale = scale * (1.0f / static_cast<float>(M));
     for (size_t i = 0; i < M; ++i) {
-        int32_t v0 = static_cast<int32_t>(c[i].re * scale);
-        int32_t v1 = static_cast<int32_t>(c[i].im * scale);
+        int32_t v0 = static_cast<int32_t>(c[i].re * fused_scale);
+        int32_t v1 = static_cast<int32_t>(c[i].im * fused_scale);
         if (v0 > 32767) v0 = 32767; else if (v0 < -32767) v0 = -32767;
         if (v1 > 32767) v1 = 32767; else if (v1 < -32767) v1 = -32767;
         out_time[2 * i]     = static_cast<int16_t>(v0);
@@ -233,10 +277,11 @@ struct Gf256Tables {
     }
 };
 
-Gf256Tables& gf() {
-    static Gf256Tables t;
-    t.init();
-    return t;
+static Gf256Tables SPLDSL_RAM_DATA("gf256_tbl") g_gf_tables;
+
+static inline Gf256Tables& gf() {
+    if (!g_gf_tables.inited) g_gf_tables.init();
+    return g_gf_tables;
 }
 
 // Gray-coded 1D PAM levels for rectangular QAM (2, 4, 6, 8 bits).
@@ -247,12 +292,12 @@ int pam_encode(int bits_per_axis, uint16_t v) {
     return 2 * static_cast<int>(g) - (m - 1);
 }
 
-uint16_t pam_decode(int bits_per_axis, float x) {
+static inline uint16_t pam_decode(int bits_per_axis, float x) {
     int m = 1 << bits_per_axis;
-    int idx = static_cast<int>(std::lround((x + static_cast<float>(m - 1)) * 0.5f));
+    float f = (x + static_cast<float>(m - 1)) * 0.5f;
+    int idx = static_cast<int>(f >= 0.0f ? (f + 0.5f) : (f - 0.5f));
     if (idx < 0) idx = 0;
     if (idx >= m) idx = m - 1;
-    // Inverse Gray code.
     uint16_t g = static_cast<uint16_t>(idx);
     uint16_t b = g;
     for (int s = 1; s < bits_per_axis; ++s) b ^= (g >> s);
@@ -277,10 +322,10 @@ void SPLDSL_RAM_FUNC(real_ifft_64)(const ComplexF tones[kUsNumTones], int16_t ou
     int32_t cr[32], ci[32];
     // Scale tones by 0.25 before 32-pt Q15 IFFT so intermediate butterflies never overflow int32_t!
     const float qscale = scale * 0.25f;
-    int32_t tr[32], ti[32];
+    int32_t tr[32] = {}, ti[32] = {};
     for (size_t k = 0; k < 32; ++k) {
-        tr[k] = static_cast<int32_t>(tones[k].re * qscale);
-        ti[k] = static_cast<int32_t>(tones[k].im * qscale);
+        if (tones[k].re != 0.0f) tr[k] = static_cast<int32_t>(tones[k].re * qscale);
+        if (tones[k].im != 0.0f) ti[k] = static_cast<int32_t>(tones[k].im * qscale);
     }
     cr[0] = (tr[0] + ti[0]) >> 1;
     ci[0] = (tr[0] - ti[0]) >> 1;
@@ -298,8 +343,8 @@ void SPLDSL_RAM_FUNC(real_ifft_64)(const ComplexF tones[kUsNumTones], int16_t ou
     }
     complex_fft32_q15(cr, ci, true);
     for (size_t i = 0; i < 32; ++i) {
-        int32_t v0 = cr[i] << 2;
-        int32_t v1 = ci[i] << 2;
+        int32_t v0 = cr[i] * 4;
+        int32_t v1 = ci[i] * 4;
         if (v0 > 32767) v0 = 32767; else if (v0 < -32767) v0 = -32767;
         if (v1 > 32767) v1 = 32767; else if (v1 < -32767) v1 = -32767;
         out_time[2 * i]     = static_cast<int16_t>(v0);
@@ -319,8 +364,8 @@ void SPLDSL_RAM_FUNC(real_fft_64)(const int16_t in_time[kUsFftN], ComplexF tones
         ci[i] = in_time[2 * i + 1] >> 3;
     }
     complex_fft32_q15(cr, ci, false);
-    tones[0].re = static_cast<float>((cr[0] + ci[0]) << 3);
-    tones[0].im = static_cast<float>((cr[0] - ci[0]) << 3);
+    tones[0].re = static_cast<float>((cr[0] + ci[0]) * 8);
+    tones[0].im = static_cast<float>((cr[0] - ci[0]) * 8);
     for (size_t k = 1; k < 32; ++k) {
         int32_t zr = cr[k], zi = ci[k];
         int32_t xr = cr[32 - k], xi = -ci[32 - k];
@@ -330,12 +375,117 @@ void SPLDSL_RAM_FUNC(real_fft_64)(const int16_t in_time[kUsFftN], ComplexF tones
         int32_t oi = -(zr - xr) >> 1;
         int32_t wr =  g_twiddles.cos_q15[k * 4];
         int32_t wi = -g_twiddles.sin_q15[k * 4];
-        int32_t tr = (wr * or_ - wi * oi) >> 15;
-        int32_t ti = (wr * oi + wi * or_) >> 15;
-        tones[k].re = static_cast<float>((er + tr) << 3);
-        tones[k].im = static_cast<float>((ei + ti) << 3);
+        int32_t tr = (int64_t(wr) * or_ - int64_t(wi) * oi) >> 15;
+        int32_t ti = (int64_t(wr) * oi + int64_t(wi) * or_) >> 15;
+        tones[k].re = static_cast<float>((er + tr) * 8);
+        tones[k].im = static_cast<float>((ei + ti) * 8);
     }
 #endif
+}
+
+void SPLDSL_RAM_FUNC(complex_fft16_q15)(int32_t re[16], int32_t im[16]) {
+    static constexpr uint8_t kBitRev16[16] = {
+        0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15
+    };
+    for (size_t i = 0; i < 16; ++i) {
+        size_t j = kBitRev16[i];
+        if (i < j) {
+            int32_t tr = re[i]; re[i] = re[j]; re[j] = tr;
+            int32_t ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+    for (size_t i = 0; i < 16; i += 2) {
+        int32_t ur = re[i], ui = im[i], vr = re[i + 1], vi = im[i + 1];
+        re[i] = ur + vr; im[i] = ui + vi;
+        re[i + 1] = ur - vr; im[i + 1] = ui - vi;
+    }
+    for (size_t i = 0; i < 16; i += 4) {
+        int32_t u0r = re[i], u0i = im[i], v0r = re[i + 2], v0i = im[i + 2];
+        re[i] = u0r + v0r; im[i] = u0i + v0i;
+        re[i + 2] = u0r - v0r; im[i + 2] = u0i - v0i;
+        int32_t u1r = re[i + 1], u1i = im[i + 1];
+        int32_t v1r = im[i + 3], v1i = -re[i + 3];
+        re[i + 1] = u1r + v1r; im[i + 1] = u1i + v1i;
+        re[i + 3] = u1r - v1r; im[i + 3] = u1i - v1i;
+    }
+    for (size_t len = 8; len <= 16; len <<= 1) {
+        size_t half = len >> 1;
+        size_t step = 96 / len;
+        for (size_t j = 0; j < half; ++j) {
+            int32_t wr = g_twiddles.cos96_q15[j * step];
+            int32_t wi = -g_twiddles.sin96_q15[j * step];
+            for (size_t i = j; i < 16; i += len) {
+                int32_t ur = re[i], ui = im[i];
+                int32_t xr = re[i + half], xi = im[i + half];
+                int32_t vr = (xr * wr - xi * wi) >> 15;
+                int32_t vi = (xr * wi + xi * wr) >> 15;
+                re[i] = ur + vr; im[i] = ui + vi;
+                re[i + half] = ur - vr; im[i + half] = ui - vi;
+            }
+        }
+    }
+}
+
+void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones]) {
+    if (!g_twiddles.inited) g_twiddles.init();
+    int32_t ar[16], ai[16], br[16], bi[16], cr[16], ci[16];
+    for (size_t m = 0; m < 16; ++m) {
+        size_t i0 = 6 * m;
+        ar[m] = in_time[i0 + 0] >> 3; ai[m] = in_time[i0 + 1] >> 3;
+        br[m] = in_time[i0 + 2] >> 3; bi[m] = in_time[i0 + 3] >> 3;
+        cr[m] = in_time[i0 + 4] >> 3; ci[m] = in_time[i0 + 5] >> 3;
+    }
+    complex_fft16_q15(ar, ai);
+    complex_fft16_q15(br, bi);
+    complex_fft16_q15(cr, ci);
+
+    // Allow for gain from each unscaled FFT stage. A packed input
+    // has magnitude <= sqrt(2)*4096. Use Q14 after the 16-point FFT,
+    // Q13 for differences, and Q12 after the radix-3 combination.
+    constexpr int32_t kSqrt3HalfQ13 = 7094;
+    int32_t zr[48], zi[48];
+    for (size_t k = 0; k < 16; ++k) {
+        int32_t w1r = g_twiddles.cos96_q15[2 * k] >> 1;
+        int32_t w1i = -g_twiddles.sin96_q15[2 * k] >> 1;
+        int32_t w2r = g_twiddles.cos96_q15[4 * k] >> 1;
+        int32_t w2i = -g_twiddles.sin96_q15[4 * k] >> 1;
+
+        int32_t t1r = (br[k] * w1r - bi[k] * w1i) >> 14;
+        int32_t t1i = (br[k] * w1i + bi[k] * w1r) >> 14;
+        int32_t t2r = (cr[k] * w2r - ci[k] * w2i) >> 14;
+        int32_t t2i = (cr[k] * w2i + ci[k] * w2r) >> 14;
+
+        int32_t sr = t1r + t2r, si = t1i + t2i;
+        int32_t dr = t1r - t2r, di = t1i - t2i;
+
+        int32_t half_sr = sr >> 1, half_si = si >> 1;
+        int32_t jr = (di * kSqrt3HalfQ13) >> 13;
+        int32_t ji = -(dr * kSqrt3HalfQ13) >> 13;
+
+        zr[k]      = ar[k] + sr;
+        zi[k]      = ai[k] + si;
+        zr[k + 16] = ar[k] - half_sr + jr;
+        zi[k + 16] = ai[k] - half_si + ji;
+        zr[k + 32] = ar[k] - half_sr - jr;
+        zi[k + 32] = ai[k] - half_si - ji;
+    }
+
+    tones[0].re = static_cast<float>((zr[0] + zi[0]) * 8);
+    tones[0].im = static_cast<float>((zr[0] - zi[0]) * 8);
+    for (size_t k = 1; k < 48; ++k) {
+        int32_t xr = zr[k],      xi = zi[k];
+        int32_t yr = zr[48 - k], yi = -zi[48 - k];
+        int32_t er = (xr + yr) >> 1;
+        int32_t ei = (xi + yi) >> 1;
+        int32_t or_ = (xi - yi) >> 1;
+        int32_t oi = -(xr - yr) >> 1;
+        int32_t wr =  g_twiddles.cos96_q15[k] >> 3;
+        int32_t wi = -g_twiddles.sin96_q15[k] >> 3;
+        int32_t tr = (wr * or_ - wi * oi) >> 12;
+        int32_t ti = (wr * oi + wi * or_) >> 12;
+        tones[k].re = static_cast<float>((er + tr) * 8);
+        tones[k].im = static_cast<float>((ei + ti) * 8);
+    }
 }
 
 uint8_t SPLDSL_RAM_FUNC(InitPrbs9::next_bit)() {

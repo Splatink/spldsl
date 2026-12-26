@@ -30,6 +30,16 @@ constexpr size_t kUsFirstTone  = 7;    // 30.1875 kHz (above POTS voice band)
 constexpr size_t kUsLastTone   = 31;   // 133.6875 kHz
 constexpr size_t kUsPilotTone  = 16;   // 69.0000 kHz (upstream pilot/reference)
 
+// The Pico pair uses a guard band to reduce local leakage and interpolation images.
+constexpr size_t kRx414UsLastTone = 17;
+constexpr size_t kRx414DsFirstTone = 37;
+constexpr uint32_t kRx414SampleRateHz = 414000;
+constexpr size_t   kRx414FftN         = 96;
+constexpr size_t   kRx414Cp           = 6;
+constexpr size_t   kRx414SymLen       = kRx414FftN + kRx414Cp; // 102 samples = 246.3768 us exact!
+constexpr size_t   kRx414NumTones     = kRx414FftN / 2;        // 48 bins (0..47)
+constexpr size_t   kRx414DsLastTone   = 47;                    // 202.6875 kHz
+
 // Superframe structure (17.000 ms exact)
 constexpr size_t kSuperframeDataSyms  = 68;
 constexpr size_t kSuperframeTotalSyms = 69; // 68 data + 1 sync symbol
@@ -54,6 +64,7 @@ void real_fft_256(const int16_t in_time[kDsFftN], ComplexF tones[kDsNumTones]);
 
 void real_ifft_64(const ComplexF tones[kUsNumTones], int16_t out_time[kUsFftN], float scale = 1.0f);
 void real_fft_64(const int16_t in_time[kUsFftN], ComplexF tones[kUsNumTones]);
+void real_fft_96(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones]);
 
 // ======================== ITU-T G.992.2 PRBS & Scramblers ========================
 // 9-bit initialization PRBS: d_n = d_{n-4} XOR d_{n-9}, initialized to all 1s (period 511).
@@ -168,10 +179,7 @@ private:
 };
 
 // ======================== Time-Domain Echo Canceller (TDEC) ========================
-// Because PIO1 TX and ADC0 RX share the exact same 110.400 MHz PLL on the Pico,
-// the local TX echo at X+ (including all Nyquist-zone aliasing!) is a fixed LTI
-// response of the decimated local TX stream. An 8-tap real NLMS FIR canceller
-// converges in < 1 DMT symbol and cancels > 45 dB of local TX echo across all bands!
+// Eight-tap NLMS echo canceller for the legacy receiver simulations.
 class TimeEchoCanceller {
 public:
     static constexpr size_t kTaps = 8;
