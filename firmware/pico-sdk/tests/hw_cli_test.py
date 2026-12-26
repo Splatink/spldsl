@@ -2,7 +2,7 @@
 
 Requires pyserial. Close any open serial terminals on the boards before running.
 Verifies Showtime lock on both boards, `show interfaces brief`, `show dsl tones brief`,
-`test line`, `test tones`, `ping 4`, bidirectional ARQ `send`/`show messages`,
+`test line`, `test tones`, `test dsl ping 4`, bidirectional ARQ `send`/`show messages`,
 and Pico-to-Pico wire bandwidth test (`test bandwidth start` / `show bandwidth`).
 """
 import glob
@@ -25,9 +25,9 @@ def run_cmd(ser: serial.Serial, cmd: str, wait: float = 0.35) -> str:
 
 
 def discover_boards():
-    ports = sorted(glob.glob("/dev/ttyACM*"))
+    ports = sorted(glob.glob("/dev/serial/by-id/*SPLDSL*"))
     if len(ports) < 2:
-        raise RuntimeError(f"Expected 2 /dev/ttyACM* boards, found {ports}")
+        raise RuntimeError(f"Expected 2 SPLDSL USB boards, found {ports}")
     nodes = {}
     for p in ports:
         s = serial.Serial(p, 115200, timeout=0.2)
@@ -46,10 +46,42 @@ def discover_boards():
     return nodes["A"], nodes["B"]
 
 
+def check_console(ser):
+    def check(cmd, expected):
+        out = run_cmd(ser, cmd, 0.1)
+        if expected != "Invalid input":
+            assert "Invalid input" not in out and "Incomplete command" not in out, out
+        assert expected in out, f"{cmd!r} expected {expected!r}, got {out!r}"
+        return out
+
+    check("sh priv", "level is 1")
+    check("conf t", "Invalid input")
+    check("en", "#")
+    check("sh priv", "level is 15")
+    check("term len 3", "#")
+    check("sh run", "--More--")
+    check("q", "#")
+    check("term len 0", "#")
+    check("sh run | i ^interface", "interface DSL0\r\ninterface Ethernet0")
+    check("sh run int e0", "interface Ethernet0")
+    check("ping 10.0.0.1", "Invalid input")
+    check("test dsl ping 1junk", "Invalid input")
+    check("conf t", "(config)#")
+    check("hostname ?\x15", "WORD")
+    check("int d0\r\n!\r\nint e0\r\ndo sh ip int br", "Ethernet0")
+    check("end", "#")
+    check("copy run start\r\n\x03", "Destination filename")
+    check("disable", ">")
+    check("en", "#")
+    print(f"{ser.port}: EXEC, help, paging, filters, config navigation and cancel passed", flush=True)
+
+
 def main():
     (dev_a, ser_a), (dev_b, ser_b) = discover_boards()
     print(f"Found Pico A (Master): {dev_a}, Pico B (Slave): {dev_b}", flush=True)
     try:
+        check_console(ser_a)
+        check_console(ser_b)
         # Wait for Showtime on both boards
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
@@ -68,8 +100,13 @@ def main():
         assert "loaded=" in tones_a, f"Unexpected tones output: {tones_a}"
         print(tones_a.strip(), flush=True)
 
+        for cmd in ("test line", "test tones"):
+            result = run_cmd(ser_a, cmd)
+            assert re.search(r"Result: (PASS|WARN)", result), result
+            print(result.strip(), flush=True)
+
         # Ping 4 from A -> B
-        ping_out = run_cmd(ser_a, "ping 4", 1.8)
+        ping_out = run_cmd(ser_a, "test dsl ping 4", 1.8)
         assert "Success rate is 100 percent (4/4)" in ping_out, f"Ping failed:\n{ping_out}"
         print(ping_out.strip(), flush=True)
 
@@ -79,6 +116,11 @@ def main():
         msg_b = run_cmd(ser_b, "sh mes br", 0.3)
         assert tag in msg_b, f"ARQ message '{tag}' not received on Pico B:\n{msg_b}"
         print(f"ARQ message '{tag}' delivered A -> B", flush=True)
+
+        reply = f"reply-{tag}"
+        run_cmd(ser_b, f"send {reply}", 0.5)
+        assert reply in run_cmd(ser_a, "sh mes br"), "Return ARQ message missing"
+        print(f"ARQ message '{reply}' delivered B -> A", flush=True)
 
         # Wire bandwidth test (6 s TX + 6 s RX)
         bw_start = run_cmd(ser_a, "test band start", 0.3)

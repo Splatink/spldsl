@@ -69,6 +69,115 @@ StatsSnapshot make_showtime_stats() {
     return s;
 }
 
+void test_ios_workflows() {
+    Harness h;
+    SerialConsole c("R", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
+    uint64_t t = 1000000;
+    c.on_stats_update(make_showtime_stats(), PhyCounters{}, t);
+    auto run = [&](const char* input) {
+        h.clear_out();
+        feed_str(c, input, t);
+        return h.out;
+    };
+    auto expect = [&](const char* input, const char* text) {
+        const auto output = run(input);
+        if (output.find(text) == std::string::npos) {
+            std::fprintf(stderr, "Expected [%s] in [%s]\n", text, output.c_str());
+            assert(false);
+        }
+    };
+    expect("\r\nsh priv\r", "level is 1\r\nR>");
+    for (auto cmd : {"conf t\r", "sh run\r", "monitor\r", "test line\r", "wr mem\r", "do enable\r"}) {
+        expect(cmd, "Invalid input");
+        assert(c.cli_mode() == SerialConsole::CliMode::User);
+    }
+    expect("\032en\rsh priv\r", "level is 15\r\nR#");
+    expect("sh i\r", "Ambiguous command");
+    expect("sh ip int\r", "Incomplete command");
+    expect("sh ip int br extra\r", "               ^\r\n% Invalid input");
+    expect("ping 10.0.0.1\r", "Invalid input");
+    expect("test dsl ping 10.0.0.1\r", "Invalid input");
+    expect("test dsl ping 2 more\r", "Invalid input");
+    expect("send ?\025", "LINE");
+    expect("test band s\r", "Ambiguous command");
+    assert(h.tx_packets.empty());
+
+    expect("term len 3\rsh run\r", "--More--");
+    expect("\r", "--More--");
+    expect(" ", "--More--");
+    expect("q", "R#");
+    expect("term len 0\rsh run | i ^interface\r", "interface DSL0\r\ninterface Ethernet0\r\nR#");
+    assert(run("sh run | ex ^interface\r").find("interface DSL0") == std::string::npos);
+    expect("sh run | b ^interface Ethernet0\r", "\r\ninterface Ethernet0\r\n ip address");
+    expect("sh run int e0\r", "interface Ethernet0");
+    assert(h.out.find("interface DSL0") == std::string::npos);
+    expect("sh history\r", "sh run int e0");
+    expect("sh term\r", "Length: 0 lines");
+    expect("conf\r", "[terminal]?");
+    expect("\rhostname ?", "WORD");
+    assert(h.out.find("<cr>") == std::string::npos);
+    expect("Edge ?","<cr>");
+    expect("\r", "Edge(config)#");
+    expect("int dsl 1\r", "Invalid input");
+    expect("int d0\r", "Edge(config-if)#");
+    for (auto cmd : {"shutdown extra\r", "dsl target-snr-margin 6junk\r",
+                     "dsl tone-range 2 28 extra\r", "dsl stats-interval 999999999999\r",
+                     "no dsl tone 3junk\r", "do conf t\r"}) {
+        expect(cmd, "Invalid input");
+    }
+    assert(c.dsl_config().admin_up && h.tx_packets.empty());
+    expect("dsl target-snr-margin 5\rno dsl tone 29\r!\rint e0\rshut\r", "Edge(config-if)#");
+    assert(c.dsl_config().admin_up && !c.net_config().admin_up);
+    expect("ip addr 192.168.10.2//24\r", "Invalid input");
+    expect("ip addr 192.168.10.2/24\rdo sh ip int br\r", "192.168.10.2");
+    expect("ip default-gateway 192.168.10.1\r", "Edge(config)#");
+    expect("end\rsh run\r", "end\r\nEdge#");
+    const auto body = h.out.substr(h.out.find("!\r\n"));
+    const auto config = body.substr(0, body.find("end\r\n")+5);
+    run("conf t\rno hostname\rint d0\rdefault\rno dsl tone 4\rint e0\rdefault\rno ip default-gateway\r");
+    assert(run(config.c_str()).find('%') == std::string::npos);
+    assert(c.cli_mode() == SerialConsole::CliMode::Exec);
+    assert(run("sh run\r").find(config) != std::string::npos);
+
+    bool reboot = false;
+    c.set_reboot_handler([](void* u) { *static_cast<bool*>(u) = true; }, &reboot);
+    const std::string too_long = "reload" + std::string(100, ' ');
+    expect((too_long+"\r").c_str(), "Command discarded");
+    expect("reload extra\r", "Invalid input");
+    expect("reload\r\n", "Save? [yes/no]");
+    expect("yes\r", "not available");
+    expect("reload\rn\r", "[confirm]");
+    expect("\003", "Edge#");
+    assert(!reboot);
+    expect("disable\r", "Edge>");
+    expect("en\rreload\r", "Save?");
+    c.on_usb_disconnected();
+    expect("\r\n", "Edge>");
+    assert(!reboot);
+    bool can_save = false;
+    ConfigStoreOps ops{};
+    ops.user = &can_save;
+    ops.save = [](const PersistedConfig& cfg, void* u) {
+        return cfg.is_valid() && *static_cast<bool*>(u);
+    };
+    c.set_config_store(ops);
+    expect("en\rreload\ryes\r", "Error writing");
+    assert(!reboot && h.out.find("[confirm]") == std::string::npos);
+    can_save = true;
+    expect("reload\ry\r", "[OK]");
+    assert(!reboot && h.out.find("[confirm]") != std::string::npos);
+    expect("\003reload\r", "[confirm]");
+    assert(h.out.find("Save?") == std::string::npos);
+    expect("\r", "Reloading");
+    assert(reboot);
+
+    SerialConsole blocked("R", NodeRole::Master, Harness::on_out, nullptr, &h);
+    h.clear_out();
+    feed_str(blocked, "\ren\rconf t\rint d0\rshutdown\r", t);
+    assert(blocked.dsl_config().admin_up && h.out.find("Change discarded") != std::string::npos);
+    std::printf("  [PASS] IOS privileges, grammar, paging, filters, config replay and dialogs\n");
+}
+
 void test_console_session_lifecycle() {
     Harness h;
     SerialConsole console("SPLDSL-PICO-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
@@ -85,11 +194,11 @@ void test_console_session_lifecycle() {
     console.on_stats_update(snap, phy, t);
     assert(h.out.empty());
 
-    // Pressing Enter starts the Cisco IOS CLI session directly at '#'
+    // Pressing Enter starts the Cisco IOS CLI session at '>'
     h.clear_out();
     console.on_rx_byte('\r', t += 10000);
     assert(console.session_active());
-    assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
+    assert(h.out.find("SPLDSL-PICO-A>") != std::string::npos);
 
     // `exit` closes session cleanly; pressing Enter reconnects
     h.clear_out();
@@ -100,14 +209,14 @@ void test_console_session_lifecycle() {
     h.clear_out();
     console.on_rx_byte('\r', t += 10000);
     assert(console.session_active());
-    assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
+    assert(h.out.find("SPLDSL-PICO-A>") != std::string::npos);
 
     // USB disconnect closes session and resets mode
-    feed_str(console, "conf t\r", t);
+    feed_str(console, "en\rconf t\r", t);
     assert(console.cli_mode() == SerialConsole::CliMode::Config);
     console.tick(t += 10000, false);
     assert(!console.session_active());
-    assert(console.cli_mode() == SerialConsole::CliMode::Exec);
+    assert(console.cli_mode() == SerialConsole::CliMode::User);
 
     std::printf("  [PASS] Console session lifecycle & USB disconnect reset\n");
 }
@@ -120,9 +229,10 @@ void test_cisco_cli() {
     PhyCounters phy;
     console.on_stats_update(snap, phy, t);
 
-    // Pressing Enter enters CLI directly at '#'
+    // Enter privileged EXEC for configuration and diagnostics
     h.clear_out();
     console.on_rx_byte('\r', t += 1000);
+    feed_str(console, "enable\rterminal length 0\r", t);
     assert(console.session_active());
     assert(console.cli_mode() == SerialConsole::CliMode::Exec);
     assert(h.out.find("SPLDSL-PICO-A#") != std::string::npos);
@@ -132,7 +242,7 @@ void test_cisco_cli() {
     console.on_rx_byte('?', t += 1000);
     assert(h.out.find("configure") != std::string::npos);
     assert(h.out.find("show") != std::string::npos);
-    assert(h.out.find("ping") != std::string::npos);
+    assert(h.out.find("ping") == std::string::npos);
     assert(h.out.find("exit") != std::string::npos);
     assert(h.out.find("speedtest") == std::string::npos);
     assert(h.out.find("slip") == std::string::npos);
@@ -141,7 +251,7 @@ void test_cisco_cli() {
     // `show interfaces` full, `brief`, and `counters`
     h.clear_out();
     feed_str(console, "sh int dsl 0\r", t);
-    assert(h.out.find("dsl 0 is up, line protocol is Showtime") != std::string::npos);
+    assert(h.out.find("DSL0 is up, line protocol is up (Showtime") != std::string::npos);
     assert(h.out.find("Line profile:") != std::string::npos);
     assert(h.out.find("Est. attenuation") != std::string::npos);
     assert(h.out.find("Est. line length : ~508 m") != std::string::npos);
@@ -150,18 +260,18 @@ void test_cisco_cli() {
     h.clear_out();
     feed_str(console, "sh int br\r", t);
     assert(h.out.find("Interface  Role    Status") != std::string::npos);
-    assert(h.out.find("dsl 0") != std::string::npos);
+    assert(h.out.find("DSL0") != std::string::npos);
     assert(h.out.find("412.0k") != std::string::npos);
 
     h.clear_out();
     feed_str(console, "sh int dsl 0 counters\r", t);
-    assert(h.out.find("dsl 0 MAC / PHY Counters:") != std::string::npos);
+    assert(h.out.find("DSL0 MAC / PHY Counters:") != std::string::npos);
 
     phy.adc_overs = 7;
     phy.tx_stalls = 2;
     phy.fail_stages[5] = 3;
     console.on_stats_update(snap, phy, t += 1000);
-    feed_str(console, "clear counters\r", t);
+    feed_str(console, "clear counters\r\r", t);
     ++phy.adc_overs;
     console.on_stats_update(snap, phy, t += 1000);
     h.clear_out();
@@ -169,7 +279,7 @@ void test_cisco_cli() {
     assert(h.out.find("ADC overflows  : 1") != std::string::npos);
     assert(h.out.find("TX DMA stalls  : 0") != std::string::npos);
     assert(h.out.find("truncated=0") != std::string::npos);
-    feed_str(console, "clear counters\r", t);
+    feed_str(console, "clear counters\r\r", t);
 
     // `show dsl tones` full & `brief`, `spectrum brief`, `version brief`
     h.clear_out();
@@ -316,6 +426,7 @@ void test_cli_diagnostics_and_monitor() {
 
     // Enter CLI
     console.on_rx_byte('\r', t += 1000);
+    feed_str(console, "enable\rterminal length 0\r", t);
     assert(console.session_active());
 
     // `test ?` lists deduplicated subcommands (no ping under test)
@@ -369,10 +480,10 @@ void test_cli_diagnostics_and_monitor() {
     assert(h.out.find("DMT Tone Qualification Test") != std::string::npos);
     assert(h.out.find("Result: PASS") != std::string::npos);
 
-    // Top-level `ping 2` -> Cisco IOS blocking mode with inline `!!` and pacing
+    // `test dsl ping 2` -> Cisco IOS blocking mode with inline `!!` and pacing
     h.clear_out();
     h.clear_tx();
-    feed_str(console, "ping 2\r", t);
+    feed_str(console, "test dsl ping 2\r", t);
     assert(console.ping_running());
     assert(h.out.find("Type escape sequence to abort.") != std::string::npos);
     assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Text));
@@ -412,7 +523,7 @@ void test_cli_diagnostics_and_monitor() {
     feed_str(console, "monitor\r", t);
     assert(console.monitor_view() == SerialConsole::MonitorView::Interface);
     assert(h.out.find("SPLDSL Live Monitor [interface]") != std::string::npos);
-    assert(h.out.find("dsl 0 is up") != std::string::npos);
+    assert(h.out.find("DSL0 is up") != std::string::npos);
 
     // Switch to tones (2), scope (3), spectrum (4), counters (5)
     h.clear_out();
@@ -483,6 +594,7 @@ void test_slave_profile_honesty_and_flash_persistence() {
     slave.on_stats_update(snap, phy, t);
 
     slave.on_rx_byte('\r', t += 1000);
+    feed_str(slave, "enable\rterminal length 0\r", t);
     hs.clear_out();
     feed_str(slave, "sh int dsl 0\r", t);
     assert(hs.out.find("Line profile (from Master): phy=dmt margin=4dB max-mod=QPSK") != std::string::npos);
@@ -519,6 +631,7 @@ void test_slave_profile_honesty_and_flash_persistence() {
     master.set_config_store(ConfigStoreOps{MockStore::load, MockStore::save, MockStore::erase, &store});
     master.on_stats_update(snap, phy, t);
     master.on_rx_byte('\r', t += 1000);
+    feed_str(master, "enable\rterminal length 0\r", t);
 
     hm.clear_out();
     feed_str(master, "sh start\r", t);
@@ -535,7 +648,7 @@ void test_slave_profile_honesty_and_flash_persistence() {
     // `dsl phy auto` must be rejected (auto-picking removed).
     hm.clear_out();
     feed_str(master, "dsl phy auto\r", t);
-    assert(hm.out.find("Invalid PHY mode") != std::string::npos);
+    assert(hm.out.find("Invalid input") != std::string::npos);
     assert(master.dsl_config().phy_mode == PhyMode::Dmt);
 
     feed_str(master, "dsl phy css\r", t);
@@ -579,6 +692,7 @@ void test_slave_profile_honesty_and_flash_persistence() {
     Harness hs_phy;
     SerialConsole slave_phy("SPLDSL-PICO-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs_phy);
     slave_phy.on_rx_byte('\r', t += 1000);
+    feed_str(slave_phy, "enable\rterminal length 0\r", t);
     feed_str(slave_phy, "conf t\r", t);
     feed_str(slave_phy, "int dsl 0\r", t);
     hs_phy.clear_out();
@@ -638,7 +752,11 @@ void test_slave_profile_honesty_and_flash_persistence() {
 
     // Erase startup-config
     hm.clear_out();
-    feed_str(master, "erase start\r", t);
+    feed_str(master, "erase start\r\n", t);
+    assert(store.present && hm.out.find("[confirm]") != std::string::npos);
+    feed_str(master, "n\rerase start\r", t);
+    assert(store.present);
+    feed_str(master, "\r", t);
     assert(hm.out.find("[OK]") != std::string::npos);
     assert(!store.present);
 
@@ -650,9 +768,11 @@ void test_slave_profile_honesty_and_flash_persistence() {
     bool rebooted_flag = false;
     master.set_reboot_handler([](void* u) { *static_cast<bool*>(u) = true; }, &rebooted_flag);
     hm.clear_out();
-    feed_str(master, "reboot\r", t);
+    feed_str(master, "reload\r\n", t);
+    assert(!rebooted_flag && hm.out.find("[confirm]") != std::string::npos);
+    feed_str(master, "\r", t);
     assert(rebooted_flag);
-    assert(hm.out.find("Rebooting system...") != std::string::npos);
+    assert(hm.out.find("Reloading...") != std::string::npos);
 
     std::printf("  [PASS] Slave profile honesty, flash startup-config & reboot\n");
 }
@@ -721,6 +841,7 @@ void test_eu_greece_audio_and_dialer() {
 
     // 2. `audio` command does not exist; Master rejects `dial`
     master.on_rx_byte('\r', t += 1000);
+    feed_str(master, "enable\rterminal length 0\r", t);
     hm.clear_out();
     feed_str(master, "audio\r", t);
     assert(hm.out.find("Invalid input") != std::string::npos);
@@ -734,10 +855,11 @@ void test_eu_greece_audio_and_dialer() {
     // 3. Slave `dial` rejects fake arguments and phones Master with real ARQ `/dial`
     slave.on_stats_update(snap, phy, t);
     slave.on_rx_byte('\r', t += 1000);
+    feed_str(slave, "enable\rterminal length 0\r", t);
     hs.clear_out();
     hs.clear_tx();
     feed_str(slave, "dial 210\r", t);
-    assert(hs.out.find("takes no arguments") != std::string::npos);
+    assert(hs.out.find("Invalid input") != std::string::npos);
     assert(hs.tx_packets.empty());
 
     hs.clear_out();
@@ -826,6 +948,7 @@ void test_ip_config_and_usb_net_cli() {
     phy.dhcp_lease_active = true;
     master.on_stats_update(snap, phy, t);
     master.on_rx_byte('\r', t += 1000);
+    feed_str(master, "enable\rterminal length 0\r", t);
 
     hm.clear_out();
     feed_str(master, "conf t\r", t);
@@ -858,7 +981,7 @@ void test_ip_config_and_usb_net_cli() {
     // Non-IOS `ip gateway` / `ip dhcp` rejected in interface mode
     hm.clear_out();
     feed_str(master, "ip gateway 192.168.50.1\r", t);
-    assert(hm.out.find("Usage: ip address") != std::string::npos);
+    assert(hm.out.find("Invalid input") != std::string::npos);
 
     // Authentic global config: `ip default-gateway` and `[no] service dhcp`
     feed_str(master, "exit\r", t);
@@ -901,7 +1024,7 @@ void test_ip_config_and_usb_net_cli() {
     hm.clear_out();
     feed_str(master, "show interfaces Ethernet0\r", t);
     assert(hm.out.find("Ethernet0 is up, line protocol is up") != std::string::npos);
-    assert(hm.out.find("dsl 0 is") == std::string::npos);
+    assert(hm.out.find("DSL0 is") == std::string::npos);
     assert(hm.out.find("0253.50aa.bbcc") != std::string::npos);
     assert(hm.out.find("192.168.50.10/24") != std::string::npos);
     assert(hm.out.find("34 packets input, 5600 bytes") != std::string::npos);
@@ -909,7 +1032,7 @@ void test_ip_config_and_usb_net_cli() {
 
     hm.clear_out();
     feed_str(master, "show interfaces DSL0\r", t);
-    assert(hm.out.find("dsl 0 is") != std::string::npos);
+    assert(hm.out.find("DSL0 is") != std::string::npos);
     assert(hm.out.find("Ethernet0 is") == std::string::npos);
 
     // `copy running-config startup-config` persists cleanly
@@ -923,7 +1046,9 @@ void test_ip_config_and_usb_net_cli() {
     };
     master.set_config_store(ops);
     hm.clear_out();
-    feed_str(master, "copy running-config startup-config\r", t);
+    feed_str(master, "copy running-config startup-config\r\n", t);
+    assert(!copied && hm.out.find("Destination filename") != std::string::npos);
+    feed_str(master, "\r", t);
     assert(copied && hm.out.find("[OK]") != std::string::npos);
 
     // PersistedConfig round-trip includes IPv4, mask, gateway & DHCP flag
@@ -945,6 +1070,7 @@ void test_ip_config_and_usb_net_cli() {
 int main() {
     std::printf("Running test_serial_console...\n");
     test_console_session_lifecycle();
+    test_ios_workflows();
     test_cisco_cli();
     test_cli_diagnostics_and_monitor();
     test_slave_profile_honesty_and_flash_persistence();

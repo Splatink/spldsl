@@ -17,23 +17,31 @@ struct CmdHelp {
     const char* desc;
 };
 
+constexpr CmdHelp kUserCmds[] = {
+    {"logout", "Exit from the EXEC"},
+    {"enable", "Turn on privileged commands"},
+    {"exit", "Exit from the EXEC"},
+    {"help", "Description of the interactive help system"},
+    {"show", "Show running system information"},
+    {"terminal", "Set terminal line parameters"},
+};
+
 constexpr CmdHelp kExecCmds[] = {
+    {"logout", "Exit from the EXEC"},
+    {"disable", "Turn off privileged commands"},
     {"clear",     "Reset counters, logs, messages, or retrain dsl 0"},
     {"configure", "Enter global configuration mode (configure terminal)"},
     {"copy",      "Copy running-config to startup-config"},
-    {"dial",      "Phone the Master over dsl 0 with OTE ring (Slave only)"},
+    {"dial",      "Ring the Master buzzer over DSL0 (Slave only)"},
     {"erase",     "Erase saved startup-config from flash"},
     {"exit",      "Close the current console session"},
     {"help",      "Description of the interactive help system"},
     {"monitor",   "Live real-time ANSI monitor (interface|tones|scope|spectrum|counters)"},
-    {"no",        "Negate a command (no terminal monitor)"},
-    {"ping",      "Send ARQ echo probes over dsl 0 (ping [1-20])"},
-    {"reboot",    "Reboot the Pico hardware"},
     {"reload",    "Halt and perform a cold restart"},
     {"send",      "Send an ARQ text message over dsl 0"},
     {"show",      "Show running system and DSL interface information"},
-    {"terminal",  "Set terminal line parameters (terminal [no] monitor)"},
-    {"test",      "Run wire diagnostic tests (bandwidth|line|retrain|tones)"},
+    {"terminal",  "Set terminal line parameters"},
+    {"test",      "Run wire diagnostic tests"},
     {"write",     "Save running-config to flash (write memory)"},
 };
 
@@ -79,6 +87,10 @@ constexpr CmdHelp kConfigNoCmds[] = {
 };
 
 constexpr CmdHelp kConfigIfCmds[] = {
+    {"interface", "Select another interface"},
+    {"hostname", "Set system network name"},
+    {"service", "Modify use of network based services"},
+    {"ip", "Global IP configuration"},
     {"default",  "Restore all dsl 0 line settings to defaults"},
     {"do",       "Run an EXEC command from interface configuration mode"},
     {"dsl",      "Configure ADSL/DMT line parameters (role, margin, mod, sra, tones...)"},
@@ -89,11 +101,17 @@ constexpr CmdHelp kConfigIfCmds[] = {
 };
 
 constexpr CmdHelp kConfigIfNoCmds[] = {
+    {"hostname", "Restore default system network name"},
+    {"service", "Disable a network service"},
+    {"ip", "Global IP configuration"},
     {"dsl",      "Negate a DSL parameter (no dsl sra | no dsl tone <2-29>)"},
     {"shutdown", "Administratively bring up interface dsl 0"},
 };
 
 constexpr CmdHelp kConfigIfEthCmds[] = {
+    {"interface", "Select another interface"},
+    {"hostname", "Set system network name"},
+    {"service", "Modify use of network based services"},
     {"default",  "Restore Ethernet0 settings to defaults"},
     {"do",       "Run an EXEC command from interface configuration mode"},
     {"end",      "Exit configuration mode to EXEC"},
@@ -104,12 +122,15 @@ constexpr CmdHelp kConfigIfEthCmds[] = {
 };
 
 constexpr CmdHelp kConfigIfEthNoCmds[] = {
+    {"hostname", "Restore default system network name"},
+    {"service", "Disable a network service"},
     {"ip",       "Negate an IP setting (no ip address)"},
     {"shutdown", "Administratively bring up interface Ethernet0"},
 };
 
 constexpr CmdHelp kIpSubCmds[] = {
-    {"address", "Set the IP address of Ethernet0 (<ip> <mask> or <ip>/<prefix>)"},
+    {"default-gateway", "DHCP default gateway (global configuration)"},
+    {"address", "Set the USB host IP address on Ethernet0 (<ip> <mask> or <ip>/<prefix>)"},
 };
 
 constexpr CmdHelp kConfigIfNoDslCmds[] = {
@@ -136,6 +157,8 @@ constexpr CmdHelp kPhyOptCmds[] = {
 };
 
 constexpr CmdHelp kShowSubCmds[] = {
+    {"history", "Display the session command history"},
+    {"terminal", "Display terminal settings"},
     {"bandwidth",      "Show Pico-to-Pico wire bandwidth test status"},
     {"dsl",            "Show DMT physical layer (tones|scope|spectrum)"},
     {"interfaces",     "Show interface status, brief summary, or counters"},
@@ -144,6 +167,7 @@ constexpr CmdHelp kShowSubCmds[] = {
     {"messages",       "Show ARQ text message history (brief)"},
     {"running-config", "Show current operating configuration (brief)"},
     {"startup-config", "Show saved flash configuration (brief)"},
+    {"privilege",      "Show current privilege level"},
     {"version",        "Show firmware and Mini-ADSL PHY information (brief)"},
 };
 
@@ -196,6 +220,7 @@ constexpr CmdHelp kClearSubCmds[] = {
 
 constexpr CmdHelp kTestSubCmds[] = {
     {"bandwidth", "Start or stop 12 s bidirectional wire bandwidth test"},
+    {"dsl",       "Test the copper peer over DSL0"},
     {"line",      "Run differential copper-line electrical & SNR qualification check"},
     {"retrain",   "Trigger and time a full DMT channel-sounding retrain to Showtime"},
     {"tones",     "Qualify per-tone SNR margin and active DMT carrier loading"},
@@ -215,6 +240,7 @@ constexpr CmdHelp kMonitorSubCmds[] = {
 };
 
 constexpr CmdHelp kTerminalSubCmds[] = {
+    {"length", "Set number of lines on a screen"},
     {"monitor", "Enable console async notifications"},
     {"no",      "Disable console async notifications (terminal no monitor)"},
 };
@@ -224,8 +250,8 @@ constexpr CmdHelp kConfigureSubCmds[] = {
 };
 
 constexpr CmdHelp kInterfaceSubCmds[] = {
-    {"DSL0",      "Select interface DSL0 (copper wireline modem)"},
-    {"Ethernet0", "Select interface Ethernet0 (USB CDC-NCM adapter)"},
+    {"dsl",      "Select interface DSL0 (copper wireline modem)"},
+    {"ethernet", "Select interface Ethernet0 (USB CDC-NCM adapter)"},
 };
 
 bool iequals(const char* a, const char* b) {
@@ -251,36 +277,6 @@ bool iprefix(const char* prefix, const char* full) {
         ++full;
     }
     return true;
-}
-
-// Returns >=0 for unique/exact match index, -1 for no match, -2 for ambiguous.
-int match_cmd(const char* tok, const CmdHelp* list, size_t count) {
-    if (!tok || !tok[0]) return -1;
-    int match_idx = -1;
-    int matches = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (iequals(tok, list[i].name)) return static_cast<int>(i);
-        if (iprefix(tok, list[i].name)) {
-            match_idx = static_cast<int>(i);
-            ++matches;
-        }
-    }
-    if (matches == 1) return match_idx;
-    if (matches > 1) return -2;
-    return -1;
-}
-
-size_t tokenize(char* buf, const char* toks[], size_t max_toks) {
-    size_t n = 0;
-    char* p = buf;
-    while (*p && n < max_toks) {
-        while (*p == ' ' || *p == '\t') ++p;
-        if (!*p) break;
-        toks[n++] = p;
-        while (*p && *p != ' ' && *p != '\t') ++p;
-        if (*p) *p++ = '\0';
-    }
-    return n;
 }
 
 size_t count_enabled_data_tones(uint32_t mask) {
@@ -406,6 +402,7 @@ void format_est_line_length(char* out, size_t n, float atten_db, bool valid) {
 
 void SerialConsole::cli_print_prompt() {
     switch (cli_mode_) {
+        case CliMode::User:        write_fmt("%s>", hostname_); break;
         case CliMode::Exec:        write_fmt("%s#", hostname_); break;
         case CliMode::Config:      write_fmt("%s(config)#", hostname_); break;
         case CliMode::ConfigIf:    write_fmt("%s(config-if)#", hostname_); break;
@@ -425,6 +422,7 @@ void SerialConsole::cli_redraw_line() {
 }
 
 void SerialConsole::cli_async_notify(const char* fmt, ...) {
+    if (dialog_ != Dialog::None || output_pos_ < output_len_) return;
     char buf[192];
     va_list ap;
     va_start(ap, fmt);
@@ -446,6 +444,10 @@ void SerialConsole::cli_push_history(const char* line) {
 }
 
 void SerialConsole::handle_cli_byte(uint8_t b, uint64_t now_us) {
+    if (b == 0x1B && (dialog_ != Dialog::None || output_pos_ < output_len_)) {
+        handle_cli_key(b, now_us);
+        return;
+    }
     int key = decode_escape_byte(b);
     if (key < 0) return;
     handle_cli_key(key, now_us);
@@ -454,6 +456,16 @@ void SerialConsole::handle_cli_byte(uint8_t b, uint64_t now_us) {
 void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
     if (monitor_view_ != MonitorView::None) {
         cli_handle_monitor_key(key, now_us);
+        return;
+    }
+
+    if (output_pos_ < output_len_) {
+        const bool quit = key == 'q' || key == 'Q' || key == 3 || key == 0x1B;
+        if (!quit && key != ' ' && key != '\r' && key != '\n') return;
+        write_str("\r\x1b[K");
+        if (quit) output_pos_ = output_len_;
+        else cli_page(key == ' ' && terminal_length_ > 1 ? terminal_length_ - 1 : 1);
+        if (output_pos_ == output_len_) cli_print_prompt();
         return;
     }
 
@@ -476,15 +488,16 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == '?') {
-        bool in_send = iprefix("send ", cli_line_);
+    if (dialog_ == Dialog::None && key == '?') {
+        // Once the message starts, preserve literal question marks in the payload.
+        const bool in_send = cli_mode_ == CliMode::Exec && cli_cursor_ > 5 && iprefix("send ", cli_line_);
         if (!in_send) {
             cli_handle_question(now_us);
             return;
         }
     }
 
-    if (key == '\t') {
+    if (dialog_ == Dialog::None && key == '\t') {
         cli_handle_tab();
         return;
     }
@@ -504,26 +517,55 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         size_t slen = std::strlen(s);
         while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t')) s[--slen] = '\0';
 
-        if (slen > 0) {
+        if (overflow_) {
+            overflow_ = false;
+            dialog_ = Dialog::None;
+            write_str("% Input line too long. Command discarded.\r\n");
+        } else if (dialog_ != Dialog::None) {
+            cli_answer(s, now_us);
+        } else if (slen > 0) {
             cli_push_history(s);
-            cli_execute_line(s, now_us);
+            cli_execute_line(s, now_us, s - line_copy);
         }
-        if (session_active_ && monitor_view_ == MonitorView::None && !ping_active_ && !dial_active_) {
+        if (dialog_ == Dialog::None && output_pos_ == output_len_ && session_active_ && monitor_view_ == MonitorView::None && !ping_active_ && !dial_active_) {
             cli_print_prompt();
         }
         return;
     }
 
-    if (key == 0x03) { // Ctrl-C
-        write_str("^C\r\n");
-        if (ping_active_) {
-            cli_finish_ping(now_us, true);
+    if (key == 3 || key == 0x1A || key == 0x1B || key == 0x15) overflow_ = false;
+    if (dialog_ != Dialog::None) {
+        if (key == 3 || key == 0x1A || key == 0x1B) {
+            dialog_ = Dialog::None;
+            cli_cursor_ = cli_len_ = 0;
+            cli_line_[0] = 0;
+            write_str("^C\r\n");
+            cli_print_prompt();
+        } else if (key == 8 || key == 127) {
+            if (cli_len_) {
+                cli_line_[--cli_len_] = 0;
+                cli_cursor_ = cli_len_;
+                write_str("\b \b");
+            }
+        } else if (key >= 32 && key <= 126) {
+            if (cli_len_ == kMaxCliLine) overflow_ = true;
+            else {
+                cli_line_[cli_len_++] = static_cast<char>(key);
+                cli_line_[cli_len_] = 0;
+                cli_cursor_ = cli_len_;
+                write_fmt("%c", key);
+            }
         }
-        if (retrain_test_active_) {
+        return;
+    }
+    if (key == 0x03) { // Ctrl-C
+        if (cli_mode_ != CliMode::User) cli_mode_ = CliMode::Exec;
+        write_str("^C\r\n");
+        if (cli_mode_ != CliMode::User && retrain_test_active_) {
             retrain_test_active_ = false;
             write_str("Retrain test aborted.\r\n");
         }
-        if (st_running_) {
+        if (cli_mode_ != CliMode::User && st_running_) {
             action_speedtest(false, now_us);
             write_str("Stopping active bandwidth test...\r\n");
         }
@@ -537,7 +579,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
 
     if (key == 0x1A) { // Ctrl-Z: exit config mode to EXEC
         write_str("^Z\r\n");
-        if (cli_mode_ != CliMode::Exec) {
+        if (cli_mode_ != CliMode::Exec && cli_mode_ != CliMode::User) {
             cli_mode_ = CliMode::Exec;
             add_log(now_us, "Configured from console");
         }
@@ -549,6 +591,16 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
+    if (key == 0x0b) { // Ctrl-K
+        cli_len_ = cli_cursor_;
+        cli_line_[cli_len_] = 0;
+        cli_redraw_line();
+        return;
+    }
+    if (key == 0x12) { // Ctrl-R
+        cli_redraw_line();
+        return;
+    }
     if (key == 0x0C) { // Ctrl-L
         write_str("\x1b[2J\x1b[H");
         cli_redraw_line();
@@ -590,7 +642,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == kKeyLeft) {
+    if (key == kKeyLeft || key == 2) {
         if (cli_cursor_ > 0) {
             --cli_cursor_;
             write_str("\x1b[D");
@@ -598,7 +650,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == kKeyRight) {
+    if (key == kKeyRight || key == 6) {
         if (cli_cursor_ < cli_len_) {
             ++cli_cursor_;
             write_str("\x1b[C");
@@ -606,7 +658,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == kKeyUp) {
+    if (key == kKeyUp || key == 16) {
         if (cli_hist_count_ == 0) return;
         if (cli_hist_pos_ + 1 < static_cast<int>(cli_hist_count_)) {
             ++cli_hist_pos_;
@@ -619,7 +671,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == kKeyDown) {
+    if (key == kKeyDown || key == 14) {
         if (cli_hist_pos_ < 0) return;
         --cli_hist_pos_;
         if (cli_hist_pos_ < 0) {
@@ -646,7 +698,7 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key == kKeyDelete) {
+    if (key == kKeyDelete || key == 4) {
         if (cli_cursor_ < cli_len_) {
             std::memmove(cli_line_ + cli_cursor_, cli_line_ + cli_cursor_ + 1, cli_len_ - cli_cursor_);
             --cli_len_;
@@ -655,7 +707,8 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
         return;
     }
 
-    if (key >= 0x20 && key <= 0x7E && cli_len_ < kMaxCliLine) {
+    if (key >= 0x20 && key <= 0x7E) {
+        if (cli_len_ == kMaxCliLine) { overflow_ = true; return; }
         if (cli_cursor_ == cli_len_) {
             cli_line_[cli_len_++] = static_cast<char>(key);
             cli_line_[cli_len_] = '\0';
@@ -673,261 +726,391 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
 
 namespace {
 
-template <size_t N>
-void set_list(const CmdHelp (&arr)[N], const CmdHelp*& out_list, size_t& out_count) {
-    out_list = arr;
-    out_count = N;
+using Mode = SerialConsole::CliMode;
+constexpr CmdHelp kUserShow[] = {
+    {"history", "Display the session command history"},
+    {"terminal", "Display terminal settings"},
+    {"interfaces", "Interface status and configuration"},
+    {"ip", "IP information"},
+    {"dsl", "DSL physical layer"},
+    {"bandwidth", "Show wire test status"},
+    {"privilege", "Show current privilege level"},
+    {"version", "System hardware and software status"},
+};
+constexpr CmdHelp kDo[] = {
+    {"show", "Show running system information"},
+    {"write", "Save running configuration"},
+    {"copy", "Save running configuration to flash"},
+    {"clear", "Reset counters, logs, messages, or retrain DSL0"},
+    {"test", "Run wire diagnostics"},
+    {"terminal", "Set terminal line parameters"},
+};
+constexpr CmdHelp kRunning[] = {
+    {"brief", "Suppress default settings"},
+    {"interface", "Show interface configuration"},
+};
+constexpr CmdHelp kLength[] = {{"<0-255>", "Number of lines, 0 disables paging"}};
+constexpr CmdHelp kMonitor[] = {{"monitor", "Disable terminal notifications"}};
+constexpr CmdHelp kProbe[] = {{"ping", "Send ARQ probes to the DSL peer"}};
+constexpr CmdHelp kCount[] = {{"<1-20>", "Repeat count (default 5)"}};
+constexpr CmdHelp kHost[] = {{"WORD", "This system's network name (1-24 characters)"}};
+constexpr CmdHelp kAddress[] = {{"A.B.C.D", "IPv4 address"}};
+constexpr CmdHelp kMask[] = {{"A.B.C.D", "IP subnet mask"}};
+constexpr CmdHelp kNumber[] = {{"0", "Interface number"}};
+constexpr CmdHelp kRole[] = {{"master", "Master node"}, {"slave", "Slave node"}};
+constexpr CmdHelp kMod[] = {{"bpsk", "1 bit"}, {"qpsk", "2 bits"}, {"16qam", "4 bits"}, {"64qam", "6 bits"}};
+constexpr CmdHelp kTone[] = {{"<2-29>", "DMT data tone"}};
+constexpr CmdHelp kEnableTone[] = {{"all", "Enable all data tones"}, {"<2-29>", "DMT data tone"}};
+constexpr CmdHelp kMargin[] = {{"<0-12>", "Target margin in dB"}};
+constexpr CmdHelp kTimeout[] = {{"<50-500>", "TDD timeout in milliseconds"}};
+constexpr CmdHelp kInterval[] = {{"<100-2000>", "Statistics interval in milliseconds"}};
+constexpr CmdHelp kScope[] = {{"16", "16 samples"}, {"32", "32 samples"}, {"64", "64 samples"}};
+constexpr CmdHelp kMessage[] = {{"LINE", "Peer text (1-64 bytes)"}};
+constexpr CmdHelp kFilters[] = {{"begin", "Begin with the first matching line"},
+    {"exclude", "Exclude matching lines"}, {"include", "Include matching lines"}};
+constexpr CmdHelp kPattern[] = {{"LINE", "Case-sensitive text, optional ^ and $ anchors"}};
+
+struct Choices {
+    const CmdHelp* items = nullptr;
+    size_t count = 0;
+    bool complete = true;
+    bool pipe = false;
+    bool interfaces = false;
+
+    Choices() = default;
+    template<size_t N>
+    Choices(const CmdHelp (&list)[N], bool done = false)
+        : items(list), count(N), complete(done) {}
+};
+
+bool numeric(const char* s, int low, int high) {
+    if (!*s) return false;
+    int value = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9') return false;
+        value = value * 10 + (*s - '0');
+        if (value > high) return false;
+    }
+    return value >= low;
 }
 
-void resolve_cli_completions(SerialConsole::CliMode mode, const char* const* toks, size_t n,
-                             bool trailing_space, const CmdHelp*& list, size_t& count,
-                             const char*& prefix) {
-    list = nullptr;
-    count = 0;
-    prefix = "";
+bool argument(const char* name) {
+    return *name == '<' || std::strcmp(name, "WORD") == 0 ||
+           std::strcmp(name, "A.B.C.D") == 0 || std::strcmp(name, "LINE") == 0;
+}
 
-    const size_t pos = trailing_space ? n : (n > 0 ? n - 1 : 0);
-    if (!trailing_space && n > 0) prefix = toks[n - 1];
+bool parse_cidr(const char* word, uint32_t& ip, uint32_t& mask) {
+    const char* slash = std::strchr(word, '/');
+    if (!slash) return false;
+    char address[16] = {};
+    const size_t len = slash - word;
+    if (len >= sizeof(address)) return false;
+    std::memcpy(address, word, len);
+    return parse_ipv4(address, ip) && numeric(slash+1, 1, 30) && parse_cidr_prefix(slash+1, mask);
+}
 
-    // Support `do <exec-cmd>` completion in Config / ConfigIf / ConfigIfEth modes
-    if ((mode == SerialConsole::CliMode::Config ||
-         mode == SerialConsole::CliMode::ConfigIf ||
-         mode == SerialConsole::CliMode::ConfigIfEth) &&
-        pos >= 1 && iprefix(toks[0], "do")) {
-        resolve_cli_completions(SerialConsole::CliMode::Exec, toks + 1, n - 1, trailing_space, list, count, prefix);
-        return;
+bool valid_argument(const CmdHelp* list, const char* word) {
+    if (list == kHost) {
+        const size_t n = std::strlen(word);
+        if (!n || n > 24 || !std::isalpha(static_cast<unsigned char>(*word)) || word[n-1] == '-') return false;
+        for (; *word; ++word)
+            if (!std::isalnum(static_cast<unsigned char>(*word)) && *word != '-') return false;
+        return true;
     }
+    if (list == kAddress || list == kMask) {
+        uint32_t ip;
+        return parse_ipv4(word, ip);
+    }
+    if (list == kLength) return numeric(word, 0, 255);
+    if (list == kCount) return numeric(word, 1, 20);
+    if (list == kMargin) return numeric(word, 0, 12);
+    if (list == kTimeout) return numeric(word, 50, 500);
+    if (list == kInterval) return numeric(word, 100, 2000);
+    if (list == kTone || list == kEnableTone) return numeric(word, 2, 29);
+    return false;
+}
 
-    if (pos == 0) {
-        switch (mode) {
-            case SerialConsole::CliMode::Exec:        set_list(kExecCmds, list, count); break;
-            case SerialConsole::CliMode::Config:      set_list(kConfigCmds, list, count); break;
-            case SerialConsole::CliMode::ConfigIf:    set_list(kConfigIfCmds, list, count); break;
-            case SerialConsole::CliMode::ConfigIfEth: set_list(kConfigIfEthCmds, list, count); break;
+// Return legal continuations for a prefix of already resolved words. Execution,
+// contextual help and Tab all walk this grammar before invoking a handler.
+Choices show_choices(const char* const* t, size_t n, bool user) {
+    if (!n) return user ? Choices(kUserShow) : Choices(kShowSubCmds);
+    const char* cmd = t[0];
+    if (iequals(cmd, "running-config")) {
+        if (n == 1) return {kRunning, true};
+        if (n == 2 && iequals(t[1], "interface")) {
+            Choices c(kInterfaceSubCmds);
+            c.interfaces = true;
+            return c;
         }
-        return;
+        if (n == 3 && (iequals(t[2], "dsl") || iequals(t[2], "ethernet"))) return kNumber;
+    } else if (iequals(cmd, "interfaces")) {
+        if (n == 1) {
+            Choices c(kShowIfSubCmds, true);
+            c.interfaces = true;
+            return c;
+        }
+        if (n == 2 && (iequals(t[1], "dsl") || iequals(t[1], "ethernet"))) return kNumber;
+        if ((n == 2 && (iequals(t[1], "DSL0") || iequals(t[1], "Ethernet0"))) ||
+            (n == 3 && iequals(t[2], "0"))) return {kShowIfDslOptCmds, true};
+    } else if (iequals(cmd, "ip")) {
+        if (n == 1) return kShowIpSubCmds;
+        if (n == 2) return iequals(t[1], "dhcp") ? Choices(kShowIpDhcpSubCmds) : Choices(kShowIpIfSubCmds);
+    } else if (iequals(cmd, "dsl")) {
+        if (n == 1) return kShowDslSubCmds;
+        if (n == 2) return iequals(t[1], "scope") ? Choices(kScope, true) : Choices(kBriefOptCmds, true);
+    } else if (n == 1) {
+        if (iequals(cmd, "logging")) return {kShowLogSubCmds, true};
+        if (iequals(cmd, "version") || iequals(cmd, "messages") || iequals(cmd, "startup-config"))
+            return {kBriefOptCmds, true};
     }
+    return {};
+}
 
-    if (mode == SerialConsole::CliMode::Exec) {
-        int m = match_cmd(toks[0], kExecCmds, sizeof(kExecCmds) / sizeof(kExecCmds[0]));
-        if (m < 0) return;
-        const char* cmd = kExecCmds[m].name;
+Choices exec_choices(const char* const* t, size_t n, Mode mode) {
+    if (!n) {
+        if (mode == Mode::User) return kUserCmds;
+        if (mode == Mode::Exec) return kExecCmds;
+        return kDo;
+    }
+    const char* cmd = t[0];
+    if (iequals(cmd, "show")) {
+        if (iequals(t[n-1], "|")) return kFilters;
+        if (n >= 2 && iequals(t[n-2], "|")) return kPattern;
+        Choices c = show_choices(t + 1, n - 1, mode == Mode::User);
+        c.pipe = c.complete;
+        return c;
+    }
+    if (n == 1) {
+        if (iequals(cmd, "terminal")) return kTerminalSubCmds;
+        if (iequals(cmd, "copy")) return kCopySubCmds;
+        if (iequals(cmd, "erase")) return kEraseSubCmds;
+        if (iequals(cmd, "clear")) return kClearSubCmds;
+        if (iequals(cmd, "configure")) return {kConfigureSubCmds, true};
+        if (iequals(cmd, "monitor")) return {kMonitorSubCmds, true};
+        if (iequals(cmd, "write")) return {kWriteSubCmds, true};
+        if (iequals(cmd, "test")) return kTestSubCmds;
+        if (iequals(cmd, "send")) return kMessage;
+    }
+    if (n == 2) {
+        if (iequals(cmd, "copy")) return kCopyDstCmds;
+        if (iequals(cmd, "terminal") && iequals(t[1], "length")) return kLength;
+        if (iequals(cmd, "terminal") && iequals(t[1], "no")) return kMonitor;
+        if (iequals(cmd, "test") && iequals(t[1], "bandwidth")) return {kTestBwSubCmds, true};
+        if (iequals(cmd, "test") && iequals(t[1], "dsl")) return kProbe;
+    }
+    if (n == 3 && iequals(cmd, "test") && iequals(t[1], "dsl")) return {kCount, true};
+    return {};
+}
 
-        if (std::strcmp(cmd, "show") == 0) {
-            if (pos == 1) {
-                set_list(kShowSubCmds, list, count);
-            } else {
-                int sm = match_cmd(toks[1], kShowSubCmds, sizeof(kShowSubCmds) / sizeof(kShowSubCmds[0]));
-                if (sm < 0) return;
-                const char* sub = kShowSubCmds[sm].name;
-                if (std::strcmp(sub, "interfaces") == 0) {
-                    if (pos == 2) {
-                        set_list(kShowIfSubCmds, list, count);
-                    } else if (pos == 4 && iprefix(toks[2], "dsl") && std::strcmp(toks[3], "0") == 0) {
-                        set_list(kShowIfDslOptCmds, list, count);
-                    }
-                } else if (std::strcmp(sub, "ip") == 0) {
-                    if (pos == 2) set_list(kShowIpSubCmds, list, count);
-                    else if (pos == 3 && iprefix(toks[2], "interface")) set_list(kShowIpIfSubCmds, list, count);
-                    else if (pos == 3 && iprefix(toks[2], "dhcp")) set_list(kShowIpDhcpSubCmds, list, count);
-                } else if (std::strcmp(sub, "dsl") == 0) {
-                    if (pos == 2) {
-                        set_list(kShowDslSubCmds, list, count);
-                    } else if (pos == 3 && (iprefix(toks[2], "tones") || iprefix(toks[2], "spectrum"))) {
-                        set_list(kBriefOptCmds, list, count);
-                    }
-                } else if (std::strcmp(sub, "logging") == 0 && pos == 2) {
-                    set_list(kShowLogSubCmds, list, count);
-                } else if ((std::strcmp(sub, "messages") == 0 ||
-                            std::strcmp(sub, "running-config") == 0 ||
-                            std::strcmp(sub, "startup-config") == 0 ||
-                            std::strcmp(sub, "version") == 0) && pos == 2) {
-                    set_list(kBriefOptCmds, list, count);
+Choices choices(Mode mode, const char* const* t, size_t n) {
+    if (mode == Mode::Exec || mode == Mode::User) return exec_choices(t, n, mode);
+    if (!n) {
+        if (mode == Mode::ConfigIf) return kConfigIfCmds;
+        if (mode == Mode::ConfigIfEth) return kConfigIfEthCmds;
+        return kConfigCmds;
+    }
+    if (iequals(t[0], "do")) return exec_choices(t + 1, n - 1, mode);
+    if (iequals(t[0], "interface")) {
+        if (n == 1) {
+            Choices c(kInterfaceSubCmds);
+            c.interfaces = true;
+            return c;
+        }
+        if (n == 2 && (iequals(t[1], "dsl") || iequals(t[1], "ethernet"))) return kNumber;
+        return {};
+    }
+    if (n == 1 && iequals(t[0], "hostname")) return kHost;
+    const bool neg = iequals(t[0], "no");
+    if (neg) {
+        if (n == 1) {
+            if (mode == Mode::ConfigIf) return kConfigIfNoCmds;
+            if (mode == Mode::ConfigIfEth) return kConfigIfEthNoCmds;
+            return kConfigNoCmds;
+        }
+        ++t;
+        --n;
+    }
+    if (n == 1 && iequals(t[0], "service")) return kGlobalServiceSubCmds;
+    if (iequals(t[0], "ip")) {
+        if (n == 1) return mode == Mode::ConfigIfEth ? Choices(kIpSubCmds) : Choices(kGlobalIpSubCmds);
+        if (!neg && n == 2) return kAddress;
+        if (!neg && n == 3 && iequals(t[1], "address") && !std::strchr(t[2], '/')) return kMask;
+    }
+    if (iequals(t[0], "dsl")) {
+        if (n == 1) return neg ? Choices(kConfigIfNoDslCmds) : Choices(kDslSubCmds);
+        if (n == 2) {
+            if (iequals(t[1], "role")) return kRole;
+            if (iequals(t[1], "phy")) return kPhyOptCmds;
+            if (iequals(t[1], "max-modulation")) return kMod;
+            if (iequals(t[1], "tone")) return neg ? Choices(kTone) : Choices(kEnableTone);
+            if (iequals(t[1], "target-snr-margin")) return kMargin;
+            if (iequals(t[1], "stats-interval")) return kInterval;
+            if (iequals(t[1], "tdd-timeout")) return kTimeout;
+        }
+        if (n < 4 && iequals(t[1], "tone-range")) return kTone;
+    }
+    return {};
+}
+
+struct Parsed {
+    const char* words[12] = {};
+    size_t size = 0;
+    Choices next;
+    const char* partial = "";
+    size_t offset = 0;
+    bool ambiguous = false;
+
+    bool parse(Mode mode, char* buf, bool help) {
+        char* p = buf;
+        for (;;) {
+            next = choices(mode, words, size);
+            while (*p == ' ' || *p == '\t') ++p;
+            offset = p - buf;
+            if (!*p) return true;
+            if (size == sizeof(words) / sizeof(words[0])) return false;
+            char* word = p;
+            if (next.items == kMessage || next.items == kPattern) {
+                if (next.items == kMessage && std::strlen(p) > kMaxTextPayload) return false;
+                words[size++] = p;
+                next = {};
+                return true;
+            }
+            while (*p && *p != ' ' && *p != '\t') ++p;
+            if (help && !*p) {
+                partial = word;
+                return true;
+            }
+            if (*p) *p++ = 0;
+            if (next.pipe && iequals(word, "|")) {
+                words[size++] = word;
+                continue;
+            }
+            if (next.interfaces) {
+                size_t used = 0;
+                const char* token = word;
+                int kind = parse_iface_name(&token, 1, used);
+                if (kind) {
+                    const bool full = word[std::strlen(word)-1] == '0';
+                    words[size++] = full ? (kind == 1 ? "DSL0" : "Ethernet0") : (kind == 1 ? "dsl" : "ethernet");
+                    continue;
                 }
             }
-        } else if (std::strcmp(cmd, "clear") == 0 && pos == 1) {
-            set_list(kClearSubCmds, list, count);
-        } else if (std::strcmp(cmd, "test") == 0) {
-            if (pos == 1) set_list(kTestSubCmds, list, count);
-            else if (pos == 2 && iprefix(toks[1], "bandwidth")) set_list(kTestBwSubCmds, list, count);
-        } else if (std::strcmp(cmd, "monitor") == 0 && pos == 1) {
-            set_list(kMonitorSubCmds, list, count);
-        } else if (std::strcmp(cmd, "configure") == 0 && pos == 1) {
-            set_list(kConfigureSubCmds, list, count);
-        } else if (std::strcmp(cmd, "terminal") == 0 && pos == 1) {
-            set_list(kTerminalSubCmds, list, count);
-        } else if (std::strcmp(cmd, "write") == 0 && pos == 1) {
-            set_list(kWriteSubCmds, list, count);
-        } else if (std::strcmp(cmd, "copy") == 0) {
-            if (pos == 1) set_list(kCopySubCmds, list, count);
-            else if (pos == 2 && iprefix(toks[1], "running-config")) set_list(kCopyDstCmds, list, count);
-        } else if (std::strcmp(cmd, "erase") == 0 && pos == 1) {
-            set_list(kEraseSubCmds, list, count);
+            if (next.items == kAddress && size >= 2 && iequals(words[size-1], "address") && std::strchr(word, '/')) {
+                uint32_t ip, mask;
+                if (!parse_cidr(word, ip, mask)) return false;
+                words[size++] = word;
+                continue;
+            }
+            int match = -1;
+            for (size_t i = 0; i < next.count; ++i) {
+                const char* name = next.items[i].name;
+                const bool arg = argument(name);
+                if (arg ? !valid_argument(next.items, word) : !iprefix(word, name)) continue;
+                if (next.items == kScope && !iequals(word, name)) continue;
+                if (!arg && iequals(word, name)) { match = i; break; }
+                if (match >= 0) { ambiguous = true; return false; }
+                match = i;
+            }
+            if (match < 0) return false;
+            const char* name = next.items[match].name;
+            words[size++] = argument(name) ? word : name;
         }
-        return;
     }
-
-    if (mode == SerialConsole::CliMode::Config) {
-        if (pos == 1 && iprefix(toks[0], "interface")) {
-            set_list(kInterfaceSubCmds, list, count);
-        } else if (pos == 1 && iprefix(toks[0], "ip")) {
-            set_list(kGlobalIpSubCmds, list, count);
-        } else if (pos == 1 && iprefix(toks[0], "service")) {
-            set_list(kGlobalServiceSubCmds, list, count);
-        } else if (pos == 1 && iprefix(toks[0], "no")) {
-            set_list(kConfigNoCmds, list, count);
-        } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "ip")) {
-            set_list(kGlobalIpSubCmds, list, count);
-        } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "service")) {
-            set_list(kGlobalServiceSubCmds, list, count);
-        }
-        return;
-    }
-
-    if (mode == SerialConsole::CliMode::ConfigIfEth) {
-        if (pos == 1 && iprefix(toks[0], "ip")) {
-            set_list(kIpSubCmds, list, count);
-        } else if (pos == 1 && iprefix(toks[0], "no")) {
-            set_list(kConfigIfEthNoCmds, list, count);
-        } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "ip")) {
-            set_list(kIpSubCmds, list, count);
-        }
-        return;
-    }
-
-    // ConfigIf (dsl 0)
-    if (pos == 1 && iprefix(toks[0], "dsl")) {
-        set_list(kDslSubCmds, list, count);
-    } else if (pos == 2 && iprefix(toks[0], "dsl") && iprefix(toks[1], "phy")) {
-        set_list(kPhyOptCmds, list, count);
-    } else if (pos == 1 && iprefix(toks[0], "no")) {
-        set_list(kConfigIfNoCmds, list, count);
-    } else if (pos == 2 && iprefix(toks[0], "no") && iprefix(toks[1], "dsl")) {
-        set_list(kConfigIfNoDslCmds, list, count);
-    }
-}
-
+};
 } // namespace
 
-void SerialConsole::cli_handle_question(uint64_t /*now_us*/) {
+void SerialConsole::cli_handle_question(uint64_t) {
     write_str("?\r\n");
-
     char copy[kMaxCliLine + 1];
-    std::memcpy(copy, cli_line_, cli_len_ + 1);
-    bool trailing_space = (cli_len_ > 0 && (cli_line_[cli_len_ - 1] == ' ' || cli_line_[cli_len_ - 1] == '\t'));
-    const char* toks[10];
-    size_t n = tokenize(copy, toks, 10);
-
-    const CmdHelp* list = nullptr;
-    size_t count = 0;
-    const char* prefix = "";
-    resolve_cli_completions(cli_mode_, toks, n, trailing_space, list, count, prefix);
-
-    if (list) {
-        bool any = false;
-        for (size_t i = 0; i < count; ++i) {
-            if (iprefix(prefix, list[i].name)) {
-                write_fmt("  %-18s %s\r\n", list[i].name, list[i].desc);
-                any = true;
-            }
+    std::memcpy(copy, cli_line_, cli_cursor_);
+    copy[cli_cursor_] = 0;
+    Parsed p;
+    bool any = false;
+    if (p.parse(cli_mode_, copy, true)) {
+        for (size_t i = 0; i < p.next.count; ++i) {
+            const auto& item = p.next.items[i];
+            if (!iprefix(p.partial, item.name)) continue;
+            if (*p.partial) write_fmt("  %s", item.name);
+            else write_fmt("  %-18s %s\r\n", item.name, item.desc);
+            any = true;
         }
-        if (!any) write_str("  % Unrecognized command\r\n");
-    } else {
-        write_str("  <cr>\r\n");
+        if (*p.partial && any) write_str("\r\n");
+        if (p.next.pipe && iprefix(p.partial, "|")) {
+            write_str("  |                   Output modifiers\r\n");
+            any = true;
+        }
+        if (p.next.complete && !*p.partial) {
+            write_str("  <cr>\r\n");
+            any = true;
+        }
     }
+    if (!any) write_str("% Unrecognized command\r\n");
     cli_redraw_line();
 }
 
 void SerialConsole::cli_handle_tab() {
     char copy[kMaxCliLine + 1];
-    std::memcpy(copy, cli_line_, cli_len_ + 1);
-    bool trailing_space = (cli_len_ > 0 && (cli_line_[cli_len_ - 1] == ' ' || cli_line_[cli_len_ - 1] == '\t'));
-    if (trailing_space) return;
-
-    const char* toks[10];
-    size_t n = tokenize(copy, toks, 10);
-    if (n == 0) return;
-
-    const CmdHelp* list = nullptr;
-    size_t count = 0;
-    const char* word = "";
-    resolve_cli_completions(cli_mode_, toks, n, false, list, count, word);
-    if (!list) return;
-
-    int matches = 0;
-    int last_idx = -1;
-    for (size_t i = 0; i < count; ++i) {
-        if (iprefix(word, list[i].name)) {
-            ++matches;
-            last_idx = static_cast<int>(i);
-        }
+    std::memcpy(copy, cli_line_, cli_cursor_);
+    copy[cli_cursor_] = 0;
+    Parsed p;
+    if (!p.parse(cli_mode_, copy, true) || !*p.partial) return;
+    const char* match = nullptr;
+    for (size_t i = 0; i < p.next.count; ++i) {
+        const char* name = p.next.items[i].name;
+        if (argument(name) || !iprefix(p.partial, name)) continue;
+        if (match) { write_str("\a"); return; }
+        match = name;
     }
-    if (matches == 1 && last_idx >= 0) {
-        size_t wlen = std::strlen(word);
-        const char* rest = list[last_idx].name + wlen;
-        size_t rlen = std::strlen(rest);
-        if (cli_len_ + rlen + 1 <= kMaxCliLine) {
-            std::memcpy(cli_line_ + cli_len_, rest, rlen);
-            cli_len_ += rlen;
-            cli_line_[cli_len_++] = ' ';
-            cli_line_[cli_len_] = '\0';
-            cli_cursor_ = cli_len_;
-            cli_redraw_line();
-        }
-    } else if (matches > 1) {
-        write_str("\r\n");
-        for (size_t i = 0; i < count; ++i) {
-            if (iprefix(word, list[i].name)) {
-                write_fmt("  %s", list[i].name);
-            }
-        }
-        write_str("\r\n");
-        cli_redraw_line();
-    }
+    if (!match) { write_str("\a"); return; }
+    const char* rest = match + std::strlen(p.partial);
+    const size_t extra = std::strlen(rest) + 1;
+    if (cli_len_ + extra > kMaxCliLine) return;
+    std::memmove(cli_line_ + cli_cursor_ + extra, cli_line_ + cli_cursor_, cli_len_ - cli_cursor_ + 1);
+    std::memcpy(cli_line_ + cli_cursor_, rest, extra - 1);
+    cli_cursor_ += extra;
+    cli_line_[cli_cursor_-1] = ' ';
+    cli_len_ += extra;
+    cli_redraw_line();
 }
 
-void SerialConsole::cli_execute_line(const char* line, uint64_t now_us) {
-    // Ignore Cisco IOS '!' comment lines (allows pasting `show running-config` output).
+void SerialConsole::cli_execute_line(const char* line, uint64_t now_us, size_t indent) {
     if (line[0] == '!') return;
-
-    // Handle `send <rest of line>` before tokenizing so spaces inside messages are preserved.
-    if (cli_mode_ == CliMode::Exec) {
-        const char* p = line;
-        while (*p && *p != ' ' && *p != '\t') ++p;
-        size_t first_len = static_cast<size_t>(p - line);
-        char first[16] = {};
-        if (first_len > 0 && first_len < sizeof(first)) {
-            std::memcpy(first, line, first_len);
-            if (iprefix(first, "send") && first_len >= 2) {
-                while (*p == ' ' || *p == '\t') ++p;
-                if (!*p) {
-                    write_str("% Incomplete command. Usage: send <message>\r\n");
-                    return;
-                }
-                uint16_t seq = 0;
-                if (action_send_text(p, now_us, &seq)) {
-                    write_fmt("Queued ARQ message #%u (%u bytes).\r\n",
-                              static_cast<unsigned>(seq),
-                              static_cast<unsigned>(std::min<size_t>(std::strlen(p), kMaxTextPayload)));
-                } else {
-                    write_str("% Cannot send message (link must be in Showtime and bandwidth test idle).\r\n");
-                }
-                return;
-            }
-        }
-    }
-
     char copy[kMaxCliLine + 1];
     std::snprintf(copy, sizeof(copy), "%s", line);
-    const char* toks[10];
-    size_t n = tokenize(copy, toks, 10);
-    if (n == 0) return;
-
-    if (cli_mode_ == CliMode::Exec) {
-        cli_execute_exec(toks, n, now_us);
-    } else {
-        cli_execute_config(toks, n, now_us, cli_mode_);
+    Parsed parsed;
+    if (!parsed.parse(cli_mode_, copy, false)) {
+        if (parsed.ambiguous) write_fmt("%% Ambiguous command: \"%s\"\r\n", line);
+        else {
+            const size_t suffix = cli_mode_ == CliMode::Config ? 9 :
+                (cli_mode_ == CliMode::Exec || cli_mode_ == CliMode::User ? 1 : 12);
+            write_fmt("%*s^\r\n%% Invalid input detected at '^' marker.\r\n",
+                      static_cast<int>(std::strlen(hostname_) + suffix + indent + parsed.offset), "");
+        }
+        return;
     }
+    if (!parsed.next.complete) { write_str("% Incomplete command.\r\n"); return; }
+    const char* const* t = parsed.words;
+    size_t n = parsed.size;
+    if (iequals(t[0], "do")) { ++t; --n; }
+    else if (cli_mode_ != CliMode::Exec && cli_mode_ != CliMode::User) {
+        const size_t i = iequals(t[0], "no") ? 1 : 0;
+        if (iequals(t[i], "interface") || iequals(t[i], "hostname") || iequals(t[i], "service") ||
+            (iequals(t[i], "ip") && iequals(t[i+1], "default-gateway"))) cli_mode_ = CliMode::Config;
+        cli_execute_config(t, n, now_us, cli_mode_);
+        return;
+    }
+    if (iequals(t[0], "show")) {
+        const bool filter = n >= 5 && iequals(t[n-3], "|");
+        collecting_ = true;
+        truncated_ = false;
+        output_pos_ = output_len_ = 0;
+        cli_execute_show(t+1, n-1-(filter ? 3 : 0), now_us);
+        collecting_ = false;
+        if (filter) cli_filter(t[n-2], t[n-1]);
+        cli_page(terminal_length_ > 1 ? terminal_length_ - 1 : terminal_length_);
+        return;
+    }
+    cli_execute_exec(t, n, now_us);
 }
 
 void SerialConsole::clear_counters() {
@@ -938,131 +1121,181 @@ void SerialConsole::clear_counters() {
     counter_base_phy_ = phy_;
 }
 
-void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us) {
-    int m = match_cmd(toks[0], kExecCmds, sizeof(kExecCmds) / sizeof(kExecCmds[0]));
-    if (m == -2) {
-        write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
-        return;
+void SerialConsole::cli_filter(const char* operation, const char* pattern) {
+    const bool begin = iequals(operation, "begin");
+    const bool exclude = iequals(operation, "exclude");
+    const bool anchor = *pattern == '^';
+    if (anchor) ++pattern;
+    size_t len = std::strlen(pattern);
+    const bool end = len && pattern[len-1] == '$';
+    if (end) --len;
+    size_t kept = 0;
+    for (size_t start = 0; start < output_len_;) {
+        size_t stop = start;
+        while (stop < output_len_ && output_[stop] != '\n') ++stop;
+        const size_t limit = stop > start && output_[stop-1] == '\r' ? stop-1 : stop;
+        if (stop < output_len_) ++stop;
+        bool match = false;
+        for (size_t i = start; i + len <= limit; ++i) {
+            if ((!end || i + len == limit) && std::memcmp(output_ + i, pattern, len) == 0) {
+                match = true;
+                break;
+            }
+            if (anchor) break;
+        }
+        if (begin && match) {
+            kept = output_len_ - start;
+            std::memmove(output_, output_ + start, kept);
+            break;
+        }
+        if (match != exclude) {
+            std::memmove(output_ + kept, output_ + start, stop - start);
+            kept += stop - start;
+        }
+        start = stop;
     }
-    if (m < 0) {
-        write_fmt("%% Invalid input detected at '%s'. Type '?' for help.\r\n", toks[0]);
-        return;
-    }
+    output_len_ = kept;
+}
 
-    const char* cmd = kExecCmds[m].name;
-    if (std::strcmp(cmd, "exit") == 0) {
-        end_session();
-        return;
+void SerialConsole::cli_page(size_t rows) {
+    const size_t start = output_pos_;
+    while (output_pos_ < output_len_) {
+        if (output_[output_pos_++] == '\n' && rows && --rows == 0) break;
     }
-    if (std::strcmp(cmd, "help") == 0) {
-        write_str("SPLDSL Cisco IOS-like Console help:\r\n"
-                  "  Type '?' at any prompt for context-sensitive command help.\r\n"
-                  "  Use Tab for command completion and Up/Down for command history.\r\n"
-                  "  Global config: hostname, interface DSL0|Ethernet0, ip default-gateway, [no] service dhcp.\r\n"
-                  "  Use 'show ip interface brief' or 'show interfaces', 'exit' to close session.\r\n");
-        return;
+    write_raw(reinterpret_cast<const uint8_t*>(output_ + start), output_pos_ - start);
+    if (output_pos_ < output_len_) write_str(" --More-- ");
+    else if (truncated_) write_str("\r\n% Output truncated.\r\n");
+}
+
+bool SerialConsole::cli_save(uint64_t now_us) {
+    if (!store_ops_.save) {
+        write_str("% Non-volatile flash storage is not available on this target.\r\n");
+        return false;
     }
-    if (std::strcmp(cmd, "dial") == 0) {
-        cli_execute_dial(toks + 1, ntoks - 1, now_us);
-        return;
+    write_str("Building configuration...\r\n");
+    PersistedConfig snap = PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_);
+    if (!store_ops_.save(snap, store_ops_.user)) {
+        write_str("% Error writing startup-config to flash.\r\n");
+        return false;
     }
-    if (std::strcmp(cmd, "show") == 0) {
-        cli_execute_show(toks + 1, ntoks - 1, now_us);
-        return;
-    }
-    if (std::strcmp(cmd, "write") == 0) {
-        if (ntoks >= 2 && !iprefix(toks[1], "memory")) {
-            write_fmt("%% Invalid input detected at '%s'. Usage: write [memory]\r\n", toks[1]);
+    saved_crc_ = snap.crc32;
+    add_log(now_us, "Configuration saved to flash");
+    write_str("[OK]\r\n");
+    return true;
+}
+
+void SerialConsole::cli_answer(const char* line, uint64_t now_us) {
+    const auto request = dialog_;
+    dialog_ = Dialog::None;
+    if (request == Dialog::Configure) {
+        if (!iprefix(line, "terminal")) { write_str("% Invalid configuration source.\r\n"); return; }
+        cli_mode_ = CliMode::Config;
+        write_str("Enter configuration commands, one per line.  End with CNTL/Z.\r\n");
+    } else if (request == Dialog::Copy) {
+        if (*line && !iequals(line, "startup-config")) {
+            write_str("% Only startup-config is available.\r\n");
             return;
         }
-        if (!store_ops_.save) {
-            write_str("% Non-volatile flash storage is not available on this target.\r\n");
+        cli_save(now_us);
+    } else if (request == Dialog::Save) {
+        if (*line && iprefix(line, "yes")) {
+            if (!cli_save(now_us)) return;
+        } else if (!*line || !iprefix(line, "no")) {
+            dialog_ = Dialog::Save;
+            write_str("Please answer 'yes' or 'no'. [yes/no]: ");
             return;
         }
-        write_str("Building configuration...\r\n");
-        PersistedConfig snap = PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_);
-        if (store_ops_.save(snap, store_ops_.user)) {
-            add_log(now_us, "Configuration saved to flash");
-            write_str("[OK]\r\n");
-        } else {
-            write_str("% Error writing startup-config to flash.\r\n");
-        }
-        return;
-    }
-    if (std::strcmp(cmd, "erase") == 0) {
-        if (ntoks < 2 || !iprefix(toks[1], "startup-config")) {
-            write_str("% Usage: erase startup-config\r\n");
-            return;
-        }
-        if (!store_ops_.erase) {
-            write_str("% Non-volatile flash storage is not available on this target.\r\n");
-            return;
-        }
-        write_str("Erasing startup-config from flash... ");
+        dialog_ = Dialog::Reload;
+        write_str("Proceed with reload? [confirm]");
+    } else if (*line && !iequals(line, "y") && !iequals(line, "yes")) {
+        write_str("[cancelled]\r\n");
+    } else if (request == Dialog::Reload) {
+        write_str("Reloading...\r\n");
+        reboot_fn_(reboot_user_);
+    } else if (request == Dialog::Erase) {
         if (store_ops_.erase(store_ops_.user)) {
             add_log(now_us, "Startup-config erased");
             write_str("[OK]\r\n");
+        } else write_str("% Erase failed.\r\n");
+    } else if (request == Dialog::Logging) {
+        log_count_ = log_head_ = 0;
+    } else if (request == Dialog::Counters) {
+        clear_counters();
+        add_log(now_us, "Counters cleared");
+    }
+}
+
+void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us) {
+    const char* cmd = toks[0];
+    if (iequals(cmd, "enable")) {
+        cli_mode_ = CliMode::Exec;
+        return;
+    }
+    if (iequals(cmd, "disable")) {
+        cli_mode_ = CliMode::User;
+        cli_hist_count_ = cli_hist_head_ = 0;
+        return;
+    }
+    if (iequals(cmd, "exit") || iequals(cmd, "logout")) {
+        end_session();
+        return;
+    }
+    if (iequals(cmd, "help")) {
+        write_str("Help may be requested at any point in a command by entering '?'.\r\n"
+                  "Type 'sh?' for matching keywords, 'show ?' for the next argument.\r\n"
+                  "Use Tab to complete a keyword and Up/Down to recall commands.\r\n");
+        return;
+    }
+    if (iequals(cmd, "send")) {
+        uint16_t seq = 0;
+        if (action_send_text(toks[1], now_us, &seq)) {
+            write_fmt("Queued ARQ message #%u (%u bytes).\r\n", static_cast<unsigned>(seq),
+                      static_cast<unsigned>(std::strlen(toks[1])));
+        } else write_str("% Cannot send message (link must be in Showtime and bandwidth test idle).\r\n");
+        return;
+    }
+    if (iequals(cmd, "dial")) {
+        cli_execute_dial(now_us);
+        return;
+    }
+    if (iequals(cmd, "write")) {
+        cli_save(now_us);
+        return;
+    }
+    if (iequals(cmd, "erase")) {
+        if (!store_ops_.erase) { write_str("% Flash storage unavailable.\r\n"); return; }
+        dialog_ = Dialog::Erase;
+        write_str("Erasing startup-config will remove the saved configuration! Continue? [confirm]");
+        return;
+    }
+    if (iequals(cmd, "copy")) {
+        dialog_ = Dialog::Copy;
+        write_str("Destination filename [startup-config]? ");
+        return;
+    }
+    if (iequals(cmd, "reload")) {
+        if (!reboot_fn_) { write_str("% Hardware reboot is not available on this target.\r\n"); return; }
+        if (saved_crc_ != PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_).crc32) {
+            dialog_ = Dialog::Save;
+            write_str("System configuration has been modified. Save? [yes/no]: ");
         } else {
-            write_str("[FAILED]\r\n");
+            dialog_ = Dialog::Reload;
+            write_str("Proceed with reload? [confirm]");
         }
         return;
     }
-    if (std::strcmp(cmd, "copy") == 0) {
-        if (ntoks < 3 || !iprefix(toks[1], "running-config") || !iprefix(toks[2], "startup-config")) {
-            write_str("% Usage: copy running-config startup-config\r\n");
-            return;
-        }
-        if (!store_ops_.save) {
-            write_str("% Non-volatile flash storage is not available on this target.\r\n");
-            return;
-        }
-        write_str("Building configuration...\r\n");
-        PersistedConfig snap = PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_);
-        if (store_ops_.save(snap, store_ops_.user)) {
-            add_log(now_us, "Configuration saved to flash");
-            write_str("[OK]\r\n");
-        } else {
-            write_str("% Error writing startup-config to flash.\r\n");
-        }
+    if (iequals(cmd, "configure")) {
+        dialog_ = Dialog::Configure;
+        if (ntoks == 1) write_str("Configuring from terminal [terminal]? ");
+        else cli_answer("terminal", now_us);
         return;
     }
-    if (std::strcmp(cmd, "reboot") == 0 || std::strcmp(cmd, "reload") == 0) {
-        if (!reboot_fn_) {
-            write_str("% Hardware reboot is not available on this target.\r\n");
-            return;
-        }
-        write_str(std::strcmp(cmd, "reload") == 0 ? "Proceeding with reload...\r\n" : "Rebooting system...\r\n");
-        reboot_fn_(reboot_user_);
-        return;
-    }
-    if (std::strcmp(cmd, "configure") == 0) {
-        if (ntoks >= 2 && !iprefix(toks[1], "terminal")) {
-            write_fmt("%% Invalid input detected at '%s'.\r\n", toks[1]);
-            return;
-        }
-        cli_mode_ = CliMode::Config;
-        write_str("Enter configuration commands, one per line. End with CNTL/Z or 'end'.\r\n");
-        return;
-    }
-    if (std::strcmp(cmd, "ping") == 0) {
-        const bool linked = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
-        if (!linked || st_running_) {
+    if (iequals(cmd, "test") && iequals(toks[1], "dsl")) {
+        if (!has_stats_ || raw_stats_.link_state != LinkState::Showtime || st_running_) {
             write_str("% Cannot run ping (link must be in Showtime and bandwidth test idle).\r\n");
             return;
         }
-        if (ping_active_) {
-            write_str("% Ping already in progress (Ctrl-C to abort).\r\n");
-            return;
-        }
-        int count = 5;
-        if (ntoks >= 2) {
-            count = std::atoi(toks[1]);
-            if (count < 1 || count > 20) {
-                write_str("% Ping count must be between 1 and 20.\r\n");
-                return;
-            }
-        }
-        cli_start_ping(static_cast<uint8_t>(count), now_us);
+        cli_start_ping(ntoks == 4 ? std::atoi(toks[3]) : 5, now_us);
         return;
     }
     if (std::strcmp(cmd, "test") == 0) {
@@ -1074,24 +1307,13 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         return;
     }
     if (std::strcmp(cmd, "clear") == 0) {
-        if (ntoks < 2) {
-            write_str("% Incomplete command. Use 'clear ?'.\r\n");
-            return;
-        }
-        int sm = match_cmd(toks[1], kClearSubCmds, sizeof(kClearSubCmds) / sizeof(kClearSubCmds[0]));
-        if (sm < 0) {
-            write_fmt("%% %s: \"%s\"\r\n", sm == -2 ? "Ambiguous command" : "Invalid input", toks[1]);
-            return;
-        }
-        const char* sub = kClearSubCmds[sm].name;
+        const char* sub = toks[1];
         if (std::strcmp(sub, "counters") == 0) {
-            clear_counters();
-            add_log(now_us, "Counters cleared");
-            write_str("Counters cleared.\r\n");
+            dialog_ = Dialog::Counters;
+            write_str("Clear counters on all interfaces [confirm]");
         } else if (std::strcmp(sub, "logging") == 0) {
-            log_count_ = 0;
-            log_head_ = 0;
-            write_str("Syslog buffer cleared.\r\n");
+            dialog_ = Dialog::Logging;
+            write_str("Clear logging buffer [confirm]");
         } else if (std::strcmp(sub, "messages") == 0) {
             msg_count_ = 0;
             msg_head_ = 0;
@@ -1107,493 +1329,155 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         }
         return;
     }
-    if (std::strcmp(cmd, "terminal") == 0) {
-        if (ntoks >= 2 && iprefix(toks[1], "monitor")) {
-            cli_term_monitor_ = true;
-            write_str("Console async notifications enabled.\r\n");
-        } else if (ntoks >= 3 && iprefix(toks[1], "no") && iprefix(toks[2], "monitor")) {
-            cli_term_monitor_ = false;
-            write_str("Console async notifications disabled.\r\n");
-        } else {
-            write_str("% Usage: terminal monitor | terminal no monitor\r\n");
-        }
-        return;
-    }
-    if (std::strcmp(cmd, "no") == 0) {
-        if (ntoks >= 3 && iprefix(toks[1], "terminal") && iprefix(toks[2], "monitor")) {
-            cli_term_monitor_ = false;
-            write_str("Console async notifications disabled.\r\n");
-        } else {
-            write_str("% Usage: no terminal monitor\r\n");
-        }
-        return;
+    if (iequals(cmd, "terminal")) {
+        if (iequals(toks[1], "length")) terminal_length_ = std::atoi(toks[2]);
+        else cli_term_monitor_ = iequals(toks[1], "monitor");
     }
 }
 
-void SerialConsole::cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, CliMode mode) {
-    const CmdHelp* list = kConfigCmds;
-    size_t count = sizeof(kConfigCmds) / sizeof(kConfigCmds[0]);
-    if (mode == CliMode::ConfigIf) {
-        list = kConfigIfCmds;
-        count = sizeof(kConfigIfCmds) / sizeof(kConfigIfCmds[0]);
-    } else if (mode == CliMode::ConfigIfEth) {
-        list = kConfigIfEthCmds;
-        count = sizeof(kConfigIfEthCmds) / sizeof(kConfigIfEthCmds[0]);
-    }
-
-    int m = match_cmd(toks[0], list, count);
-    if (m == -2) {
-        write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
-        return;
-    }
-    if (m < 0) {
-        write_fmt("%% Invalid input detected at '%s'. Type '?' for help.\r\n", toks[0]);
-        return;
-    }
-
-    const char* cmd = list[m].name;
-    if (std::strcmp(cmd, "end") == 0) {
+void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t now_us, CliMode mode) {
+    const bool neg = iequals(t[0], "no");
+    if (neg) { ++t; --n; }
+    const char* cmd = t[0];
+    if (iequals(cmd, "end")) {
         cli_mode_ = CliMode::Exec;
         add_log(now_us, "Configured from console");
         return;
     }
-    if (std::strcmp(cmd, "exit") == 0) {
-        cli_mode_ = (mode == CliMode::Config) ? CliMode::Exec : CliMode::Config;
+    if (iequals(cmd, "exit")) {
+        cli_mode_ = mode == CliMode::Config ? CliMode::Exec : CliMode::Config;
         return;
     }
-    if (std::strcmp(cmd, "do") == 0) {
-        if (ntoks < 2) {
-            write_str("% Incomplete command. Usage: do <exec-command>\r\n");
-            return;
-        }
-        cli_execute_exec(toks + 1, ntoks - 1, now_us);
-        return;
-    }
-
-    // Global config commands
     if (mode == CliMode::Config) {
-        if (std::strcmp(cmd, "hostname") == 0) {
-            if (ntoks < 2) {
-                write_str("% Incomplete command. Usage: hostname <name>\r\n");
-                return;
-            }
-            std::snprintf(hostname_, sizeof(hostname_), "%s", toks[1]);
+        if (iequals(cmd, "hostname")) {
+            std::snprintf(hostname_, sizeof(hostname_), "%s", neg ? default_node_name_ : t[1]);
             add_log(now_us, "Hostname changed to %s", hostname_);
-            return;
-        }
-        if (std::strcmp(cmd, "interface") == 0) {
+        } else if (iequals(cmd, "interface")) {
             size_t consumed = 0;
-            int ik = parse_iface_name(toks + 1, ntoks - 1, consumed);
-            if (ik == 1) {
-                cli_mode_ = CliMode::ConfigIf;
-            } else if (ik == 2) {
-                cli_mode_ = CliMode::ConfigIfEth;
-            } else {
-                write_str("% Available interfaces: interface DSL0 | interface Ethernet0\r\n");
-            }
-            return;
-        }
-        if (std::strcmp(cmd, "service") == 0) {
-            if (ntoks >= 2 && iprefix(toks[1], "dhcp")) {
-                net_cfg_.dhcp_enabled = true;
-                apply_net_config(now_us, "DHCPv4 server service enabled");
-                write_str("DHCPv4 server enabled on Ethernet0.\r\n");
-            } else {
-                write_str("% Usage: service dhcp\r\n");
-            }
-            return;
-        }
-        if (std::strcmp(cmd, "ip") == 0) {
-            if (ntoks >= 3 && iprefix(toks[1], "default-gateway")) {
-                uint32_t gw = 0;
-                if (!parse_ipv4(toks[2], gw)) {
-                    write_str("% Invalid IPv4 address. Usage: ip default-gateway <a.b.c.d>\r\n");
-                    return;
-                }
-                net_cfg_.gateway = gw;
-                char gw_s[16];
-                format_ipv4(gw, gw_s, sizeof(gw_s));
-                apply_net_config(now_us, "Default gateway updated");
-                write_fmt("Default gateway set to %s.\r\n", gw_s);
-            } else {
-                write_str("% Usage: ip default-gateway <a.b.c.d>\r\n");
-            }
-            return;
-        }
-        if (std::strcmp(cmd, "no") == 0) {
-            if (ntoks >= 2 && iprefix(toks[1], "hostname")) {
-                std::snprintf(hostname_, sizeof(hostname_), "%s", default_node_name_);
-                add_log(now_us, "Hostname reset to %s", hostname_);
-            } else if (ntoks >= 3 && iprefix(toks[1], "service") && iprefix(toks[2], "dhcp")) {
-                net_cfg_.dhcp_enabled = false;
-                apply_net_config(now_us, "DHCPv4 server service disabled");
-                write_str("DHCPv4 server disabled.\r\n");
-            } else if (ntoks >= 3 && iprefix(toks[1], "ip") && iprefix(toks[2], "default-gateway")) {
-                net_cfg_.gateway = 0;
-                apply_net_config(now_us, "Default gateway cleared");
-                write_str("Default gateway cleared.\r\n");
-            } else {
-                write_str("% Usage: no hostname | no service dhcp | no ip default-gateway\r\n");
-            }
-            return;
+            const int kind = parse_iface_name(t+1, n-1, consumed);
+            cli_mode_ = kind == 1 ? CliMode::ConfigIf : CliMode::ConfigIfEth;
+        } else if (iequals(cmd, "service")) {
+            net_cfg_.dhcp_enabled = !neg;
+            apply_net_config(now_us, neg ? "DHCP disabled" : "DHCP enabled");
+        } else if (iequals(cmd, "ip")) {
+            uint32_t gateway = 0;
+            if (!neg && !parse_ipv4(t[2], gateway)) return;
+            net_cfg_.gateway = gateway;
+            apply_net_config(now_us, "Default gateway updated");
         }
         return;
     }
-
-    // Interface Ethernet0 configuration commands (USB CDC-NCM)
     if (mode == CliMode::ConfigIfEth) {
-        if (std::strcmp(cmd, "default") == 0) {
-            net_cfg_ = NetConfig::default_for_role(dsl_cfg_.role);
-            apply_net_config(now_us, "Ethernet0 reset to defaults");
-            write_str("Interface Ethernet0 settings restored to defaults.\r\n");
-            return;
-        }
-        if (std::strcmp(cmd, "shutdown") == 0) {
-            net_cfg_.admin_up = false;
-            apply_net_config(now_us, "Ethernet0 administratively shut down");
-            write_str("Interface Ethernet0 shut down.\r\n");
-            return;
-        }
-        if (std::strcmp(cmd, "no") == 0) {
-            if (ntoks >= 2 && iprefix(toks[1], "shutdown")) {
-                net_cfg_.admin_up = true;
-                apply_net_config(now_us, "Ethernet0 brought up");
-                write_str("Interface Ethernet0 enabled.\r\n");
-                return;
-            }
-            if (ntoks >= 3 && iprefix(toks[1], "ip") && iprefix(toks[2], "address")) {
-                net_cfg_.ip_addr = 0;
-                apply_net_config(now_us, "Ethernet0 IPv4 address cleared");
-                write_str("Interface Ethernet0 IPv4 address cleared.\r\n");
-                return;
-            }
-            write_str("% Usage: no shutdown | no ip address\r\n");
-            return;
-        }
-        if (std::strcmp(cmd, "ip") == 0) {
-            if (ntoks < 2 || !iprefix(toks[1], "address")) {
-                write_str("% Usage: ip address <a.b.c.d> <mask> | ip address <a.b.c.d>/<1-30>\r\n");
-                return;
-            }
-            if (ntoks < 3) {
-                write_str("% Usage: ip address <a.b.c.d> <mask> | ip address <a.b.c.d>/<1-30>\r\n");
-                return;
-            }
+        if (iequals(cmd, "default")) {
+            const auto def = NetConfig::default_for_role(dsl_cfg_.role);
+            net_cfg_.ip_addr = def.ip_addr;
+            net_cfg_.netmask = def.netmask;
+            net_cfg_.admin_up = def.admin_up;
+        } else if (iequals(cmd, "shutdown")) {
+            net_cfg_.admin_up = neg;
+        } else if (neg) {
+            net_cfg_.ip_addr = 0;
+        } else {
             uint32_t ip = 0, mask = 0;
-            const char* slash = std::strchr(toks[2], '/');
-            if (slash) {
-                char ip_part[24];
-                size_t ip_len = static_cast<size_t>(slash - toks[2]);
-                if (ip_len == 0 || ip_len >= sizeof(ip_part)) {
-                    write_str("% Invalid IPv4/CIDR address.\r\n");
-                    return;
-                }
-                std::memcpy(ip_part, toks[2], ip_len);
-                ip_part[ip_len] = '\0';
-                if (!parse_ipv4(ip_part, ip) || !parse_cidr_prefix(slash + 1, mask)) {
-                    write_str("% Invalid IPv4/CIDR address. Example: ip address 10.77.0.1 255.255.255.0\r\n");
-                    return;
-                }
-            } else {
-                if (ntoks < 4 || !parse_ipv4(toks[2], ip) || !parse_ipv4(toks[3], mask) ||
-                    !is_valid_netmask(mask)) {
-                    write_str("% Invalid IPv4 address or subnet mask. Example: ip address 10.77.0.1 255.255.255.0\r\n");
-                    return;
-                }
+            const bool valid = n == 3 ? parse_cidr(t[2], ip, mask)
+                                      : parse_ipv4(t[2], ip) && parse_ipv4(t[3], mask) && is_valid_netmask(mask);
+            if (!valid) {
+                write_str("% Invalid IPv4 address or subnet mask.\r\n");
+                return;
             }
-            if (ip == 0 || ip == 0xFFFFFFFFu || (ip & ~mask) == 0 || (ip & ~mask) == ~mask) {
+            if ((ip & ~mask) == 0 || (ip & ~mask) == ~mask) {
                 write_str("% Address must be a valid unicast host IP within the subnet.\r\n");
                 return;
             }
             net_cfg_.ip_addr = ip;
             net_cfg_.netmask = mask;
-            char ip_s[16], mask_s[16];
-            format_ipv4(ip, ip_s, sizeof(ip_s));
-            format_ipv4(mask, mask_s, sizeof(mask_s));
-            apply_net_config(now_us, "Ethernet0 IPv4 address updated");
-            write_fmt("Interface Ethernet0 IPv4 address set to %s %s%s\r\n",
-                      ip_s, mask_s,
-                      net_cfg_.dhcp_enabled ? " (DHCP lease reset; host will renew)." : ".");
-            return;
         }
+        apply_net_config(now_us, "Ethernet0 configuration updated");
         return;
     }
 
-    // Interface dsl 0 configuration commands
-    if (std::strcmp(cmd, "shutdown") == 0) {
-        dsl_cfg_.admin_up = false;
-        action_apply_config(now_us, "dsl 0 administratively shut down");
-        write_str("Interface dsl 0 shut down (line set to High-Z).\r\n");
-        return;
-    }
-    if (std::strcmp(cmd, "default") == 0) {
-        NodeRole keep_role = dsl_cfg_.role;
+    const ModemConfig previous = dsl_cfg_;
+    if (iequals(cmd, "shutdown")) {
+        dsl_cfg_.admin_up = neg;
+    } else if (iequals(cmd, "default")) {
         dsl_cfg_ = ModemConfig{};
-        dsl_cfg_.role = keep_role;
-        action_apply_config(now_us, "dsl 0 reset to defaults");
-        write_str("Interface dsl 0 settings restored to defaults (retraining).\r\n");
-        return;
-    }
-    if (std::strcmp(cmd, "no") == 0) {
-        if (ntoks < 2) {
-            write_str("% Incomplete command. Use: no shutdown | no dsl sra | no dsl tone <2-29>\r\n");
+        dsl_cfg_.role = previous.role;
+    } else {
+        const char* sub = t[1];
+        if (iequals(sub, "role")) {
+            dsl_cfg_.role = iequals(t[2], "master") ? NodeRole::Master : NodeRole::Slave;
+        } else if (iequals(sub, "sra")) {
+            dsl_cfg_.sra_enabled = !neg;
+        } else if (iequals(sub, "tdd-timeout")) {
+            dsl_cfg_.tdd_slot_us = std::atoi(t[2]) * 1000u;
+        } else if (iequals(sub, "stats-interval")) {
+            dsl_cfg_.stats_interval_us = std::atoi(t[2]) * 1000u;
+        } else if (dsl_cfg_.role == NodeRole::Slave) {
+            write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
             return;
-        }
-        if (iprefix(toks[1], "shutdown")) {
-            dsl_cfg_.admin_up = true;
-            action_apply_config(now_us, "dsl 0 brought up");
-            write_str("Interface dsl 0 enabled (dialing).\r\n");
-            return;
-        }
-        if (iprefix(toks[1], "dsl") && ntoks >= 3) {
-            if (iprefix(toks[2], "sra")) {
-                dsl_cfg_.sra_enabled = false;
-                action_apply_config(now_us, "SRA disabled");
-                write_str("Showtime SRA (bit-swapping) disabled.\r\n");
-                return;
-            }
-            if (iprefix(toks[2], "tone") && ntoks >= 4) {
-                if (dsl_cfg_.role == NodeRole::Slave) {
-                    write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
-                    return;
-                }
-                int k = std::atoi(toks[3]);
-                if (k < static_cast<int>(kDmtFirstTone) || k > static_cast<int>(kDmtLastTone) ||
-                    k == static_cast<int>(kDmtPilotToneA) || k == static_cast<int>(kDmtPilotToneB)) {
-                    write_str("% Tone must be a data tone in 2..29 (excluding pilots 8 and 24).\r\n");
-                    return;
-                }
-                uint32_t next_mask = dsl_cfg_.tone_mask & ~(1u << k);
-                if (count_enabled_data_tones(next_mask) < 8) {
-                    write_str("% At least 8 data tones must remain enabled.\r\n");
-                    return;
-                }
-                dsl_cfg_.tone_mask = next_mask;
-                action_apply_config(now_us, "DSL tone masked");
-                write_fmt("Tone T%d disabled (%u data tones active, retraining).\r\n",
-                          k, static_cast<unsigned>(count_enabled_data_tones(dsl_cfg_.tone_mask)));
-                return;
-            }
-        }
-        write_str("% Usage: no shutdown | no dsl sra | no dsl tone <2-29>\r\n");
-        return;
-    }
-
-    if (std::strcmp(cmd, "dsl") == 0) {
-        if (ntoks < 2) {
-            write_str("% Incomplete command. Use 'dsl ?'.\r\n");
-            return;
-        }
-        int dm = match_cmd(toks[1], kDslSubCmds, sizeof(kDslSubCmds) / sizeof(kDslSubCmds[0]));
-        if (dm < 0) {
-            write_fmt("%% %s: \"%s\"\r\n", dm == -2 ? "Ambiguous command" : "Invalid input", toks[1]);
-            return;
-        }
-        const char* sub = kDslSubCmds[dm].name;
-
-        if (std::strcmp(sub, "role") == 0) {
-            if (ntoks < 3) {
-                write_str("% Usage: dsl role <master|slave>\r\n");
-                return;
-            }
-            if (iprefix(toks[2], "master")) {
-                dsl_cfg_.role = NodeRole::Master;
-                action_apply_config(now_us, "Role set to Master");
-                write_str("DSL role set to Master (retraining).\r\n");
-            } else if (iprefix(toks[2], "slave")) {
-                dsl_cfg_.role = NodeRole::Slave;
-                action_apply_config(now_us, "Role set to Slave");
-                write_str("DSL role set to Slave (retraining).\r\n");
+        } else if (iequals(sub, "target-snr-margin")) {
+            dsl_cfg_.snr_margin_db = std::atoi(t[2]);
+        } else if (iequals(sub, "max-modulation")) {
+            dsl_cfg_.max_mod_bits = iequals(t[2], "bpsk") ? 1 : iequals(t[2], "qpsk") ? 2 :
+                                    iequals(t[2], "16qam") ? 4 : 6;
+        } else if (iequals(sub, "phy")) {
+            dsl_cfg_.phy_mode = iequals(t[2], "css") ? PhyMode::Css :
+                                iequals(t[2], "digital") ? PhyMode::Digital : PhyMode::Dmt;
+        } else if (iequals(sub, "tone-range") || iequals(sub, "tone")) {
+            uint32_t mask = dsl_cfg_.tone_mask;
+            if (iequals(sub, "tone-range")) {
+                mask = 0;
+                const int hi = std::atoi(t[3]);
+                for (int k = std::atoi(t[2]); k <= hi; ++k) mask |= 1u << k;
+            } else if (iequals(t[2], "all")) {
+                mask = kDefaultToneMask;
             } else {
-                write_str("% Usage: dsl role <master|slave>\r\n");
+                const int k = std::atoi(t[2]);
+                if (k == kDmtPilotToneA || k == kDmtPilotToneB) {
+                    write_str("% Pilot tones 8 and 24 cannot be changed.\r\n");
+                    return;
+                }
+                if (neg) mask &= ~(1u << k);
+                else mask |= 1u << k;
             }
-            return;
-        }
-        if (std::strcmp(sub, "target-snr-margin") == 0) {
-            if (dsl_cfg_.role == NodeRole::Slave) {
-                write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
-                return;
-            }
-            if (ntoks < 3) {
-                write_str("% Usage: dsl target-snr-margin <0-12>\r\n");
-                return;
-            }
-            int db = std::atoi(toks[2]);
-            if (db < 0 || db > 12) {
-                write_str("% Target SNR margin must be between 0 and 12 dB.\r\n");
-                return;
-            }
-            dsl_cfg_.snr_margin_db = static_cast<uint8_t>(db);
-            action_apply_config(now_us, "SNR margin updated");
-            write_fmt("Target SNR margin set to %d dB (retraining).\r\n", db);
-            return;
-        }
-        if (std::strcmp(sub, "max-modulation") == 0) {
-            if (dsl_cfg_.role == NodeRole::Slave) {
-                write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
-                return;
-            }
-            if (ntoks < 3) {
-                write_str("% Usage: dsl max-modulation <bpsk|qpsk|16qam|64qam>\r\n");
-                return;
-            }
-            uint8_t bits = 0;
-            if (iprefix(toks[2], "bpsk") || std::strcmp(toks[2], "1") == 0) bits = 1;
-            else if (iprefix(toks[2], "qpsk") || std::strcmp(toks[2], "2") == 0) bits = 2;
-            else if (iprefix(toks[2], "16qam") || iprefix(toks[2], "16-qam") || std::strcmp(toks[2], "4") == 0) bits = 4;
-            else if (iprefix(toks[2], "64qam") || iprefix(toks[2], "64-qam") || std::strcmp(toks[2], "6") == 0) bits = 6;
-            else {
-                write_str("% Usage: dsl max-modulation <bpsk|qpsk|16qam|64qam>\r\n");
-                return;
-            }
-            dsl_cfg_.max_mod_bits = bits;
-            action_apply_config(now_us, "Max modulation updated");
-            write_fmt("Max modulation capped at %s (retraining).\r\n", modulation_name(bits));
-            return;
-        }
-        if (std::strcmp(sub, "phy") == 0) {
-            if (dsl_cfg_.role == NodeRole::Slave) {
-                write_str("% PHY mode is Master-authoritative; configure on Master.\r\n");
-                return;
-            }
-            if (ntoks < 3) {
-                write_str("% Usage: dsl phy <dmt|css|digital>\r\n");
-                return;
-            }
-            int pm = match_cmd(toks[2], kPhyOptCmds, sizeof(kPhyOptCmds) / sizeof(kPhyOptCmds[0]));
-            if (pm < 0) {
-                write_fmt("%% %s: \"%s\". Usage: dsl phy <dmt|css|digital>\r\n",
-                          pm == -2 ? "Ambiguous PHY mode" : "Invalid PHY mode", toks[2]);
-                return;
-            }
-            PhyMode mode = PhyMode::Dmt;
-            if (std::strcmp(kPhyOptCmds[pm].name, "css") == 0) mode = PhyMode::Css;
-            else if (std::strcmp(kPhyOptCmds[pm].name, "digital") == 0) mode = PhyMode::Digital;
-            dsl_cfg_.phy_mode = mode;
-            action_apply_config(now_us, "PHY mode updated");
-            write_fmt("DSL PHY mode set to %s (retraining).\r\n", phy_mode_cli_name(mode));
-            return;
-        }
-        if (std::strcmp(sub, "sra") == 0) {
-            if (ntoks >= 3) {
-                write_str("% Usage: dsl sra (use 'no dsl sra' to disable)\r\n");
-                return;
-            }
-            dsl_cfg_.sra_enabled = true;
-            action_apply_config(now_us, "SRA enabled");
-            write_str("Showtime SRA (bit-swapping) enabled.\r\n");
-            return;
-        }
-        if (std::strcmp(sub, "tone") == 0) {
-            if (dsl_cfg_.role == NodeRole::Slave) {
-                write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
-                return;
-            }
-            if (ntoks < 3) {
-                write_str("% Usage: dsl tone <2-29|all>\r\n");
-                return;
-            }
-            if (iprefix(toks[2], "all")) {
-                dsl_cfg_.tone_mask = kDefaultToneMask;
-                action_apply_config(now_us, "All DMT tones enabled");
-                write_str("All 26 data tones enabled (retraining).\r\n");
-                return;
-            }
-            int k = std::atoi(toks[2]);
-            if (k < static_cast<int>(kDmtFirstTone) || k > static_cast<int>(kDmtLastTone) ||
-                k == static_cast<int>(kDmtPilotToneA) || k == static_cast<int>(kDmtPilotToneB)) {
-                write_str("% Tone must be a data tone in 2..29 (excluding pilots 8 and 24).\r\n");
-                return;
-            }
-            dsl_cfg_.tone_mask |= (1u << k);
-            action_apply_config(now_us, "DSL tone enabled");
-            write_fmt("Tone T%d enabled (%u data tones active, retraining).\r\n",
-                      k, static_cast<unsigned>(count_enabled_data_tones(dsl_cfg_.tone_mask)));
-            return;
-        }
-        if (std::strcmp(sub, "tone-range") == 0) {
-            if (dsl_cfg_.role == NodeRole::Slave) {
-                write_str("% Line profile is Master-authoritative; configure on Master.\r\n");
-                return;
-            }
-            if (ntoks < 4) {
-                write_str("% Usage: dsl tone-range <first 2-29> <last 2-29>\r\n");
-                return;
-            }
-            int lo = std::atoi(toks[2]);
-            int hi = std::atoi(toks[3]);
-            if (lo < static_cast<int>(kDmtFirstTone) || hi > static_cast<int>(kDmtLastTone) || lo > hi) {
-                write_str("% Tone range must be within 2..29 with first <= last.\r\n");
-                return;
-            }
-            uint32_t mask = 0;
-            for (int k = lo; k <= hi; ++k) mask |= (1u << k);
             if (count_enabled_data_tones(mask) < 8) {
-                write_str("% Range must include at least 8 data tones (excluding pilots 8 & 24).\r\n");
+                write_str("% At least 8 data tones must remain enabled.\r\n");
                 return;
             }
             dsl_cfg_.tone_mask = mask;
-            action_apply_config(now_us, "DSL tone-range updated");
-            write_fmt("Active tone band set to T%d..T%d (%u data tones, retraining).\r\n",
-                      lo, hi, static_cast<unsigned>(count_enabled_data_tones(mask)));
-            return;
         }
-        if (std::strcmp(sub, "tdd-timeout") == 0) {
-            if (ntoks < 3) {
-                write_str("% Usage: dsl tdd-timeout <50-500> (ms)\r\n");
-                return;
-            }
-            int ms = std::atoi(toks[2]);
-            if (ms < 50 || ms > 500) {
-                write_str("% TDD timeout must be between 50 and 500 ms.\r\n");
-                return;
-            }
-            dsl_cfg_.tdd_slot_us = static_cast<uint32_t>(ms) * 1000u;
-            action_apply_config(now_us, "TDD timeout updated");
-            write_fmt("TDD retry timeout ceiling set to %d ms.\r\n", ms);
-            return;
-        }
-        if (std::strcmp(sub, "stats-interval") == 0) {
-            if (ntoks < 3) {
-                write_str("% Usage: dsl stats-interval <100-2000> (ms)\r\n");
-                return;
-            }
-            int ms = std::atoi(toks[2]);
-            if (ms < 100 || ms > 2000) {
-                write_str("% Stats interval must be between 100 and 2000 ms.\r\n");
-                return;
-            }
-            dsl_cfg_.stats_interval_us = static_cast<uint32_t>(ms) * 1000u;
-            action_apply_config(now_us, "Stats interval updated");
-            write_fmt("Telemetry stats interval set to %d ms.\r\n", ms);
-            return;
-        }
+    }
+    if (!action_apply_config(now_us, "DSL0 configuration updated")) {
+        dsl_cfg_ = previous;
+        write_str("% Unable to queue DSL0 configuration. Change discarded.\r\n");
     }
 }
 
 void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us) {
-    if (ntoks == 0) {
-        write_str("% Incomplete command. Use 'show ?'.\r\n");
-        return;
-    }
-    int m = match_cmd(toks[0], kShowSubCmds, sizeof(kShowSubCmds) / sizeof(kShowSubCmds[0]));
-    if (m == -2) {
-        write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
-        return;
-    }
-    if (m < 0) {
-        write_fmt("%% Invalid input detected at '%s'.\r\n", toks[0]);
-        return;
-    }
-
-    const char* sub = kShowSubCmds[m].name;
+    const char* sub = toks[0];
     const bool linked = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
     const StatsSnapshot& s = smooth_stats_;
 
+    if (iequals(sub, "history")) {
+        for (size_t i = cli_hist_count_; i; --i) {
+            write_fmt("  %s\r\n", cli_history_[(cli_hist_head_ + kMaxCliHistory - i) % kMaxCliHistory]);
+        }
+        return;
+    }
+    if (iequals(sub, "terminal")) {
+        write_fmt("USB CDC-ACM console\r\nLength: %u lines, history size: %u lines\r\n"
+                  "Terminal monitoring is %s\r\n", static_cast<unsigned>(terminal_length_),
+                  static_cast<unsigned>(kMaxCliHistory), cli_term_monitor_ ? "enabled" : "disabled");
+        return;
+    }
+    if (iequals(sub, "privilege")) {
+        write_fmt("Current privilege level is %u\r\n", cli_mode_ == CliMode::User ? 1u : 15u);
+        return;
+    }
     if (std::strcmp(sub, "version") == 0) {
         char up[16];
         format_uptime(static_cast<uint32_t>((now_us - boot_us_) / 1000000ULL), up, sizeof(up));
-        bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
+        bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         if (brief) {
             write_fmt("SPLDSL Mini-ADSL | %s (%s) | up %s | %u/26 tones | %s\r\n",
                       hostname_, role_name(dsl_cfg_.role), up,
@@ -1614,7 +1498,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
     }
 
     if (std::strcmp(sub, "ip") == 0) {
-        if (ntoks >= 3 && iprefix(toks[1], "interface") && iprefix(toks[2], "brief")) {
+        if (ntoks >= 3 && iequals(toks[1], "interface") && iequals(toks[2], "brief")) {
             char ip_s[16];
             if (net_cfg_.ip_addr != 0) format_ipv4(net_cfg_.ip_addr, ip_s, sizeof(ip_s));
             else std::snprintf(ip_s, sizeof(ip_s), "unassigned");
@@ -1630,8 +1514,8 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       "Ethernet0", ip_s, "manual", eth_status, eth_proto);
             return;
         }
-        if (ntoks >= 3 && iprefix(toks[1], "dhcp") && iprefix(toks[2], "binding")) {
-            write_str("IP address          Client-ID/              Lease expiration        Type\r\n"
+        if (ntoks >= 3 && iequals(toks[1], "dhcp") && iequals(toks[2], "binding")) {
+            write_str("IP address          Client-ID/              Lease duration          Type\r\n"
                       "                    Hardware address\r\n");
             if (phy_.dhcp_lease_active && net_cfg_.ip_addr != 0) {
                 char ip_s[16], mac_s[20];
@@ -1659,20 +1543,11 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             show_dsl = false;
             idx += consumed;
         }
-        bool brief = false;
-        bool counters = false;
-        if (idx < ntoks) {
-            int om = match_cmd(toks[idx], kShowIfDslOptCmds, sizeof(kShowIfDslOptCmds) / sizeof(kShowIfDslOptCmds[0]));
-            if (om < 0) {
-                write_fmt("%% %s: \"%s\"\r\n", om == -2 ? "Ambiguous command" : "Invalid input", toks[idx]);
-                return;
-            }
-            if (std::strcmp(kShowIfDslOptCmds[om].name, "brief") == 0) brief = true;
-            else counters = true;
-        }
+        const bool brief = idx < ntoks && iequals(toks[idx], "brief");
+        const bool counters = idx < ntoks && iequals(toks[idx], "counters");
 
         if (brief) {
-            write_str("Interface  Role    Status      Protocol  TX-Rate   RX-Rate   SNR     Atten   Mode\r\n");
+            write_str("Interface  Role    Status      State     TX-Rate   RX-Rate   SNR     Atten   Mode\r\n");
             if (show_dsl) {
                 char tx_k[16], rx_k[16], snr[16], atten[16];
                 fmt1(tx_k, sizeof(tx_k), static_cast<float>(raw_stats_.tx_bitrate_bps) / 1000.0f);
@@ -1689,7 +1564,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 else std::snprintf(tones_col, sizeof(tones_col), "%2u/26", static_cast<unsigned>(raw_stats_.active_tones));
                 write_fmt(is_digital ? "%-10s %-7s %-11s %-9s %6sk   %6sk   %7s %7s %s\r\n"
                                      : "%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
-                          "dsl 0", role_name(dsl_cfg_.role), admin_s, proto_s,
+                          "DSL0", role_name(dsl_cfg_.role), admin_s, proto_s,
                           tx_k, rx_k, is_digital ? "N/A" : snr, is_digital ? "N/A" : atten, tones_col);
             }
             if (show_eth) {
@@ -1713,7 +1588,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 uint32_t tx_f = raw_stats_.tx_frames_total - counter_base_tx_;
                 uint32_t crc_e = raw_stats_.crc_errors_total - counter_base_crc_;
                 uint32_t fec_c = raw_stats_.fec_corrected_total - counter_base_fec_;
-                write_fmt("dsl 0 MAC / PHY Counters:\r\n"
+                write_fmt("DSL0 MAC / PHY Counters:\r\n"
                           "  TX frames      : %lu\r\n"
                           "  RX frames      : %lu\r\n"
                           "  CRC errors     : %lu\r\n"
@@ -1779,8 +1654,9 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             const char* max_mod_s = (active_phy == PhyMode::Digital) ? "PIO-3.1M"
                                     : (active_phy == PhyMode::Css)   ? "CSS-SF4"
                                                                      : modulation_name(raw_stats_.max_mod_bits);
-            write_fmt("dsl 0 is %s, line protocol is %s (%s, PHY: %s)\r\n",
+            write_fmt("DSL0 is %s, line protocol is %s (%s, %s, PHY: %s)\r\n",
                       !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
+                      dsl_cfg_.admin_up && linked ? "up" : "down",
                       !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
                       role_name(dsl_cfg_.role),
                       phy_mode_display_name(active_phy));
@@ -1832,12 +1708,12 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             if (net_cfg_.ip_addr != 0) {
                 char ip_s[16];
                 format_ipv4(net_cfg_.ip_addr, ip_s, sizeof(ip_s));
-                write_fmt("  Internet address is %s/%u\r\n",
+                write_fmt("  USB host IPv4 address is %s/%u\r\n",
                           ip_s, static_cast<unsigned>(netmask_to_prefix_len(net_cfg_.netmask)));
             } else {
-                write_str("  Internet protocol processing disabled\r\n");
+                write_str("  Host IPv4 address unassigned\r\n");
             }
-            write_fmt("  MTU 1500 bytes, BW 12000 Kbit/sec, DLY 1000 usec\r\n"
+            write_fmt("  MTU 1500 bytes, USB full-speed (12 Mbit/sec)\r\n"
                       "  Encapsulation ARPA, DHCP server %s (%u active %s)\r\n"
                       "     %lu packets input, %lu bytes\r\n"
                       "     %lu packets output, %lu bytes, %lu drops\r\n",
@@ -1854,16 +1730,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
     }
 
     if (std::strcmp(sub, "dsl") == 0) {
-        if (ntoks < 2) {
-            write_str("% Incomplete command. Use 'show dsl tones|scope|spectrum'.\r\n");
-            return;
-        }
-        int dm = match_cmd(toks[1], kShowDslSubCmds, sizeof(kShowDslSubCmds) / sizeof(kShowDslSubCmds[0]));
-        if (dm < 0) {
-            write_fmt("%% %s: \"%s\"\r\n", dm == -2 ? "Ambiguous command" : "Invalid input", toks[1]);
-            return;
-        }
-        const char* dsub = kShowDslSubCmds[dm].name;
+        const char* dsub = toks[1];
         if (has_stats_ && (raw_stats_.phy_mode == PhyMode::Digital ||
                            (raw_stats_.phy_mode == PhyMode::Css && std::strcmp(dsub, "tones") == 0))) {
             write_fmt("%% %s unavailable on %s.\r\n", dsub, phy_mode_display_name(raw_stats_.phy_mode));
@@ -1871,7 +1738,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         }
         if (std::strcmp(dsub, "tones") == 0) {
             const uint32_t eff_mask = has_stats_ ? phy_.live_cfg.tone_mask : dsl_cfg_.tone_mask;
-            bool brief = (ntoks >= 3 && iprefix(toks[2], "brief"));
+            bool brief = (ntoks >= 3 && iequals(toks[2], "brief"));
             if (brief) {
                 char bmap[kDmtLastTone - kDmtFirstTone + 2] = {};
                 size_t loaded = 0;
@@ -1957,7 +1824,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             return;
         }
         if (std::strcmp(dsub, "spectrum") == 0) {
-            bool brief = (ntoks >= 3 && iprefix(toks[2], "brief"));
+            bool brief = (ntoks >= 3 && iequals(toks[2], "brief"));
             if (brief) {
                 static constexpr char kLevels[] = " .:-=+*#%@";
                 char spark[kSpectrumBins + 1] = {};
@@ -2020,7 +1887,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
     }
 
     if (std::strcmp(sub, "messages") == 0) {
-        bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
+        bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         size_t start_i = (brief && msg_count_ > 5) ? (msg_count_ - 5) : 0;
         write_fmt("ARQ Messages (%u stored%s, status: %s):\r\n",
                   static_cast<unsigned>(msg_count_),
@@ -2042,8 +1909,8 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
     }
 
     if (std::strcmp(sub, "logging") == 0) {
-        bool csv = (ntoks >= 2 && iprefix(toks[1], "csv"));
-        bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
+        bool csv = (ntoks >= 2 && iequals(toks[1], "csv"));
+        bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         if (csv) {
             write_str("Time,Event\r\n");
             for (size_t i = 0; i < log_count_; ++i) {
@@ -2071,9 +1938,14 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
     }
 
     if (std::strcmp(sub, "running-config") == 0) {
-        bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
+        bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         write_str("Building configuration...\r\n\r\n");
-        cli_print_config_block(hostname_, dsl_cfg_, net_cfg_, brief);
+        if (ntoks >= 3 && iequals(toks[1], "interface")) {
+            size_t consumed = 0;
+            const int kind = parse_iface_name(toks+2, ntoks-2, consumed);
+            cli_print_interfaces(dsl_cfg_, net_cfg_, false, kind);
+            write_str("end\r\n");
+        } else cli_print_config_block(hostname_, dsl_cfg_, net_cfg_, brief);
         return;
     }
 
@@ -2087,7 +1959,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             write_str("startup-config is not present\r\n");
             return;
         }
-        bool brief = (ntoks >= 2 && iprefix(toks[1], "brief"));
+        bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         const char* host = saved.hostname[0] ? saved.hostname : default_node_name_;
         cli_print_config_block(host, saved.to_modem_config(), saved.to_net_config(), brief);
         return;
@@ -2096,7 +1968,6 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
 
 void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& cfg,
                                            const NetConfig& net_cfg, bool brief) {
-    const ModemConfig def{};
     const NetConfig ndef = NetConfig::default_for_role(cfg.role);
     write_str("!\r\n");
     if (!brief || net_cfg.dhcp_enabled != ndef.dhcp_enabled) {
@@ -2105,41 +1976,58 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
     if (!brief || std::strcmp(host, default_node_name_) != 0) {
         write_fmt("hostname %s\r\n!\r\n", host);
     }
-    write_str("interface DSL0\r\n");
-    write_fmt(" dsl role %s\r\n", cfg.role == NodeRole::Slave ? "slave" : "master");
-    if (cfg.role != NodeRole::Slave) {
-        if (!brief || cfg.snr_margin_db != def.snr_margin_db) {
-            write_fmt(" dsl target-snr-margin %u\r\n", static_cast<unsigned>(cfg.snr_margin_db));
-        }
-        if (!brief || cfg.max_mod_bits != def.max_mod_bits) {
-            write_fmt(" dsl max-modulation %s\r\n", mod_cli_name(cfg.max_mod_bits));
-        }
-        for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
-            if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
-            if (((cfg.tone_mask >> k) & 1u) == 0u) {
-                write_fmt(" no dsl tone %u\r\n", static_cast<unsigned>(k));
+    cli_print_interfaces(cfg, net_cfg, brief, 0);
+    if (net_cfg.gateway != 0) {
+        char gw_s[16];
+        format_ipv4(net_cfg.gateway, gw_s, sizeof(gw_s));
+        write_fmt("!\r\nip default-gateway %s\r\n", gw_s);
+    }
+    if (!brief && !net_cfg.gateway) write_str("!\r\nno ip default-gateway\r\n");
+    write_str("!\r\nend\r\n");
+}
+
+void SerialConsole::cli_print_interfaces(const ModemConfig& cfg, const NetConfig& net_cfg,
+                                         bool brief, int kind) {
+    const ModemConfig def{};
+    const NetConfig ndef = NetConfig::default_for_role(cfg.role);
+    if (kind != 2) {
+        write_str("interface DSL0\r\n");
+        write_fmt(" dsl role %s\r\n", cfg.role == NodeRole::Slave ? "slave" : "master");
+        if (cfg.role != NodeRole::Slave) {
+            if (!brief) write_str(" dsl tone all\r\n");
+            if (!brief || cfg.snr_margin_db != def.snr_margin_db) {
+                write_fmt(" dsl target-snr-margin %u\r\n", static_cast<unsigned>(cfg.snr_margin_db));
+            }
+            if (!brief || cfg.max_mod_bits != def.max_mod_bits) {
+                write_fmt(" dsl max-modulation %s\r\n", mod_cli_name(cfg.max_mod_bits));
+            }
+            for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+                if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
+                if (((cfg.tone_mask >> k) & 1u) == 0u) {
+                    write_fmt(" no dsl tone %u\r\n", static_cast<unsigned>(k));
+                }
             }
         }
-    }
-    if (!brief || cfg.sra_enabled != def.sra_enabled) {
-        write_fmt(" %sdsl sra\r\n", cfg.sra_enabled ? "" : "no ");
-    }
-    if (cfg.role != NodeRole::Slave && (!brief || cfg.phy_mode != def.phy_mode)) {
-        write_fmt(" dsl phy %s\r\n", phy_mode_cli_name(cfg.phy_mode));
-    }
-    if (!brief || cfg.tdd_slot_us != def.tdd_slot_us) {
-        write_fmt(" dsl tdd-timeout %lu\r\n", static_cast<unsigned long>(cfg.tdd_slot_us / 1000u));
-    }
-    if (!brief || cfg.stats_interval_us != def.stats_interval_us) {
-        write_fmt(" dsl stats-interval %lu\r\n", static_cast<unsigned long>(cfg.stats_interval_us / 1000u));
-    }
-    if (!brief || !cfg.admin_up) {
-        write_fmt(" %sshutdown\r\n", cfg.admin_up ? "no " : "");
+        if (!brief || cfg.sra_enabled != def.sra_enabled) {
+            write_fmt(" %sdsl sra\r\n", cfg.sra_enabled ? "" : "no ");
+        }
+        if (cfg.role != NodeRole::Slave && (!brief || cfg.phy_mode != def.phy_mode)) {
+            write_fmt(" dsl phy %s\r\n", phy_mode_cli_name(cfg.phy_mode));
+        }
+        if (!brief || cfg.tdd_slot_us != def.tdd_slot_us) {
+            write_fmt(" dsl tdd-timeout %lu\r\n", static_cast<unsigned long>(cfg.tdd_slot_us / 1000u));
+        }
+        if (!brief || cfg.stats_interval_us != def.stats_interval_us) {
+            write_fmt(" dsl stats-interval %lu\r\n", static_cast<unsigned long>(cfg.stats_interval_us / 1000u));
+        }
+        if (!brief || !cfg.admin_up) {
+            write_fmt(" %sshutdown\r\n", cfg.admin_up ? "no " : "");
+        }
     }
     const bool eth_non_default = (net_cfg.ip_addr != ndef.ip_addr) ||
                                  (net_cfg.netmask != ndef.netmask) ||
                                  (net_cfg.admin_up != ndef.admin_up);
-    if (!brief || eth_non_default) {
+    if (kind != 1 && (!brief || eth_non_default)) {
         write_str("!\r\ninterface Ethernet0\r\n");
         if (!brief || net_cfg.ip_addr != ndef.ip_addr || net_cfg.netmask != ndef.netmask) {
             if (net_cfg.ip_addr != 0) {
@@ -2155,12 +2043,6 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
             write_fmt(" %sshutdown\r\n", net_cfg.admin_up ? "no " : "");
         }
     }
-    if (net_cfg.gateway != 0) {
-        char gw_s[16];
-        format_ipv4(net_cfg.gateway, gw_s, sizeof(gw_s));
-        write_fmt("!\r\nip default-gateway %s\r\n", gw_s);
-    }
-    write_str("!\r\nend\r\n");
 }
 
 void SerialConsole::cli_start_ping(uint8_t count, uint64_t now_us) {
@@ -2257,34 +2139,12 @@ void SerialConsole::cli_finish_dial(uint64_t now_us, bool aborted, bool acked) {
 }
 
 void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us) {
-    if (ntoks == 0) {
-        write_str("% Incomplete command. Use 'test ?' (bandwidth | line | retrain | tones).\r\n");
-        return;
-    }
-    int m = match_cmd(toks[0], kTestSubCmds, sizeof(kTestSubCmds) / sizeof(kTestSubCmds[0]));
-    if (m == -2) {
-        write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
-        return;
-    }
-    if (m < 0) {
-        write_fmt("%% Invalid input detected at '%s'. Use 'test ?'.\r\n", toks[0]);
-        return;
-    }
-
-    const char* sub = kTestSubCmds[m].name;
+    const char* sub = toks[0];
     const bool linked = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
     const StatsSnapshot& s = smooth_stats_;
 
     if (std::strcmp(sub, "bandwidth") == 0) {
-        bool start = !st_running_;
-        if (ntoks >= 2) {
-            if (iprefix(toks[1], "start")) start = true;
-            else if (iprefix(toks[1], "stop")) start = false;
-            else {
-                write_fmt("%% Invalid argument '%s'. Use start or stop.\r\n", toks[1]);
-                return;
-            }
-        }
+        const bool start = ntoks == 1 ? !st_running_ : iequals(toks[1], "start");
         if (action_speedtest(start, now_us)) {
             write_str(start ? "Bandwidth test started (6 s TX + 6 s RX; 'show bandwidth' or Ctrl-C to stop).\r\n"
                             : "Bandwidth test stop requested.\r\n");
@@ -2327,7 +2187,7 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
             write_fmt("  %-20s %-18s [%s]\r\n", name, val, st);
         };
 
-        char v[32];
+        char v[48];
         write_str("Differential Copper Line Qualification Test (dsl 0):\r\n");
         check("Link state", link_state_name(raw_stats_.link_state), linked ? "PASS" : "FAIL");
 
@@ -2450,11 +2310,7 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
     }
 }
 
-void SerialConsole::cli_execute_dial(const char* const* /*toks*/, size_t ntoks, uint64_t now_us) {
-    if (ntoks > 0) {
-        write_str("% Usage: dial (takes no arguments; phones the Master over dsl 0).\r\n");
-        return;
-    }
+void SerialConsole::cli_execute_dial(uint64_t now_us) {
     if (dsl_cfg_.role != NodeRole::Slave) {
         write_str("% 'dial' is only available on the Slave to phone the Master.\r\n");
         return;
@@ -2477,16 +2333,7 @@ void SerialConsole::cli_execute_dial(const char* const* /*toks*/, size_t ntoks, 
 void SerialConsole::cli_execute_monitor(const char* const* toks, size_t ntoks, uint64_t now_us) {
     MonitorView view = MonitorView::Interface;
     if (ntoks >= 1) {
-        int m = match_cmd(toks[0], kMonitorSubCmds, sizeof(kMonitorSubCmds) / sizeof(kMonitorSubCmds[0]));
-        if (m == -2) {
-            write_fmt("%% Ambiguous command: \"%s\"\r\n", toks[0]);
-            return;
-        }
-        if (m < 0) {
-            write_fmt("%% Invalid input detected at '%s'. Use 'monitor ?'.\r\n", toks[0]);
-            return;
-        }
-        const char* sub = kMonitorSubCmds[m].name;
+        const char* sub = toks[0];
         if (std::strcmp(sub, "interface") == 0) view = MonitorView::Interface;
         else if (std::strcmp(sub, "tones") == 0) view = MonitorView::Tones;
         else if (std::strcmp(sub, "scope") == 0) view = MonitorView::Scope;

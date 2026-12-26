@@ -25,6 +25,7 @@ struct PersistedConfig {
     uint8_t phy_mode = static_cast<uint8_t>(PhyMode::Dmt);
     uint8_t dhcp_enabled = 1;
     uint8_t eth_admin_up = 1;
+    uint8_t padding[3] = {}; // Preserve v4 offsets and make CRC comparisons deterministic.
     uint32_t tone_mask = kDefaultToneMask;
     uint32_t tdd_slot_us = 120000;
     uint32_t stats_interval_us = 250000;

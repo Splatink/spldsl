@@ -41,10 +41,11 @@ struct SpeedTestSample {
 class SerialConsole {
 public:
     enum class CliMode : uint8_t {
-        Exec = 0,        // hostname#
-        Config = 1,      // hostname(config)#
-        ConfigIf = 2,    // hostname(config-if)#  (dsl 0)
-        ConfigIfEth = 3, // hostname(config-if)#  (ethernet 0)
+        User,            // hostname>
+        Exec,        // hostname#
+        Config,      // hostname(config)#
+        ConfigIf,    // hostname(config-if)#  (dsl 0)
+        ConfigIfEth, // hostname(config-if)#  (ethernet 0)
     };
 
     enum class MonitorView : uint8_t {
@@ -188,12 +189,13 @@ private:
     void handle_cli_key(int key, uint64_t now_us);
     void cli_print_prompt();
     void cli_redraw_line();
-    void cli_execute_line(const char* line, uint64_t now_us);
+    void cli_execute_line(const char* line, uint64_t now_us, size_t indent);
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, CliMode mode);
+    void cli_print_interfaces(const ModemConfig& cfg, const NetConfig& net_cfg, bool brief, int kind);
     void cli_print_config_block(const char* host, const ModemConfig& cfg,
                                 const NetConfig& net_cfg, bool brief);
-    void cli_execute_dial(const char* const* toks, size_t ntoks, uint64_t now_us);
+    void cli_execute_dial(uint64_t now_us);
     void cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_monitor(const char* const* toks, size_t ntoks, uint64_t now_us);
@@ -283,7 +285,27 @@ private:
     char chat_status_[40] = "ARQ ready";
 
     // CLI state
-    CliMode cli_mode_ = CliMode::Exec;
+    enum class Dialog { None, Configure, Copy, Erase, Save, Reload, Logging, Counters };
+    Dialog dialog_ = Dialog::None;
+    void cli_answer(const char* line, uint64_t now_us);
+    bool cli_save(uint64_t now_us);
+    void cli_page(size_t rows);
+    void cli_filter(const char* operation, const char* pattern);
+    bool last_cr_ = false;
+    bool overflow_ = false;
+    uint8_t terminal_length_ = 24;
+    // Buffer a single show command so the network and modem stay live at --More--.
+#if PICO_ON_DEVICE
+    static char output_[4096]; // One CDC console per device, in scratch X.
+#else
+    char output_[4096] = {};
+#endif
+    size_t output_len_ = 0;
+    size_t output_pos_ = 0;
+    bool collecting_ = false;
+    bool truncated_ = false;
+    uint32_t saved_crc_ = 0;
+    CliMode cli_mode_ = CliMode::User;
     MonitorView monitor_view_ = MonitorView::None;
     bool cli_term_monitor_ = true;
     char cli_line_[kMaxCliLine + 1] = {};

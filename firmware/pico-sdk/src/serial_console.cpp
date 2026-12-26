@@ -8,6 +8,10 @@
 
 namespace spldsl {
 
+#if PICO_ON_DEVICE
+char SerialConsole::output_[4096] __attribute__((section(".scratch_x.console")));
+#endif
+
 namespace {
 
 constexpr const char* kAnsiReset = "\x1b[0m";
@@ -46,6 +50,7 @@ SerialConsole::SerialConsole(const char* default_node_name, NodeRole default_rol
     dsl_cfg_.role = default_role;
     net_cfg_ = NetConfig::default_for_role(default_role);
     phy_.live_cfg = dsl_cfg_;
+    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_).crc32;
 }
 
 void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
@@ -56,12 +61,20 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
     dsl_cfg_ = cfg.to_modem_config();
     net_cfg_ = cfg.to_net_config();
     phy_.live_cfg = dsl_cfg_;
+    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_, net_cfg_).crc32;
     if (net_cfg_fn_) {
         net_cfg_fn_(net_cfg_, net_cfg_user_);
     }
 }
 
 void SerialConsole::write_raw(const uint8_t* data, size_t len) {
+    if (collecting_) {
+        const size_t n = std::min(len, sizeof(output_) - 1 - output_len_);
+        std::memcpy(output_ + output_len_, data, n);
+        output_len_ += n;
+        truncated_ |= n != len;
+        return;
+    }
     if (output_fn_ && data && len > 0) {
         output_fn_(data, len, user_);
     }
@@ -307,6 +320,11 @@ bool SerialConsole::action_send_text(const char* text, uint64_t now_us, uint16_t
 void SerialConsole::on_rx_byte(uint8_t b, uint64_t now_us) {
     if (boot_us_ == 0) boot_us_ = now_us;
 
+    if (b == '\n' && last_cr_) {
+        last_cr_ = false;
+        return;
+    }
+    last_cr_ = b == '\r';
     if (!session_active_) {
         if (b == '\r' || b == '\n' || b == 0x0C || b == 0x1B || (b >= 0x20 && b <= 0x7E)) {
             start_session(now_us, true);
@@ -356,6 +374,7 @@ void SerialConsole::on_rx_byte(uint8_t b, uint64_t now_us) {
 }
 
 void SerialConsole::on_usb_disconnected() {
+    last_cr_ = false;
     esc_state_ = 0;
     monitor_view_ = MonitorView::None;
     ping_active_ = false;
@@ -363,7 +382,7 @@ void SerialConsole::on_usb_disconnected() {
     dial_active_ = false;
     dial_acked_ = false;
     retrain_test_active_ = false;
-    cli_mode_ = CliMode::Exec;
+    cli_mode_ = CliMode::User;
     session_active_ = false;
 }
 
@@ -636,6 +655,13 @@ void SerialConsole::tick(uint64_t now_us, bool usb_connected) {
 void SerialConsole::start_session(uint64_t now_us, bool show_banner) {
     if (boot_us_ == 0) boot_us_ = now_us;
     session_active_ = true;
+    dialog_ = Dialog::None;
+    cli_mode_ = CliMode::User;
+    cli_hist_count_ = cli_hist_head_ = 0;
+    output_len_ = output_pos_ = 0;
+    overflow_ = false;
+    terminal_length_ = 24;
+    cli_term_monitor_ = true;
     esc_state_ = 0;
     cli_len_ = 0;
     cli_cursor_ = 0;
@@ -644,7 +670,7 @@ void SerialConsole::start_session(uint64_t now_us, bool show_banner) {
     write_str("\x1b[?25h");
     if (show_banner) {
         write_fmt("\r\n%sSPLDSL Mini-ADSL Console%s (%s, %s)\r\n"
-                  "Type '?' for help, 'configure terminal' for DSL settings.\r\n\r\n",
+                  "Type '?' for help or 'enable' for privileged EXEC.\r\n\r\n",
                   kAnsiBold, kAnsiReset, hostname_, role_name(dsl_cfg_.role));
     }
     cli_print_prompt();
@@ -660,7 +686,7 @@ void SerialConsole::end_session() {
     dial_active_ = false;
     dial_acked_ = false;
     retrain_test_active_ = false;
-    cli_mode_ = CliMode::Exec;
+    cli_mode_ = CliMode::User;
     if (session_active_) {
         write_str("\r\nConsole session closed. Press Enter to reconnect.\r\n");
     }

@@ -48,10 +48,30 @@ screen /dev/ttyACM0 115200
 # or: picocom -b 115200 /dev/ttyACM0
 ```
 
-Press **Enter** (or any printable key) to open the **Cisco IOS-like CLI** (`SPLDSL-RP2350-A#`); type `exit` to close the console session.
+Press **Enter** to open user EXEC (`>`). Use `enable` for privileged EXEC (`#`), `disable` to return, and `exit` or `logout` to close the session. Anyone with local USB access can enter privileged EXEC without a password. Disconnecting resets privileges, session history, paging and pending prompts.
 
-- **EXEC & Configuration modes**: `SPLDSL-RP2350-A#` → `configure terminal` → `(config)#` → `interface dsl 0` → `(config-if)#`. Supports prefix abbreviations (`sh int br`, `sh dsl t br`, `conf t`, `wr mem`), multi-level `?` context-sensitive help, `Tab` completion, arrow-key history, `!` comment lines (pasteable `show running-config`), `show interfaces [dsl 0] [brief|counters]`, `show dsl tones [brief] | scope [16|32|64] | spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]`, `show running-config [brief]`, `show startup-config [brief]`, `show version [brief]`, `write [memory]`, `erase startup-config`, `reboot`, `ping [1-20]`, `send <msg>`, `clear counters|dsl|logging|messages`, `terminal [no] monitor`, and `exit`.
-  - **Flash persistence**: `write memory` saves `running-config` (hostname and `dsl 0` profile) to the last 4 KB flash sector (CRC-32 verified and loaded automatically at boot); `show startup-config` inspects it and `erase startup-config` clears it.
+A typical session on the Master looks like this. The Slave uses the same commands with its own hostname.
+
+```text
+SPLDSL-RP2350-A>enable
+SPLDSL-RP2350-A#term len 0
+SPLDSL-RP2350-A#sh ip int br
+SPLDSL-RP2350-A#conf t
+Enter configuration commands, one per line.  End with CNTL/Z.
+SPLDSL-RP2350-A(config)#int d0
+SPLDSL-RP2350-A(config-if)#do sh run int d0
+SPLDSL-RP2350-A(config-if)#int e0
+SPLDSL-RP2350-A(config-if)#end
+SPLDSL-RP2350-A#sh run | include ^interface
+SPLDSL-RP2350-A#test dsl ping 4
+```
+
+- **Editing and help**. Use `sh?` for matching keywords, `show ?` for continuations, Tab for completion and arrows or Ctrl-P/N for history. Inspect the session with `show history`, `show terminal` and `show privilege`. Use `exit` to go up one configuration level, or `end` / Ctrl-Z to return to privileged EXEC. Paste the configuration body from the first `!` through `end` under `configure terminal`.
+- **Display**. The default length is 24 lines. At `--More--`, Space advances a page, Enter advances one line and `q` quits. Use `terminal length 0` for automation. A single `show` pipe supports `include`, `exclude` and `begin` with case-sensitive literal text and optional `^` and `$` anchors. Full IOS regular expressions are outside this subset. Use `terminal [no] monitor` for asynchronous notifications.
+- **Diagnostics**. Try `show interfaces [DSL0|Ethernet0] [brief|counters]`, `show dsl tones [brief]`, `show dsl scope [16|32|64]`, `show dsl spectrum [brief]`, `show bandwidth`, `show messages [brief]`, `show logging [brief|csv]` and `show version [brief]`. Use `clear counters` to reset relative counters after confirmation. `clear logging` asks before clearing the log buffer. `clear dsl` retrains the link.
+- **SPLDSL extensions**. `test dsl ping [1-20]` checks ARQ acknowledgements from the opposite modem. The default is five probes. Run ICMP ping from the attached computer. The Ethernet0 address is leased to that computer. `send <text>` sends up to 64 bytes to the peer.
+- **Configuration**. Inspect `show running-config [brief]`, `show running-config interface Ethernet0` and `show startup-config [brief]`. `copy running-config startup-config` asks for the destination filename. Enter accepts the default. `reload` offers to save modified settings before confirmation. `erase startup-config` requires confirmation. Ctrl-C cancels a dialog.
+  - **Flash persistence**: `write memory` saves `running-config` (hostname, DSL profile, Ethernet and DHCP settings) to the last 4 KB flash sector (CRC-32 verified and loaded automatically at boot); `show startup-config` inspects it and `erase startup-config` clears it.
   - **Diagnostic `test` suite**: `test bandwidth [start|stop]` (12 s bidirectional wire bandwidth test), `test line` (differential copper-line electrical/SNR qualification check), `test retrain` (timed DMT channel-sounding retrain verification), and `test tones` (per-tone SNR margin & active-carrier check).
   - **Dialing (OTE Ring)**: On the Slave in Showtime, `dial` sends an ARQ ring over the copper line to ring the Master's `GPIO14` piezo with the Greek OTE ring cadence.
   - **USB Ethernet IP & DHCP configuration (Cisco IOS)**:
@@ -59,7 +79,7 @@ Press **Enter** (or any printable key) to open the **Cisco IOS-like CLI** (`SPLD
     - In global config `(config)#`: `ip default-gateway <a.b.c.d>` / `no ip default-gateway` (DHCP Option 3) and `service dhcp` / `no service dhcp`.
     - Inspection & persistence: `show ip interface brief` (`sh ip int br`), `show ip dhcp binding`, `show interfaces Ethernet0`, `copy running-config startup-config` (or `write memory`), and `reload`.
     - Defaults are `10.77.0.1 255.255.255.0` (Master) and `10.77.0.2 255.255.255.0` (Slave) with `service dhcp` enabled.
-  - **Cisco-style live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
+  - **SPLDSL live `monitor`**: `monitor [interface|tones|scope|spectrum|counters]` opens a live-refreshing ANSI monitor updated on every telemetry tick, with interactive hotkeys (`1`–`5` switch views, `r` retrain, `c` clear counters, `q`/`Esc`/`Ctrl-C` exit).
   - **Live `interface dsl 0` line configuration**: `shutdown` / `no shutdown`, `dsl role <master|slave>`, `dsl sra` / `no dsl sra`, `dsl tdd-timeout <50-500>`, `dsl stats-interval <100-2000>`, `default`, and Master-authoritative line profile settings (`dsl phy <dmt|css|digital>` — default `dmt`, no auto-picking; `dsl target-snr-margin <0-12>`, `dsl max-modulation <bpsk|qpsk|16qam|64qam>`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>` — rejected on Slave so only real effective settings are accepted).
 
 ### Reading the line measurements
