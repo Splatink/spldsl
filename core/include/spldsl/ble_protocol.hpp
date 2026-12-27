@@ -13,6 +13,28 @@ constexpr const char* kBleCharTxUuid      = "7e570002-5b1d-4d51-a100-00000000000
 constexpr const char* kBleCharRxUuid      = "7e570003-5b1d-4d51-a100-000000000001";
 constexpr const char* kBleCharStatsUuid   = "7e570004-5b1d-4d51-a100-000000000001";
 
+// Wire layout of the extended line-configuration packet (BleMsgType::Config, action = 2).
+// SerialConsole::action_apply_config() encodes it and the firmware Core 1 handler decodes it.
+// Both sides must use these offsets: reading a field at the wrong offset silently applies an
+// unrelated value. Fields the transceiver does not model are still transmitted for wire
+// compatibility, and the receiver must ignore them rather than guess.
+namespace cfgpkt {
+
+constexpr size_t kTotalBytes = 17;
+
+constexpr size_t kRole            = 2;  // NodeRole
+constexpr size_t kAdminUp         = 3;  // 0 = administratively down
+constexpr size_t kSnrMarginDb     = 4;  // 0..12 dB
+constexpr size_t kMaxModBits      = 5;  // bits per tone
+constexpr size_t kSraEnabled      = 6;  // legacy TDD-DMT only
+constexpr size_t kToneMask        = 7;  // u32 LE, legacy tone mask
+constexpr size_t kTddSlotMs       = 11; // u16 LE, legacy TDD slot ceiling
+constexpr size_t kStatsIntervalMs = 13; // u16 LE, telemetry publish interval
+constexpr size_t kPhyMode         = 15; // legacy PHY selection
+constexpr size_t kVoicePolicy     = 16; // voice codec policy
+
+} // namespace cfgpkt
+
 constexpr uint8_t kStatsMagicV2 = 0xA6; // SPLDSL DMT/CSS telemetry format (214B base + 16B ext + 1B phy_mode + 2B voice)
 constexpr size_t kStatsPacketBytes = 233;
 constexpr size_t kSpeedTestPacketBytes = 21;
@@ -21,7 +43,7 @@ enum class BleMsgType : uint8_t {
     Text = 0x01,       // [type][seq_lo][seq_hi][utf8 bytes...]
     TextAck = 0x02,    // [type][seq_lo][seq_hi]
     Voice = 0x03,      // [type][codec_mode][seq][voice bytes...]
-    Config = 0x04,     // [type][action: 0=noop, 1=retrain, 2=full][role: 0=keep, 1=Master, 2=Slave][...]
+    Config = 0x04,     // [type][action: 0=noop, 1=retrain, 2=full][see cfgpkt for action=2]
     Ping = 0x05,       // [type][id]
     SpeedTest = 0x06,  // TX: [0x06][action: 0=stop, 1=start] | RX: [0x06][state][elapsed_ms:u16][tx_bytes:u32][tx_bps:u32][rx_bytes:u32][rx_bps:u32][phase:u8]
 };

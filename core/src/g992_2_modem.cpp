@@ -1470,6 +1470,30 @@ G992Telemetry G992Modem::telemetry() const {
     return t;
 }
 
+G992Modem::RxBand G992Modem::rx_band() const {
+    RxBand b;
+    b.sample_rate_hz = cfg_.rx_414k ? kRx414SampleRateHz : kUsSampleRateHz;
+    b.fft_n = cfg_.rx_414k ? kRx414FftN : kUsFftN;
+    const size_t first = rx_first_tone();
+    const size_t last = rx_last_tone();
+    b.first_tone = static_cast<uint16_t>(first);
+    // to_stats_snapshot() packs at most kDmtNumTones slots, so report the same count the
+    // consumer can actually read.
+    const size_t band = last >= first ? (last - first + 1) : 0;
+    b.num_tones = static_cast<uint16_t>(std::min(band, static_cast<size_t>(kDmtNumTones)));
+    b.pilot_tone = static_cast<uint16_t>(rx_pilot_tone());
+    return b;
+}
+
+float G992Modem::clock_drift_ppm() const {
+    // drift_per_symbol_ is a per-symbol sample offset, and the MEDLEY estimator rejects
+    // anything above 60e-6 * kRx414SymLen, so divide by the symbol length to get ppm.
+    const float sym_len = static_cast<float>(rx_sym_len());
+    if (sym_len <= 0.0f) return 0.0f;
+    const float ppm = (drift_per_symbol_ / sym_len) * 1.0e6f;
+    return std::fabs(ppm) <= 500.0f ? ppm : 0.0f; // also rejects a non-finite estimate
+}
+
 StatsSnapshot G992Modem::to_stats_snapshot() const {
     G992Telemetry t = telemetry();
     StatsSnapshot s{};
@@ -1483,19 +1507,21 @@ StatsSnapshot G992Modem::to_stats_snapshot() const {
     s.attenuation_db = t.attenuation_db;
     s.fec_corrected_total = t.rs_corrected_bytes;
     s.crc_errors_total = t.crc8_errors + t.rs_uncorrectable + t.atm_hec_errors;
+    s.clock_drift_ppm = clock_drift_ppm();
     s.tx_frames_total = t.superframes_tx;
     s.rx_frames_total = t.superframes_rx;
     std::memcpy(s.scope, last_scope_, sizeof(s.scope));
     std::memcpy(s.spectrum, last_spectrum_, sizeof(s.spectrum));
 
-    // Map first 32 tones of our active RX band into the 32-bin CLI telemetry snapshot.
-    size_t f0 = rx_first_tone();
-    for (size_t i = 0; i < kDmtNumTones; ++i) {
-        size_t k = f0 + i;
-        if (k < kDsNumTones) {
-            s.bits_per_tone[i] = t.bits_rx[k];
-            s.snr_per_tone[i] = t.snr_per_tone_q2[k];
-        }
+    // Pack the active RX band into snapshot slots 0..num_tones-1; slot i is G.992.2 tone
+    // (f0 + i). Slots past the band stay zero so no consumer can render out-of-band tones.
+    const size_t f0 = rx_first_tone();
+    const size_t band = static_cast<size_t>(rx_band().num_tones);
+    for (size_t i = 0; i < band && i < kDmtNumTones; ++i) {
+        const size_t k = f0 + i;
+        if (k >= kDsNumTones) break;
+        s.bits_per_tone[i] = t.bits_rx[k];
+        s.snr_per_tone[i] = t.snr_per_tone_q2[k];
     }
     return s;
 }

@@ -17,6 +17,30 @@ The goal is [ITU-T G.992.2 Annex A](https://www.itu.int/ITU-T/recommendations/re
 
 Run the native suite below. `test_g992_2` checks A43 timing, FFT output, ATM synchronization, exact bidirectional payloads and acknowledgements. The 414 kHz cases include 75% local echo, added noise, delayed arrivals and a 30 ppm relative clock offset. These are simulated channels. On the bench, check both consoles for nonzero reciprocal rates and verify bidirectional probes and received messages before claiming a live link.
 
+## Configuration and diagnostics on this branch
+
+The CLI keeps the Cisco-like surface but only offers what the G.992.2 transceiver actually applies, because accepting a command and discarding it would report success for a no-op. Under `interface dsl 0` these are the accepted settings:
+
+- `shutdown` / `no shutdown` — takes the transceiver Offline (TX High-Z) and back to the G.994.1 handshake.
+- `dsl target-snr-margin <0-12>` — target margin used by per-tone bit loading.
+- `dsl max-modulation <qpsk|16qam|64qam>` — per-tone bits cap. G.992.2 loads a minimum of 2 bits/tone, so `bpsk` is not offered.
+- `dsl stats-interval <100-2000>` — telemetry publish interval; applied without a retrain.
+
+The legacy TDD-DMT commands `dsl phy`, `dsl role`, `dsl sra`, `dsl tone`, `dsl tone-range` and `dsl tdd-timeout` are not in the grammar and are rejected with the `^` marker. The transceiver is full-duplex with a training-negotiated band, the node role is fixed per board by `SPLDSL_NODE_ROLE`, and there is no rate adaptation or tone masking. `show running-config` therefore prints only the settings above, so pasting the configuration body back under `configure terminal` is accepted.
+
+The target margin and modulation cap are **per board**. MSG1 advertises both, but the receiver does not apply the remote value, so set them on each board when you want a symmetric profile. A configuration saved by the older TDD-DMT firmware is normalized on load: PHY, SRA, tone mask and TDD slot are reset, and a stored BPSK cap is raised to the G.992.2 minimum.
+
+Diagnostics report the negotiated G.992.2 band rather than the legacy 250 kHz plan:
+
+- `show dsl tones [brief]` and `show dsl spectrum [brief]` label the active receive band by its real tone numbers and frequencies (4312.5 Hz spacing), mark the band pilot, and print the negotiated payload rate. Before training completes they say the band is not negotiated yet.
+- `test tones` reports the same band plus per-tone SNR extremes.
+- `test line` and `show interfaces` report link state, SNR, estimated attenuation and length, the MEDLEY clock-drift estimate, RX error rate and the DMA/ADC counters. `clock drift` reads `not yet estimated` until MEDLEY produces one.
+- Signal peak-to-peak, DC bias, edge rise time, preamble noise and the quiet floor are **not measured** by this firmware and are listed as not measured instead of being printed as readings.
+
+## Region
+
+The build targets G.992.2 **Annex A** with the G.994.1 A43 handshake, which is the correct variant for Greek/EU POTS lines: the downstream band is tones 32–127 (138.0–547.7 kHz) and the upstream band starts at tone 7 (30.1875 kHz), above the voice band, so no splitter is required. There is no region or annex switch in the firmware; Annex A is compiled in. Note that both Pico endpoints run the experimental narrow-band 414 kHz profile (upstream tones 7–17, downstream 37–47), which is a subset of Annex A shared only between two SPLDSL units and will not interoperate with an OTE DSLAM.
+
 ---
 
 # Main branch reference

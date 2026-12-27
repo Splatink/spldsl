@@ -132,6 +132,23 @@ public:
     const uint8_t* rx_bits_table() const { return bits_rx_; }
     const g994::HandshakeSession& g994_session() const { return g994_session_; }
 
+    // Description of the receive band that to_stats_snapshot() packs into StatsSnapshot
+    // slots 0..num_tones-1, so slot i corresponds to G.992.2 tone (first_tone + i).
+    // Tone spacing is sample_rate_hz / fft_n, which is 4312.5 Hz on both profiles.
+    struct RxBand {
+        uint32_t sample_rate_hz = 0;
+        uint32_t fft_n = 0;
+        uint16_t first_tone = 0;
+        uint16_t num_tones = 0;
+        uint16_t pilot_tone = 0;
+    };
+    RxBand rx_band() const;
+
+    // Sampling-clock offset in ppm measured from the MEDLEY phase slope. Returns 0.0
+    // until an estimate exists (before MEDLEY completes, or on the non-414 kHz profile),
+    // so callers must not present that as a measurement.
+    float clock_drift_ppm() const;
+
     uint32_t diag_cp_offset = 0;
 
 private:

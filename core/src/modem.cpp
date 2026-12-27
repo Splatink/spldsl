@@ -54,32 +54,35 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
             if (len >= 3) {
                 uint8_t action = data[1];
                 ModemConfig cfg = mac_.config();
-                if (action == 2 && len >= 15) {
-                    // Full DSL line configuration update:
-                    // [0x04][2][role][admin_up][snr_margin_db][max_mod_bits][sra_enabled]
-                    // [tone_mask:u32 LE][tdd_slot_ms:u16 LE][stats_interval_ms:u16 LE]
-                    if (data[2] == 1 || data[2] == 2) {
-                        cfg.role = static_cast<NodeRole>(data[2]);
+                if (action == 2 && len >= cfgpkt::kVoicePolicy + 1) {
+                    // Full DSL line configuration update; offsets are shared with
+                    // SerialConsole::action_apply_config() via spldsl::cfgpkt.
+                    if (data[cfgpkt::kRole] == 1 || data[cfgpkt::kRole] == 2) {
+                        cfg.role = static_cast<NodeRole>(data[cfgpkt::kRole]);
                     }
-                    cfg.admin_up = (data[3] != 0);
-                    cfg.snr_margin_db = std::min<uint8_t>(data[4], 12);
-                    uint8_t mb = data[5];
+                    cfg.admin_up = (data[cfgpkt::kAdminUp] != 0);
+                    cfg.snr_margin_db = std::min<uint8_t>(data[cfgpkt::kSnrMarginDb], 12);
+                    uint8_t mb = data[cfgpkt::kMaxModBits];
                     if (mb == 1 || mb == 2 || mb == 4 || mb == 6) cfg.max_mod_bits = mb;
-                    cfg.sra_enabled = (data[6] != 0);
-                    uint32_t mask = static_cast<uint32_t>(data[7]) |
-                                    (static_cast<uint32_t>(data[8]) << 8) |
-                                    (static_cast<uint32_t>(data[9]) << 16) |
-                                    (static_cast<uint32_t>(data[10]) << 24);
+                    cfg.sra_enabled = (data[cfgpkt::kSraEnabled] != 0);
+                    uint32_t mask = static_cast<uint32_t>(data[cfgpkt::kToneMask]) |
+                                    (static_cast<uint32_t>(data[cfgpkt::kToneMask + 1]) << 8) |
+                                    (static_cast<uint32_t>(data[cfgpkt::kToneMask + 2]) << 16) |
+                                    (static_cast<uint32_t>(data[cfgpkt::kToneMask + 3]) << 24);
                     cfg.tone_mask = mask & kDefaultToneMask;
-                    uint16_t tdd_ms = static_cast<uint16_t>(data[11]) | (static_cast<uint16_t>(data[12]) << 8);
-                    uint16_t st_ms = static_cast<uint16_t>(data[13]) | (static_cast<uint16_t>(data[14]) << 8);
+                    uint16_t tdd_ms = static_cast<uint16_t>(data[cfgpkt::kTddSlotMs]) |
+                                      (static_cast<uint16_t>(data[cfgpkt::kTddSlotMs + 1]) << 8);
+                    uint16_t st_ms = static_cast<uint16_t>(data[cfgpkt::kStatsIntervalMs]) |
+                                     (static_cast<uint16_t>(data[cfgpkt::kStatsIntervalMs + 1]) << 8);
                     cfg.tdd_slot_us = static_cast<uint32_t>(std::clamp<uint16_t>(tdd_ms, 50, 500)) * 1000u;
                     cfg.stats_interval_us = static_cast<uint32_t>(std::clamp<uint16_t>(st_ms, 100, 2000)) * 1000u;
-                    if (len >= 16 && data[15] <= static_cast<uint8_t>(PhyMode::Css)) {
-                        cfg.phy_mode = static_cast<PhyMode>(data[15]);
+                    if (len >= cfgpkt::kPhyMode + 1 &&
+                        data[cfgpkt::kPhyMode] <= static_cast<uint8_t>(PhyMode::Css)) {
+                        cfg.phy_mode = static_cast<PhyMode>(data[cfgpkt::kPhyMode]);
                     }
-                    if (len >= 17 && data[16] <= static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450)) {
-                        cfg.voice_codec_policy = static_cast<VoiceCodecPolicy>(data[16]);
+                    if (len >= cfgpkt::kVoicePolicy + 1 &&
+                        data[cfgpkt::kVoicePolicy] <= static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450)) {
+                        cfg.voice_codec_policy = static_cast<VoiceCodecPolicy>(data[cfgpkt::kVoicePolicy]);
                     }
                     set_config(cfg);
                 } else if (action <= 1) {

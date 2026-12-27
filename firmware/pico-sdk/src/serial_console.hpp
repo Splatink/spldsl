@@ -16,6 +16,16 @@ struct PhyCounters {
     uint32_t tx_dur_us = 0;
     uint32_t demod_us = 0;
     ModemConfig live_cfg = {};
+
+    // Receive band behind StatsSnapshot::snr_per_tone / bits_per_tone, which are packed
+    // into slots 0..rx_num_tones-1 so that slot i is G.992.2 tone (rx_first_tone + i).
+    // Tone spacing is rx_sample_rate_hz / rx_fft_n. Firmware-internal only: this struct
+    // is never serialized, so the telemetry wire format is unchanged.
+    uint32_t rx_sample_rate_hz = 0;
+    uint32_t rx_fft_n = 0;
+    uint16_t rx_first_tone = 0;
+    uint16_t rx_num_tones = 0;
+    uint16_t rx_pilot_tone = 0;
 };
 
 struct SpeedTestSample {

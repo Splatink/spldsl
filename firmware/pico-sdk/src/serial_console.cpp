@@ -59,6 +59,18 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
         std::snprintf(hostname_, sizeof(hostname_), "%s", cfg.hostname);
     }
     dsl_cfg_ = cfg.to_modem_config();
+    // The ITU-T G.992.2 (G.lite) build is full-duplex with a training-negotiated tone band,
+    // no PHY selection and no rate adaptation, and the node role is fixed per board at build
+    // time. Normalize settings an older firmware may have persisted so that
+    // `show running-config` and the banner cannot report values this transceiver never uses.
+    dsl_cfg_.role = default_role_;
+    dsl_cfg_.phy_mode = PhyMode::Dmt;
+    const ModemConfig defaults{};
+    dsl_cfg_.sra_enabled = defaults.sra_enabled;
+    dsl_cfg_.tone_mask = defaults.tone_mask;
+    dsl_cfg_.tdd_slot_us = defaults.tdd_slot_us;
+    // G.992.2 loads at least 2 bits/tone; an older build may have stored the BPSK value.
+    if (dsl_cfg_.max_mod_bits < 2) dsl_cfg_.max_mod_bits = 2;
     phy_.live_cfg = dsl_cfg_;
     saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_).crc32;
 }
@@ -221,24 +233,25 @@ bool SerialConsole::action_retrain(uint64_t now_us) {
 bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason) {
     uint16_t tdd_ms = static_cast<uint16_t>(std::clamp<uint32_t>(dsl_cfg_.tdd_slot_us / 1000u, 50u, 500u));
     uint16_t st_ms = static_cast<uint16_t>(std::clamp<uint32_t>(dsl_cfg_.stats_interval_us / 1000u, 100u, 2000u));
-    uint8_t pkt[17];
+    uint8_t pkt[cfgpkt::kTotalBytes];
+    std::memset(pkt, 0, sizeof(pkt));
     pkt[0] = static_cast<uint8_t>(BleMsgType::Config);
     pkt[1] = 2; // Extended full DSL config update
-    pkt[2] = static_cast<uint8_t>(dsl_cfg_.role);
-    pkt[3] = dsl_cfg_.admin_up ? 1 : 0;
-    pkt[4] = dsl_cfg_.snr_margin_db;
-    pkt[5] = dsl_cfg_.max_mod_bits;
-    pkt[6] = dsl_cfg_.sra_enabled ? 1 : 0;
-    pkt[7] = static_cast<uint8_t>(dsl_cfg_.tone_mask & 0xFFu);
-    pkt[8] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 8) & 0xFFu);
-    pkt[9] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 16) & 0xFFu);
-    pkt[10] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 24) & 0xFFu);
-    pkt[11] = static_cast<uint8_t>(tdd_ms & 0xFFu);
-    pkt[12] = static_cast<uint8_t>((tdd_ms >> 8) & 0xFFu);
-    pkt[13] = static_cast<uint8_t>(st_ms & 0xFFu);
-    pkt[14] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
-    pkt[15] = static_cast<uint8_t>(dsl_cfg_.phy_mode);
-    pkt[16] = 0;
+    pkt[cfgpkt::kRole] = static_cast<uint8_t>(dsl_cfg_.role);
+    pkt[cfgpkt::kAdminUp] = dsl_cfg_.admin_up ? 1 : 0;
+    pkt[cfgpkt::kSnrMarginDb] = dsl_cfg_.snr_margin_db;
+    pkt[cfgpkt::kMaxModBits] = dsl_cfg_.max_mod_bits;
+    pkt[cfgpkt::kSraEnabled] = dsl_cfg_.sra_enabled ? 1 : 0;
+    pkt[cfgpkt::kToneMask + 0] = static_cast<uint8_t>(dsl_cfg_.tone_mask & 0xFFu);
+    pkt[cfgpkt::kToneMask + 1] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 8) & 0xFFu);
+    pkt[cfgpkt::kToneMask + 2] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 16) & 0xFFu);
+    pkt[cfgpkt::kToneMask + 3] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 24) & 0xFFu);
+    pkt[cfgpkt::kTddSlotMs] = static_cast<uint8_t>(tdd_ms & 0xFFu);
+    pkt[cfgpkt::kTddSlotMs + 1] = static_cast<uint8_t>((tdd_ms >> 8) & 0xFFu);
+    pkt[cfgpkt::kStatsIntervalMs] = static_cast<uint8_t>(st_ms & 0xFFu);
+    pkt[cfgpkt::kStatsIntervalMs + 1] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
+    pkt[cfgpkt::kPhyMode] = static_cast<uint8_t>(dsl_cfg_.phy_mode);
+    pkt[cfgpkt::kVoicePolicy] = static_cast<uint8_t>(dsl_cfg_.voice_codec_policy);
     bool ok = tx_fn_ ? tx_fn_(pkt, sizeof(pkt), user_) : false;
     if (ok && log_reason) {
         add_log(now_us, "%s", log_reason);

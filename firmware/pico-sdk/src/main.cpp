@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include "hardware/clocks.h"
@@ -145,10 +146,49 @@ volatile uint32_t g_demod_us = 0;
 volatile uint8_t g_active_snr_margin = 2;
 volatile uint8_t g_active_max_mod = 6;
 volatile uint32_t g_active_tone_mask = spldsl::kDefaultToneMask;
+// Active RX band behind the packed per-tone telemetry, published by Core 1 so that Core 0
+// never reads modem state directly. Slot i of the snapshot is tone (rx_first_tone + i).
+volatile uint32_t g_rx_sample_rate_hz = 0;
+volatile uint32_t g_rx_fft_n = 0;
+volatile uint16_t g_rx_first_tone = 0;
+volatile uint16_t g_rx_num_tones = 0;
+volatile uint16_t g_rx_pilot_tone = 0;
 spldsl::ModemConfig g_boot_modem_cfg = {};
+// Telemetry publish interval, updated from the CLI while running.
+volatile uint32_t g_stats_interval_us = 250000;
 
 void core1_host_rx_cb(const uint8_t* data, size_t len, void* /*user*/) {
     g_c1_to_c0_rx.push(data, len);
+}
+
+// Apply one extended line-config packet built by SerialConsole::action_apply_config().
+// Field offsets come from spldsl::cfgpkt so both sides of the wire format stay aligned.
+// Only fields the ITU-T G.992.2 transceiver actually models are applied here. That build is
+// full-duplex with a profile-negotiated band and a build-time role, so the legacy
+// sra_enabled, tone_mask, tdd_slot_ms, phy_mode and voice_codec_policy fields are
+// deliberately ignored; the CLI grammar does not offer those commands.
+void apply_extended_config(spldsl::g992::G992Modem& modem, const uint8_t* pkt, size_t len) {
+    if (len < spldsl::cfgpkt::kVoicePolicy + 1) return;
+
+    auto c = modem.config();
+
+    const bool admin_up = (pkt[spldsl::cfgpkt::kAdminUp] != 0);
+    if (admin_up != c.admin_up) c.admin_up = admin_up;
+
+    c.target_snr_margin_db = std::min<uint8_t>(pkt[spldsl::cfgpkt::kSnrMarginDb], 12);
+
+    // G.992.2 loads 2..8 bits/tone. The CLI only offers values inside that range on this
+    // build, so anything else is refused instead of being substituted.
+    const uint8_t mb = pkt[spldsl::cfgpkt::kMaxModBits];
+    if (mb >= spldsl::g992::kMinToneBits && mb <= spldsl::g992::kMaxToneBits) {
+        c.max_bits_per_tone = mb;
+    }
+    modem.set_config(c);
+
+    // stats_interval_ms drives the Core 0 -> CLI telemetry publish rate.
+    const uint16_t st_ms = static_cast<uint16_t>(pkt[spldsl::cfgpkt::kStatsIntervalMs]) |
+                           (static_cast<uint16_t>(pkt[spldsl::cfgpkt::kStatsIntervalMs + 1]) << 8);
+    g_stats_interval_us = std::clamp<uint32_t>(st_ms, 100u, 2000u) * 1000u;
 }
 
 // Core 1: Dedicated real-time ITU-T G.994.1 + G.992.2 (G.lite Annex A) full-duplex modem.
@@ -163,7 +203,7 @@ void core1_entry() {
     gcfg.medley_capacity = sizeof(training) / sizeof(training[0]);
     gcfg.rx_414k = true;
     gcfg.admin_up = g_boot_modem_cfg.admin_up;
-    gcfg.target_snr_margin_db = (g_boot_modem_cfg.snr_margin_db > 0) ? g_boot_modem_cfg.snr_margin_db : 6;
+    gcfg.target_snr_margin_db = std::min<uint8_t>(g_boot_modem_cfg.snr_margin_db, 12);
     gcfg.max_bits_per_tone = (g_boot_modem_cfg.max_mod_bits >= 2 && g_boot_modem_cfg.max_mod_bits <= 8)
                                  ? g_boot_modem_cfg.max_mod_bits : 6;
     gcfg.rs_parity_bytes = 4;
@@ -187,17 +227,9 @@ void core1_entry() {
         // Drain Core 0 -> Core 1 CLI/host commands.
         size_t len = 0;
         while (g_c0_to_c1_tx.pop(host_tx_buf, sizeof(host_tx_buf), len)) {
-            if (len >= 2 && host_tx_buf[0] == static_cast<uint8_t>(spldsl::BleMsgType::Config)) {
-                if (host_tx_buf[1] == 2 && len >= 14) {
-                    // Full config update from CLI (admin_up, target margin, max_mod_bits).
-                    auto c = modem.config();
-                    c.admin_up = (host_tx_buf[11] != 0);
-                    if (host_tx_buf[12] <= 12) c.target_snr_margin_db = host_tx_buf[12];
-                    if (host_tx_buf[13] >= 2 && host_tx_buf[13] <= 8) c.max_bits_per_tone = host_tx_buf[13];
-                    modem.set_config(c);
-                } else {
-                    modem.on_host_tx_write(host_tx_buf, len, now_us);
-                }
+            if (len >= 2 && host_tx_buf[0] == static_cast<uint8_t>(spldsl::BleMsgType::Config) &&
+                host_tx_buf[1] == 2) {
+                apply_extended_config(modem, host_tx_buf, len);
             } else {
                 modem.on_host_tx_write(host_tx_buf, len, now_us);
             }
@@ -233,7 +265,7 @@ void core1_entry() {
         }
 
         // Publish telemetry snapshot to Core 0 at 4 Hz.
-        if (now_us - last_stats_us >= g_boot_modem_cfg.stats_interval_us) {
+        if (now_us - last_stats_us >= g_stats_interval_us) {
             last_stats_us = now_us;
             auto snap = modem.to_stats_snapshot();
             g_c1_to_c0_stats.publish(snap);
@@ -256,6 +288,12 @@ void core1_entry() {
             g_tx_stalls = g_fdd_hal.tx_stall_count();
             g_active_snr_margin = modem.config().target_snr_margin_db;
             g_active_max_mod = modem.config().max_bits_per_tone;
+            const auto band = modem.rx_band();
+            g_rx_sample_rate_hz = band.sample_rate_hz;
+            g_rx_fft_n = band.fft_n;
+            g_rx_first_tone = band.first_tone;
+            g_rx_num_tones = band.num_tones;
+            g_rx_pilot_tone = band.pilot_tone;
         }
     }
 }
@@ -315,6 +353,12 @@ spldsl::PhyCounters snapshot_phy_counters() {
     phy.live_cfg.snr_margin_db = g_active_snr_margin;
     phy.live_cfg.max_mod_bits = g_active_max_mod;
     phy.live_cfg.tone_mask = g_active_tone_mask;
+    // Describe the RX band behind the packed per-tone telemetry so the CLI can label tones.
+    phy.rx_sample_rate_hz = g_rx_sample_rate_hz;
+    phy.rx_fft_n = g_rx_fft_n;
+    phy.rx_first_tone = g_rx_first_tone;
+    phy.rx_num_tones = g_rx_num_tones;
+    phy.rx_pilot_tone = g_rx_pilot_tone;
     return phy;
 }
 
@@ -363,6 +407,8 @@ int main() {
     if (has_saved_cfg) {
         g_boot_modem_cfg = saved_cfg.to_modem_config();
     }
+    // Seed the live telemetry interval from the resolved boot configuration.
+    g_stats_interval_us = g_boot_modem_cfg.stats_interval_us;
 
     // Launch real-time modem on Core 1 with explicit 24 KB static stack.
     multicore_launch_core1_with_stack(core1_entry, g_core1_stack, sizeof(g_core1_stack));
