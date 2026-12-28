@@ -95,6 +95,11 @@ void PicoFddHal::set_offline() {
     }
 }
 
+void PicoFddHal::set_block_sizes(size_t tx_samples, size_t rx_samples) {
+    if (tx_samples > 0) tx_block_samples_ = tx_samples;
+    if (rx_samples > 0) rx_block_samples_ = rx_samples;
+}
+
 void PicoFddHal::configure_phase(bool g994_mode) {
     set_offline();
     g994_mode_ = g994_mode;

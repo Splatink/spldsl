@@ -27,6 +27,8 @@ public:
 
     // Switch between G.994.1 (539.0625 baud) and G.992.2 DMT (4058.8235 sym/s, 246.377 us).
     void configure_phase(bool g994_mode);
+    // Update DMT block samples when the cyclic prefix is introduced/removed.
+    void set_block_sizes(size_t tx_samples, size_t rx_samples);
 
     // Stop TX/RX and put TX pins into High-Z (used when interface is shutdown).
     void set_offline();

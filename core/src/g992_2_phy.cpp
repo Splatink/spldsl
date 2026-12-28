@@ -243,26 +243,6 @@ static inline Gf256Tables& gf() {
     return g_gf_tables;
 }
 
-// Gray-coded 1D PAM levels for rectangular QAM (2, 4, 6, 8 bits).
-int pam_encode(int bits_per_axis, uint16_t v) {
-    // Convert binary to Gray, then map to odd integers -(M-1)..+(M-1).
-    uint16_t g = v ^ (v >> 1);
-    int m = 1 << bits_per_axis;
-    return 2 * static_cast<int>(g) - (m - 1);
-}
-
-static inline uint16_t pam_decode(int bits_per_axis, float x) {
-    int m = 1 << bits_per_axis;
-    float f = (x + static_cast<float>(m - 1)) * 0.5f;
-    int idx = static_cast<int>(f >= 0.0f ? (f + 0.5f) : (f - 0.5f));
-    if (idx < 0) idx = 0;
-    if (idx >= m) idx = m - 1;
-    uint16_t g = static_cast<uint16_t>(idx);
-    uint16_t b = g;
-    for (int s = 1; s < bits_per_axis; ++s) b ^= (g >> s);
-    return b;
-}
-
 } // namespace
 
 void SPLDSL_RAM_FUNC(real_ifft_256)(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale) {
@@ -392,7 +372,7 @@ void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF to
 }
 
 uint8_t SPLDSL_RAM_FUNC(InitPrbs9::next_bit)() {
-    // ITU-T G.992.2 Section 10.2: d_n = d_{n-4} XOR d_{n-9}, period 511.
+    // ITU-T G.992.2 Section 7.10.5: DPRD d1..d9=1, d_n=d_(n-4)^d_(n-9), period 511.
     uint8_t out = static_cast<uint8_t>((reg_ >> 8) & 1u);
     uint8_t fb = static_cast<uint8_t>(((reg_ >> 8) ^ (reg_ >> 3)) & 1u);
     reg_ = static_cast<uint16_t>(((reg_ << 1) | fb) & 0x1FFu);
@@ -402,9 +382,109 @@ uint8_t SPLDSL_RAM_FUNC(InitPrbs9::next_bit)() {
 ComplexF SPLDSL_RAM_FUNC(InitPrbs9::next_4qam)() {
     uint8_t b0 = next_bit();
     uint8_t b1 = next_bit();
-    // Unit-energy 4-QAM: (+/-0.7071, +/-0.7071)
-    constexpr float kInvSqrt2 = 0.7071067811865475f;
-    return {b0 ? -kInvSqrt2 : kInvSqrt2, b1 ? -kInvSqrt2 : kInvSqrt2};
+    return g992_4qam_from_bits(b0, b1);
+}
+
+namespace {
+// Precomputed 511-bit DPRD and 63-bit UPRD periods in SRAM (zero flash access in hot path).
+uint8_t SPLDSL_RAM_DATA("g992_ds_prbs") g_ds_prbs[511];
+uint8_t SPLDSL_RAM_DATA("g992_us_prbs") g_us_prbs[63];
+bool g_prbs_inited = false;
+
+void init_prbs_tables() {
+    if (g_prbs_inited) return;
+    // Downstream: d1..d9=1; recurrence d_n = d_{n-4} ^ d_{n-9}.
+    uint8_t ds[511 + 16] = {};
+    for (int i = 0; i < 9; ++i) ds[i] = 1;
+    for (int n = 9; n < 511; ++n)
+        ds[n] = static_cast<uint8_t>(ds[n - 4] ^ ds[n - 9]);
+    for (int i = 0; i < 511; ++i) g_ds_prbs[i] = ds[i];
+
+    // Upstream: d1..d6=1; recurrence d_n = d_{n-5} ^ d_{n-6}.
+    uint8_t us[63 + 16] = {};
+    for (int i = 0; i < 6; ++i) us[i] = 1;
+    for (int n = 6; n < 63; ++n)
+        us[n] = static_cast<uint8_t>(us[n - 5] ^ us[n - 6]);
+    for (int i = 0; i < 63; ++i) g_us_prbs[i] = us[i];
+    g_prbs_inited = true;
+}
+} // namespace
+
+uint8_t g992_ds_prbs_bit(uint32_t index) {
+    if (!g_prbs_inited) init_prbs_tables();
+    return g_ds_prbs[index % 511u];
+}
+
+uint8_t g992_us_prbs_bit(uint32_t index) {
+    if (!g_prbs_inited) init_prbs_tables();
+    return g_us_prbs[index % 63u];
+}
+
+ComplexF g992_4qam_from_bits(uint8_t b0, uint8_t b1, bool invert) {
+    // Table 9: 00=++, 01=+-, 11=--, 10=-+. b0 sets X sign, b1 sets Y sign (1 -> -).
+    float x = b0 ? -1.0f : 1.0f;
+    float y = b1 ? -1.0f : 1.0f;
+    if (invert) { x = -x; y = -y; }
+    return {x, y};
+}
+
+void g992_ds_sync_symbol(ComplexF out[kDsNumTones], bool invert, bool mask_inactive,
+                         size_t first_tone, size_t last_tone) {
+    std::memset(out, 0, kDsNumTones * sizeof(ComplexF));
+    for (size_t k = 1; k < kDsNumTones; ++k) {
+        if (mask_inactive && (k < first_tone || k > last_tone)) continue;
+        if (k == kDsPilotTone) {
+            // Bits 129 and 130 (tone 64) are overwritten by {0,0} -> (+,+).
+            out[k] = {1.0f, 1.0f};
+            if (invert) {
+                // C-SEGUE leaves the pilot tone un-inverted (7.10.3 / 11.9.1).
+                out[k] = {1.0f, 1.0f};
+            }
+            continue;
+        }
+        uint8_t b0 = g992_ds_prbs_bit(2u * static_cast<uint32_t>(k));
+        uint8_t b1 = g992_ds_prbs_bit(2u * static_cast<uint32_t>(k) + 1u);
+        out[k] = g992_4qam_from_bits(b0, b1, invert);
+    }
+}
+
+void g992_us_sync_symbol(ComplexF out[kUsNumTones], bool invert, bool mask_inactive,
+                         size_t first_tone, size_t last_tone) {
+    std::memset(out, 0, kUsNumTones * sizeof(ComplexF));
+    for (size_t k = 1; k < kUsNumTones; ++k) {
+        if (mask_inactive && (k < first_tone || k > last_tone)) continue;
+        uint8_t b0 = g992_us_prbs_bit(2u * static_cast<uint32_t>(k));
+        uint8_t b1 = g992_us_prbs_bit(2u * static_cast<uint32_t>(k) + 1u);
+        out[k] = g992_4qam_from_bits(b0, b1, invert);
+    }
+}
+
+void g992_ds_medley_symbol(ComplexF out[kDsNumTones], uint32_t symbol_index, bool mask_inactive,
+                           size_t first_tone, size_t last_tone) {
+    std::memset(out, 0, kDsNumTones * sizeof(ComplexF));
+    const uint32_t base = symbol_index * 256u; // 256 bits per downstream DMT symbol
+    for (size_t k = 1; k < kDsNumTones; ++k) {
+        if (mask_inactive && (k < first_tone || k > last_tone)) continue;
+        if (k == kDsPilotTone) {
+            out[k] = {1.0f, 1.0f};
+            continue;
+        }
+        uint8_t b0 = g992_ds_prbs_bit(base + 2u * static_cast<uint32_t>(k));
+        uint8_t b1 = g992_ds_prbs_bit(base + 2u * static_cast<uint32_t>(k) + 1u);
+        out[k] = g992_4qam_from_bits(b0, b1);
+    }
+}
+
+void g992_us_medley_symbol(ComplexF out[kUsNumTones], uint32_t symbol_index, bool mask_inactive,
+                           size_t first_tone, size_t last_tone) {
+    std::memset(out, 0, kUsNumTones * sizeof(ComplexF));
+    const uint32_t base = symbol_index * 64u; // 64 bits per upstream DMT symbol
+    for (size_t k = 1; k < kUsNumTones; ++k) {
+        if (mask_inactive && (k < first_tone || k > last_tone)) continue;
+        uint8_t b0 = g992_us_prbs_bit(base + 2u * static_cast<uint32_t>(k));
+        uint8_t b1 = g992_us_prbs_bit(base + 2u * static_cast<uint32_t>(k) + 1u);
+        out[k] = g992_4qam_from_bits(b0, b1);
+    }
 }
 
 uint8_t ShowtimeScrambler23::scramble_bit(uint8_t in_bit) {
@@ -478,31 +558,63 @@ static constexpr float SPLDSL_RAM_DATA("qam_norm") kQamNorm[9] = {
     0.076696499f  // 1/sqrt(170)
 };
 
+// ITU-T G.992.2 Section 7.8 constellation mapping.  b0 is the first bit extracted
+// (v0) and is the LSB of `bits`. Coordinates are the raw odd integers from the spec;
+// gain scaling gi is applied separately by the modem.
+static inline void qam_coords_from_bits(const uint8_t* v, int b, int& x, int& y) {
+    if ((b & 1) == 0) {
+        // Top two bits are the sign bits for X (v[b-1]) and Y (v[b-2]).
+        x = v[b - 1] ? -1 : 1;
+        y = v[b - 2] ? -1 : 1;
+        for (int p = b - 3; p >= 1; p -= 2) {
+            x = 2 * x + (v[p] ? 1 : -1);
+            y = 2 * y + (v[p - 1] ? 1 : -1);
+        }
+    } else {
+        // Base 3-bit cross constellation from Figure 14.
+        int n3 = (v[b - 1] << 2) | (v[b - 2] << 1) | v[b - 3];
+        static constexpr int8_t kX3[8] = { 1,  1, -1, -1, -3,  1, -1,  3};
+        static constexpr int8_t kY3[8] = { 1, -1,  1, -1,  1,  3, -3, -1};
+        x = kX3[n3];
+        y = kY3[n3];
+        for (int p = b - 4; p >= 1; p -= 2) {
+            x = 2 * x + (v[p] ? 1 : -1);
+            y = 2 * y + (v[p - 1] ? 1 : -1);
+        }
+    }
+}
+
 ComplexF SPLDSL_RAM_FUNC(qam_encode)(uint8_t num_bits, uint16_t bits) {
     if (num_bits < 2 || num_bits > 8) return {0.0f, 0.0f};
-    const float norm = kQamNorm[num_bits];
-    if ((num_bits & 1u) == 0) {
-        int half = num_bits >> 1;
-        uint16_t mask = static_cast<uint16_t>((1u << half) - 1u);
-        int i_val = pam_encode(half, bits & mask);
-        int q_val = pam_encode(half, (bits >> half) & mask);
-        return {static_cast<float>(i_val) * norm, static_cast<float>(q_val) * norm};
-    }
+    uint8_t v[8] = {};
+    for (uint8_t i = 0; i < num_bits; ++i) v[i] = static_cast<uint8_t>((bits >> i) & 1u);
+    int x = 0, y = 0;
+    qam_coords_from_bits(v, num_bits, x, y);
+    return {static_cast<float>(x), static_cast<float>(y)};
+}
 
-    if (num_bits == 3) {
-        static constexpr int8_t kI[8] = { 1, -1,  1, -1,  3, -3,  1, -1};
-        static constexpr int8_t kQ[8] = { 1,  1, -1, -1,  1, -1,  3, -3};
-        uint8_t idx = static_cast<uint8_t>(bits & 7u);
-        return {static_cast<float>(kI[idx]) * norm, static_cast<float>(kQ[idx]) * norm};
+static inline int quantize_odd(float x, int max_abs) {
+    // Nearest odd integer in [-max_abs, max_abs].
+    int n = static_cast<int>(std::lround(x));
+    if (n > max_abs) n = max_abs;
+    else if (n < -max_abs) n = -max_abs;
+    if ((n & 1) == 0) {
+        // Choose the adjacent odd with smaller squared error.
+        if (x >= 0.0f) {
+            if (n + 1 <= max_abs && (x - (n - 1)) * (x - (n - 1)) >= (x - (n + 1)) * (x - (n + 1)))
+                n = n + 1;
+            else
+                n = n - 1;
+        } else {
+            if (n - 1 >= -max_abs && (x - (n + 1)) * (x - (n + 1)) >= (x - (n - 1)) * (x - (n - 1)))
+                n = n - 1;
+            else
+                n = n + 1;
+        }
+        if (n > max_abs) n = max_abs;
+        if (n < -max_abs) n = -max_abs;
     }
-
-    int bx = (num_bits + 1) >> 1;
-    int by = num_bits >> 1;
-    uint16_t mx = static_cast<uint16_t>((1u << bx) - 1u);
-    uint16_t my = static_cast<uint16_t>((1u << by) - 1u);
-    int i_val = pam_encode(bx, bits & mx);
-    int q_val = pam_encode(by, (bits >> bx) & my);
-    return {static_cast<float>(i_val) * norm, static_cast<float>(q_val) * norm};
+    return n;
 }
 
 uint16_t SPLDSL_RAM_FUNC(qam_decode)(uint8_t num_bits, ComplexF pt, float* out_err_sq) {
@@ -510,42 +622,42 @@ uint16_t SPLDSL_RAM_FUNC(qam_decode)(uint8_t num_bits, ComplexF pt, float* out_e
         if (out_err_sq) *out_err_sq = 0.0f;
         return 0;
     }
-
     uint16_t best_bits = 0;
-    const float scale = kQamScale[num_bits];
+    float best_d = 1e30f;
     if ((num_bits & 1u) == 0) {
         int half = num_bits >> 1;
-        uint16_t bi = pam_decode(half, pt.re * scale);
-        uint16_t bq = pam_decode(half, pt.im * scale);
-        best_bits = static_cast<uint16_t>(bi | (bq << half));
-    } else if (num_bits == 3) {
-        float best_d = 1e30f;
-        for (uint16_t v = 0; v < 8; ++v) {
-            ComplexF ref = qam_encode(3, v);
-            float dr = pt.re - ref.re;
-            float di = pt.im - ref.im;
-            float d = dr * dr + di * di;
-            if (d < best_d) {
-                best_d = d;
-                best_bits = v;
-            }
+        int max_abs = (1 << half) - 1;
+        int x = quantize_odd(pt.re, max_abs);
+        int y = quantize_odd(pt.im, max_abs);
+        // Convert signed odd coordinates back to the spec bit arrangement.
+        uint16_t ux = static_cast<uint16_t>(x) & static_cast<uint16_t>((1u << (half + 1)) - 1u);
+        uint16_t uy = static_cast<uint16_t>(y) & static_cast<uint16_t>((1u << (half + 1)) - 1u);
+        uint16_t b = 0;
+        for (int p = 1; p <= half; ++p) {
+            if ((ux >> p) & 1u) b |= static_cast<uint16_t>(1u << (2 * p - 1));
+            if ((uy >> p) & 1u) b |= static_cast<uint16_t>(1u << (2 * p - 2));
         }
-        if (out_err_sq) *out_err_sq = best_d;
+        best_bits = b;
+        if (out_err_sq) {
+            ComplexF ref = qam_encode(num_bits, best_bits);
+            float dr = pt.re - ref.re, di = pt.im - ref.im;
+            *out_err_sq = dr * dr + di * di;
+        }
         return best_bits;
-    } else {
-        int bx = (num_bits + 1) >> 1;
-        int by = num_bits >> 1;
-        uint16_t bi = pam_decode(bx, pt.re * scale);
-        uint16_t bq = pam_decode(by, pt.im * scale);
-        best_bits = static_cast<uint16_t>(bi | (bq << bx));
     }
 
-    if (out_err_sq) {
-        ComplexF ref = qam_encode(num_bits, best_bits);
-        float dr = pt.re - ref.re;
-        float di = pt.im - ref.im;
-        *out_err_sq = dr * dr + di * di;
+    // Odd-bit constellations (3,5,7): search the small finite constellation.
+    const uint16_t total = static_cast<uint16_t>(1u << num_bits);
+    for (uint16_t v = 0; v < total; ++v) {
+        ComplexF ref = qam_encode(num_bits, v);
+        float dr = pt.re - ref.re, di = pt.im - ref.im;
+        float d = dr * dr + di * di;
+        if (d < best_d) {
+            best_d = d;
+            best_bits = v;
+        }
     }
+    if (out_err_sq) *out_err_sq = best_d;
     return best_bits;
 }
 
@@ -710,12 +822,28 @@ int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) 
 }
 
 uint8_t SPLDSL_RAM_FUNC(crc8_g992)(const uint8_t* data, size_t len, uint8_t init) {
+    // G.992.2 Section 7.3.3.1.2: G(D)=D^8+D^4+D^3+D^2+1 (0x1D), bytes clocked LSB first.
     uint8_t crc = init;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t byte = data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint8_t bit = static_cast<uint8_t>((byte >> b) & 1u);
+            uint8_t fb = static_cast<uint8_t>(((crc >> 7) & 1u) ^ bit);
+            crc = static_cast<uint8_t>(crc << 1);
+            if (fb) crc ^= 0x1Du;
+        }
+    }
+    return crc;
+}
+
+uint8_t SPLDSL_RAM_FUNC(crc8_hec)(const uint8_t* data, size_t len) {
+    // ITU-T I.432.1 HEC: x^8 + x^2 + x + 1, MSB-first over header octets.
+    uint8_t crc = 0;
     for (size_t i = 0; i < len; ++i) {
         crc ^= data[i];
         for (int b = 0; b < 8; ++b) {
             if (crc & 0x80u) crc = static_cast<uint8_t>((crc << 1) ^ 0x07u);
-            else crc <<= 1;
+            else crc = static_cast<uint8_t>(crc << 1);
         }
     }
     return crc;
@@ -723,7 +851,33 @@ uint8_t SPLDSL_RAM_FUNC(crc8_g992)(const uint8_t* data, size_t len, uint8_t init
 
 uint8_t SPLDSL_RAM_FUNC(atm_hec)(const uint8_t hdr4[4]) {
     // ITU-T I.432.1: CRC-8 (x^8 + x^2 + x + 1 = 0x07) XOR coset 0x55.
-    return static_cast<uint8_t>(crc8_g992(hdr4, 4, 0x00u) ^ 0x55u);
+    return static_cast<uint8_t>(crc8_hec(hdr4, 4) ^ 0x55u);
+}
+
+uint16_t SPLDSL_RAM_FUNC(crc16_g992_init_bits)(const uint8_t* bits, size_t num_bits) {
+    // G.992.2 Section 11.9.3: a(D)D^16 mod (D^16+D^12+D^5+1), init 0, no complement.
+    uint16_t crc = 0;
+    for (size_t i = 0; i < num_bits; ++i) {
+        uint8_t bit = bits[i] & 1u;
+        uint8_t fb = static_cast<uint8_t>(((crc >> 15) & 1u) ^ bit);
+        crc = static_cast<uint16_t>(crc << 1);
+        if (fb) crc ^= 0x1021u;
+    }
+    return crc;
+}
+
+uint16_t SPLDSL_RAM_FUNC(crc16_g992_init)(const uint8_t* data, size_t len) {
+    uint16_t crc = 0;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t byte = data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint8_t bit = static_cast<uint8_t>((byte >> b) & 1u);
+            uint8_t fb = static_cast<uint8_t>(((crc >> 15) & 1u) ^ bit);
+            crc = static_cast<uint16_t>(crc << 1);
+            if (fb) crc ^= 0x1021u;
+        }
+    }
+    return crc;
 }
 
 void SPLDSL_RAM_FUNC(atm_make_idle_cell)(uint8_t out_cell[kAtmCellBytes]) {

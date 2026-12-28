@@ -28,7 +28,7 @@ constexpr size_t kUsSymLen     = kUsFftN + kUsCp; // 68 samples
 constexpr size_t kUsNumTones   = 32;   // Bins 0..31 (0 .. 133.6875 kHz)
 constexpr size_t kUsFirstTone  = 7;    // 30.1875 kHz (above POTS voice band)
 constexpr size_t kUsLastTone   = 31;   // 133.6875 kHz
-constexpr size_t kUsPilotTone  = 16;   // 69.0000 kHz (upstream pilot/reference)
+constexpr size_t kNoPilotTone  = 0xFF; // G.992.2 has no upstream pilot tone
 
 // The Pico pair uses a guard band to reduce local leakage and interpolation images.
 constexpr size_t kRx414UsLastTone = 17;
@@ -48,8 +48,9 @@ constexpr size_t kSuperframeTotalSyms = 69; // 68 data + 1 sync symbol
 constexpr uint8_t kMinToneBits = 2;
 constexpr uint8_t kMaxToneBits = 8;
 
-// Fine gain nominal value (Q1.11 unsigned 12-bit: 0x0800 = 1.0).
-constexpr uint16_t kNominalGainQ11 = 2048;
+// Fine gain nominal value (unsigned 12-bit Q3.9: binary point right of
+// the third MSB, so 1.0 = 512 = 0x200).
+constexpr uint16_t kNominalGainQ11 = 512;
 
 struct ComplexF {
     float re;
@@ -79,6 +80,23 @@ public:
 private:
     uint16_t reg_ = 0x1FFu;
 };
+
+// ITU-T G.992.2 synchronization / training sequences.
+// d1..d9/d1..d6 are ones; DS uses d_n=d_(n-4)^d_(n-9), US uses d_n=d_(n-5)^d_(n-6).
+// The bit index is zero-based (index 0 is d1).
+uint8_t g992_ds_prbs_bit(uint32_t index);
+uint8_t g992_us_prbs_bit(uint32_t index);
+// Tone pair maps (d_(2k+1), d_(2k+2)) to the Table 9 4-QAM point (+/-1, +/-1).
+void g992_ds_sync_symbol(ComplexF out[kDsNumTones], bool invert, bool mask_inactive = false,
+                         size_t first_tone = kDsFirstTone, size_t last_tone = kDsLastTone);
+void g992_us_sync_symbol(ComplexF out[kUsNumTones], bool invert, bool mask_inactive = false,
+                         size_t first_tone = kUsFirstTone, size_t last_tone = kUsLastTone);
+void g992_ds_medley_symbol(ComplexF out[kDsNumTones], uint32_t symbol_index, bool mask_inactive = false,
+                           size_t first_tone = kDsFirstTone, size_t last_tone = kDsLastTone);
+void g992_us_medley_symbol(ComplexF out[kUsNumTones], uint32_t symbol_index, bool mask_inactive = false,
+                           size_t first_tone = kUsFirstTone, size_t last_tone = kUsLastTone);
+// Table 9 / Table 7 initialization 4-QAM mapping from two bits (b0 is first/LSB).
+ComplexF g992_4qam_from_bits(uint8_t b0, uint8_t b1, bool invert = false);
 
 // 23-bit Showtime frame scrambler / descrambler: y_n = x_n XOR y_{n-18} XOR y_{n-23}.
 class ShowtimeScrambler23 {
@@ -113,8 +131,13 @@ public:
     static int decode(uint8_t* codeword, size_t n, size_t r);
 };
 
-// ======================== Superframe CRC-8 (x^8 + x^2 + x + 1) ========================
+// ======================== Superframe CRC-8 (x^8 + x^4 + x^3 + x^2 + 1) ========================
 uint8_t crc8_g992(const uint8_t* data, size_t len, uint8_t init = 0x00);
+// I.432 ATM HEC CRC-8 (x^8 + x^2 + x + 1), MSB-first over the 4 header octets.
+uint8_t crc8_hec(const uint8_t* data, size_t len);
+// G.992.2 initialization CRC-16 (D^16 + D^12 + D^5 + 1), no complement.
+uint16_t crc16_g992_init(const uint8_t* data, size_t len);
+uint16_t crc16_g992_init_bits(const uint8_t* bits, size_t num_bits);
 
 // ======================== ATM Transmission Convergence (TC) Sublayer ========================
 constexpr size_t kAtmCellBytes    = 53;
@@ -177,6 +200,37 @@ private:
     uint32_t valid_cells_ = 0;
     uint32_t idle_cells_ = 0;
     uint32_t hec_errors_ = 0;
+};
+
+// ======================== G.992.2 Convolutional Interleaver ========================
+// Section 7.6 convolutional byte interleaver with optional dummy byte for even NFEC.
+// A depth of 1 is a zero-delay pass-through. Supports arbitrary power-of-two depth.
+class ConvolutionalInterleaver {
+public:
+    static constexpr size_t kMaxDepth = 16;
+    static constexpr size_t kMaxCodeword = 255;
+
+    void configure(size_t nfec, size_t depth);
+    void reset();
+    // Feed one complete RS codeword (nfec bytes) and return one interleaved byte.
+    // The internal dummy byte (when nfec is even) is returned as a zero-length
+    // skip; callers pop repeatedly until next_byte() returns true.
+    void push_codeword(const uint8_t* codeword, size_t len);
+    bool next_byte(uint8_t& out);
+
+private:
+    size_t nfec_ = 0;
+    size_t depth_ = 1;
+    size_t total_len_ = 0; // nfec or nfec+1 when dummy inserted
+    uint8_t buf_[kMaxCodeword + 1] = {};
+    size_t buf_len_ = 0;
+    size_t read_pos_ = 0;
+    // Per-byte-index delay line implemented as circular buffers sized (depth-1)*i+1.
+    uint8_t delays_[kMaxDepth][kMaxCodeword + 1] = {};
+    size_t delay_len_[kMaxDepth] = {};
+    size_t delay_pos_[kMaxDepth] = {};
+    size_t write_idx_ = 0;
+    bool dummy_pending_ = false;
 };
 
 // ======================== Time-Domain Echo Canceller (TDEC) ========================

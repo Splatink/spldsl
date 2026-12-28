@@ -249,6 +249,8 @@ void core1_entry() {
                 g_fdd_hal.configure_phase(want_g994);
                 hal_active = true;
                 hal_in_g994 = want_g994;
+                if (!want_g994)
+                    g_fdd_hal.set_block_sizes(modem.tx_symbol_samples(), modem.rx_symbol_samples());
                 next_tx_len = g_fdd_hal.tx_block_samples();
                 std::memset(tx_q15, 0, next_tx_len * sizeof(int16_t));
             }
@@ -260,6 +262,7 @@ void core1_entry() {
                 next_tx_len = modem.step_g994_block(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
             } else {
                 next_tx_len = modem.step_dmt_symbol(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
+                g_fdd_hal.set_block_sizes(modem.tx_symbol_samples(), modem.rx_symbol_samples());
             }
             uint64_t t2 = g_clock_hal.now_us();
             g_tx_dur_us = static_cast<uint32_t>(t1 - t0);

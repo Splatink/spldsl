@@ -35,6 +35,9 @@ enum class MsgType : uint8_t {
     NAK_NR = 0x21,
     NAK_NS = 0x22,
     NAK_CD = 0x23,
+    REQ_MS = 0x34,
+    REQ_MR = 0x35,
+    REQ_CLR = 0x37,
     Unknown = 0xFF,
 };
 
@@ -64,7 +67,11 @@ enum class State : uint8_t {
     Tx_CL,         // ATU-C sends CL, waits for ACK1
     Tx_Ack1_CL,    // ATU-R sends ACK(1) for CL, waits for MS
     Tx_MS,         // ATU-C sends MS (G.992.2 Annex A), waits for ACK1
-    Tx_Ack1_MS,    // ATU-R sends ACK(1) for MS, then completes
+    Tx_Ack1_MS,    // ATU-R sends ACK(1) for MS, then waits for cleardown
+    C_Flags2,      // ATU-C cleardown: flags after ACK(1)
+    C_Galf2,       // ATU-C cleardown: 4 octets of Galf
+    C_Silent2,     // ATU-C cleardown: silence terminating the session
+    R_Flags2,      // ATU-R cleardown: flags after ACK(1) / before GALF2
     Complete,      // Handshake succeeded -> enter G.992.2 Initialization
     Failed,        // Timed out or unsupported mode
 };
@@ -84,6 +91,9 @@ struct ParsedMessage {
     uint8_t revision = 0;
     bool supports_g992_2_a = false;
     bool supports_rs16 = false;
+    bool supports_r_ack1 = false;
+    bool supports_r_ack2 = false;
+    bool supports_fast_retrain = false;
     bool is_spldsl_peer = false;
     bool valid = false;
 };
@@ -113,7 +123,8 @@ private:
     uint8_t shift_reg_ = 0;
     uint8_t cur_byte_ = 0;
     uint8_t bit_in_byte_ = 0;
-    uint8_t ones_run_ = 0;
+    bool escaped_ = false;
+    bool escaped_flag_abort_ = false;
     bool in_frame_ = false;
     uint8_t frame_buf_[96] = {};
     size_t frame_len_ = 0;
@@ -200,6 +211,7 @@ private:
     bool is_atu_c_ = true;
     State state_ = State::Idle;
     uint32_t ack_tail_ = 0;
+    uint32_t cleardown_bauds_ = 0;
     uint32_t state_bauds_ = 0;
     uint32_t total_bauds_ = 0;
     uint32_t tone_detect_bauds_ = 0;

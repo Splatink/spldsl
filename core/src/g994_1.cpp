@@ -42,22 +42,36 @@ const char* state_name(State s) {
         case State::Tx_Ack1_CL: return "ACK(1)-CL";
         case State::Tx_MS:      return "MS";
         case State::Tx_Ack1_MS: return "ACK(1)-MS";
+        case State::C_Flags2:   return "C-FLAG2";
+        case State::C_Galf2:    return "C-GALF2";
+        case State::C_Silent2:  return "C-SILENT2";
+        case State::R_Flags2:   return "R-FLAG2";
         case State::Complete:   return "Complete";
         case State::Failed:     return "Failed";
         default:                return "Unknown";
     }
 }
 
+namespace {
+inline uint8_t bit_reverse8(uint8_t v) {
+    v = static_cast<uint8_t>((v & 0xF0u) >> 4 | (v & 0x0Fu) << 4);
+    v = static_cast<uint8_t>((v & 0xCCu) >> 2 | (v & 0x33u) << 2);
+    v = static_cast<uint8_t>((v & 0xAAu) >> 1 | (v & 0x55u) << 1);
+    return v;
+}
+} // namespace
+
 uint16_t crc16_hdlc(const uint8_t* data, size_t len) {
+    // G.994.1 Section 8.3 / ISO 3309: G(x)=x^16+x^12+x^5+1, register preset to
+    // all ones, data octets clocked LSB first, FCS is the ones complement.
     uint16_t crc = 0xFFFFu;
     for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
+        uint8_t byte = data[i];
         for (int b = 0; b < 8; ++b) {
-            if (crc & 1u) {
-                crc = static_cast<uint16_t>((crc >> 1) ^ 0x8408u);
-            } else {
-                crc >>= 1;
-            }
+            uint8_t bit = static_cast<uint8_t>((byte >> b) & 1u);
+            uint8_t fb = static_cast<uint8_t>(((crc >> 15) & 1u) ^ bit);
+            crc = static_cast<uint16_t>(crc << 1);
+            if (fb) crc ^= 0x1021u;
         }
     }
     return static_cast<uint16_t>(crc ^ 0xFFFFu);
@@ -68,47 +82,126 @@ size_t build_message(MsgType type, bool supports_g992_2_a, bool supports_rs16,
     if (!out || max_len < 16) return 0;
     size_t pos = 0;
     out[pos++] = static_cast<uint8_t>(type);
+    out[pos++] = 0x01; // revision 1
 
-    if (type == MsgType::ACK1 || type == MsgType::ACK2) {
-        // Minimal ACK(1) message: just the 1-octet message type code (Table 5/G.994.1).
+    // MR, ACK, NAK and REQ messages carry only message type and revision.
+    if (type == MsgType::MR || type == MsgType::ACK1 || type == MsgType::ACK2 ||
+        type == MsgType::NAK_EF || type == MsgType::NAK_NR || type == MsgType::NAK_NS ||
+        type == MsgType::NAK_CD || type == MsgType::REQ_MS || type == MsgType::REQ_MR ||
+        type == MsgType::REQ_CLR) {
         return pos;
     }
 
-    // Identification field (Section 9.3):
-    // Revision number (1 octet): 0x01
-    out[pos++] = 0x01;
-    // Vendor ID (8 octets): ITU-T T.35 country code (2B) + provider (4B) + vendor-specific (2B)
-    static constexpr uint8_t kVendorId[8] = {0xB5, 0x00, 'S', 'P', 'L', 'D', 0x00, 0x01};
-    std::memcpy(out + pos, kVendorId, 8);
-    pos += 8;
+    const bool is_ms = (type == MsgType::MS);
+    if (!is_ms) {
+        // CL and CLR carry the 8-octet Vendor ID field (Section 9.3.3).
+        static constexpr uint8_t kVendorId[8] = {0xB5, 0x00, 'S', 'P', 'L', 'D', 0x00, 0x01};
+        if (pos + 8 > max_len) return 0;
+        std::memcpy(out + pos, kVendorId, 8);
+        pos += 8;
+    }
 
-    // Identification field NPar(1) & SPar(1) (bit 8 = 1 marks last octet in block).
-    // NPar(1) = 0x80 (no optional ID flags), SPar(1) = 0x80 (no sub-parameters).
-    out[pos++] = 0x80;
-    out[pos++] = 0x80;
+    // Identification parameter field: NPar(1), then SPar(1); both empty but delimited.
+    out[pos++] = 0x80; // ID NPar(1) last octet, no parameters
+    out[pos++] = 0x80; // ID SPar(1) last octet, no parameters
 
-    // Standard Information Field (Section 9.4):
-    // NPar(1): bit 8 = 1 (last octet), bit 1 = 1 (Standard info present / G.992 family).
-    out[pos++] = 0x81;
-    // SPar(1): bit 8 = 1 (last octet), bit 4 (0x08) = G.992.2 Annex A/B.
+    // Standard information field NPar(1): bit 3 (0x04) silent period shall be set
+    // in CL/CLR messages (Table 10 Note 2); MS has no service parameters.
+    out[pos++] = is_ms ? 0x80u : 0x84u;
+    // Standard SPar(1): bit 4 (0x08) selects G.992.2 Annex A/B.
     uint8_t spar1 = 0x80u | (supports_g992_2_a ? kSPar1_G992_2_AB : 0x00u);
     out[pos++] = spar1;
 
     if (supports_g992_2_a) {
-        // Level 2 parameters for G.992.2 Annex A/B (Table 11.7):
-        // Bit 8 = 1 (last Par(2) block), Bit 7 = 1 (last octet of NPar(2)/SPar(2)).
-        uint8_t npar2 = 0xC0u | kNPar2_G992_2_RAck1 | kNPar2_G992_2_FastRetrain;
-        if (supports_rs16) npar2 |= kNPar2_G992_2_Rs16;
+        // G.992.2 Annex A/B NPar(2).  Bit 8 = end of Par(2) block; bit 7 = end of
+        // NPar(2) (no SPar(2) octets follow when both are set).
+        uint8_t npar2 = 0xC0u;
+        if (is_ms) {
+            // ATU-C MS selects exactly one of R-ACK1/R-ACK2.  We implement the
+            // R-ACK2 training sequence (C-PILOT1, C-PILOT2, C-PILOT3).
+            npar2 |= kNPar2_G992_2_RAck2;
+            if (supports_rs16) npar2 |= kNPar2_G992_2_Rs16;
+        } else {
+            // CL / CLR: R-ACK1 and R-ACK2 are always set, as is Fast Retrain.
+            npar2 |= kNPar2_G992_2_RAck1 | kNPar2_G992_2_RAck2 | kNPar2_G992_2_FastRetrain;
+            if (supports_rs16) npar2 |= kNPar2_G992_2_Rs16;
+        }
         out[pos++] = npar2;
-        out[pos++] = 0xC0u; // SPar(2): no Level 3 parameters
     }
-
     return pos;
 }
 
+namespace {
+struct BlockBits {
+    uint8_t bits[128] = {};
+    size_t count = 0;
+};
+
+// Read an NPar/SPar level-1 block delimited by bit 8.
+bool read_level1_block(const uint8_t* data, size_t len, size_t& pos, BlockBits* out_bits) {
+    while (pos < len) {
+        uint8_t o = data[pos++];
+        if (out_bits) {
+            for (int b = 0; b < 7; ++b) {
+                if (o & (1u << b)) {
+                    if (out_bits->count < sizeof(out_bits->bits))
+                        out_bits->bits[out_bits->count++] = static_cast<uint8_t>(b + 1);
+                }
+            }
+        }
+        if (o & 0x80u) return true;
+    }
+    return false;
+}
+
+// Read and skip a Level-2 Par(2) block (NPar(2), optional SPar(2), NPar(3)).
+bool read_par2_block(const uint8_t* data, size_t len, size_t& pos, uint8_t* first_npar2 = nullptr) {
+    bool end_par2 = false;
+    bool got_npar2 = false;
+    while (pos < len) {
+        uint8_t o = data[pos++];
+        if (!got_npar2) {
+            if (first_npar2) *first_npar2 = o;
+            got_npar2 = true;
+        }
+        if (o & 0x80u) end_par2 = true;
+        if (o & 0x40u) break; // bit7 terminates NPar(2)
+    }
+    if (!got_npar2) return false;
+    if (end_par2) return true; // NPar(2) only, no SPar(2)
+
+    uint8_t spar2_bits[128] = {};
+    size_t n_spar2 = 0;
+    while (pos < len) {
+        uint8_t o = data[pos++];
+        if (o & 0x80u) end_par2 = true;
+        for (int b = 0; b < 6; ++b) {
+            if (o & (1u << b)) {
+                if (n_spar2 < sizeof(spar2_bits)) spar2_bits[n_spar2++] = static_cast<uint8_t>(b + 1);
+            }
+        }
+        if (o & 0x40u) break; // bit7 terminates SPar(2)
+    }
+    // Skip the NPar(3) block associated with each set SPar(2) bit.
+    for (size_t i = 0; i < n_spar2 && pos < len; ++i) {
+        while (pos < len) {
+            uint8_t o = data[pos++];
+            if (o & 0x80u) {
+                end_par2 = true;
+                // Last octet of Par(2) block if there are no further NPar(3) blocks.
+                if (i + 1 == n_spar2) return true;
+            }
+            if (o & 0x40u) break;
+        }
+    }
+    (void)end_par2;
+    return true;
+}
+} // namespace
+
 ParsedMessage parse_message(const uint8_t* data, size_t len) {
     ParsedMessage m{};
-    if (!data || len < 1) return m;
+    if (!data || len < 2) return m;
 
     uint8_t code = data[0];
     switch (code) {
@@ -118,67 +211,66 @@ ParsedMessage parse_message(const uint8_t* data, size_t len) {
         case 0x03: m.type = MsgType::CLR; break;
         case 0x10: m.type = MsgType::ACK1; break;
         case 0x11: m.type = MsgType::ACK2; break;
+        case 0x20: m.type = MsgType::NAK_EF; break;
+        case 0x21: m.type = MsgType::NAK_NR; break;
+        case 0x22: m.type = MsgType::NAK_NS; break;
+        case 0x23: m.type = MsgType::NAK_CD; break;
+        case 0x34: m.type = MsgType::REQ_MS; break;
+        case 0x35: m.type = MsgType::REQ_MR; break;
+        case 0x37: m.type = MsgType::REQ_CLR; break;
         default:   m.type = MsgType::Unknown; return m;
     }
+    m.revision = data[1];
 
-    if (m.type == MsgType::ACK1 || m.type == MsgType::ACK2) {
+    if (m.type == MsgType::ACK1 || m.type == MsgType::ACK2 ||
+        m.type == MsgType::MR || m.type == MsgType::NAK_EF || m.type == MsgType::NAK_NR ||
+        m.type == MsgType::NAK_NS || m.type == MsgType::NAK_CD ||
+        m.type == MsgType::REQ_MS || m.type == MsgType::REQ_MR || m.type == MsgType::REQ_CLR) {
         m.valid = true;
         return m;
     }
 
-    // Must have at least MsgType(1) + Rev(1) + Vendor(8) + ID NPar(1) + ID SPar(1) = 12 bytes.
-    if (len < 12) return m;
-    m.revision = data[1];
-    m.is_spldsl_peer = (data[4] == 'S' && data[5] == 'P' && data[6] == 'L' && data[7] == 'D');
+    size_t pos = 2;
+    if (m.type == MsgType::CL || m.type == MsgType::CLR) {
+        if (len < pos + 8) return m;
+        m.is_spldsl_peer = (data[pos + 2] == 'S' && data[pos + 3] == 'P' &&
+                            data[pos + 4] == 'L' && data[pos + 5] == 'D');
+        pos += 8;
+    }
+    // MS does not carry the Vendor ID field (Table 12).
 
-    // Skip Identification field NPar(1) and SPar(1) blocks (bit 8 = 1 terminates each block).
-    size_t pos = 10;
-    while (pos < len && (data[pos] & 0x80u) == 0) ++pos;
-    if (pos >= len) return m;
-    ++pos; // Past ID NPar(1)
-    while (pos < len && (data[pos] & 0x80u) == 0) ++pos;
-    if (pos >= len) return m;
-    ++pos; // Past ID SPar(1)
+    // Identification field parameter blocks: NPar(1) and SPar(1), plus their Par(2).
+    BlockBits id_spar1{};
+    if (!read_level1_block(data, len, pos, nullptr)) return m;
+    if (!read_level1_block(data, len, pos, &id_spar1)) return m;
+    for (size_t i = 0; i < id_spar1.count && pos < len; ++i) {
+        if (!read_par2_block(data, len, pos)) return m;
+    }
 
+    // Standard information field: NPar(1), then SPar(1).
+    BlockBits std_spar1{};
+    if (!read_level1_block(data, len, pos, nullptr)) return m;
+    if (!read_level1_block(data, len, pos, &std_spar1)) return m;
+
+    bool got_g992 = false;
+    // Par(2) blocks appear in the same order as the set SPar(1) bits (bit 1 first).
+    for (size_t i = 0; i < std_spar1.count && pos < len; ++i) {
+        uint8_t bit = std_spar1.bits[i];
+        uint8_t npar2 = 0;
+        if (!read_par2_block(data, len, pos, &npar2)) return m;
+        if (bit == 4) { // G.992.2 Annex A/B
+            got_g992 = true;
+            m.supports_g992_2_a = (npar2 & (kNPar2_G992_2_Rs16 | kNPar2_G992_2_RAck1 |
+                                            kNPar2_G992_2_RAck2 | kNPar2_G992_2_FastRetrain)) ||
+                                  true; // SPar(1) bit itself indicates support
+            m.supports_rs16 = (npar2 & kNPar2_G992_2_Rs16) != 0;
+            m.supports_r_ack1 = (npar2 & kNPar2_G992_2_RAck1) != 0;
+            m.supports_r_ack2 = (npar2 & kNPar2_G992_2_RAck2) != 0;
+            m.supports_fast_retrain = (npar2 & kNPar2_G992_2_FastRetrain) != 0;
+        }
+    }
+    if (got_g992) m.supports_g992_2_a = true;
     m.valid = true;
-    if (pos >= len) return m;
-
-    // Parse Standard Information Field: NPar(1), then SPar(1), then Par(2) blocks.
-    while (pos < len && (data[pos] & 0x80u) == 0) ++pos;
-    if (pos >= len) return m;
-    ++pos; // Past Std NPar(1)
-
-    // SPar(1) Octet 1: bit 4 (0x08) is G.992.2 Annex A/B.
-    if (pos >= len) return m;
-    uint8_t spar1_oct1 = data[pos];
-    // Count how many SPar(1) bits before bit 4 (bits 1..3) are set so we can skip their Par(2) blocks
-    // when interoperating with a multi-mode CPE (like Cisco 877 advertising G.992.1 + G.992.2 + G.992.3).
-    uint8_t prior_par2_blocks = 0;
-    for (int b = 0; b < 3; ++b) {
-        if (spar1_oct1 & (1u << b)) ++prior_par2_blocks;
-    }
-    m.supports_g992_2_a = (spar1_oct1 & kSPar1_G992_2_AB) != 0;
-
-    // Advance past remaining SPar(1) octets.
-    while (pos < len && (data[pos] & 0x80u) == 0) ++pos;
-    if (pos >= len) return m;
-    ++pos;
-
-    if (!m.supports_g992_2_a) return m;
-
-    // Skip Par(2) blocks belonging to SPar(1) bits 1..3 (e.g. G.992.1 Annex A/B/C).
-    // Each Par(2) block consists of NPar(2) (bit 7=1 ends) + SPar(2) (bit 7=1 ends).
-    for (uint8_t blk = 0; blk < prior_par2_blocks && pos < len; ++blk) {
-        while (pos < len && (data[pos] & 0x40u) == 0) ++pos;
-        if (pos < len) ++pos;
-        while (pos < len && (data[pos] & 0x40u) == 0) ++pos;
-        if (pos < len) ++pos;
-    }
-
-    if (pos < len) {
-        uint8_t npar2 = data[pos];
-        m.supports_rs16 = (npar2 & kNPar2_G992_2_Rs16) != 0;
-    }
     return m;
 }
 
@@ -187,38 +279,29 @@ size_t hdlc_encode_bits(const uint8_t* payload, size_t payload_len,
                         size_t leading_flags, size_t trailing_flags) {
     if (!out_bits || !payload || payload_len == 0) return 0;
     size_t n = 0;
-
-    auto emit_raw_byte = [&](uint8_t byte) {
-        for (int b = 0; b < 8 && n < max_bits; ++b) {
+    auto emit_octet = [&](uint8_t byte) {
+        for (int b = 0; b < 8 && n < max_bits; ++b)
             out_bits[n++] = static_cast<uint8_t>((byte >> b) & 1u);
+    };
+    auto emit_escaped = [&](uint8_t byte) {
+        if (byte == kHdlcFlag || byte == 0x7D) {
+            emit_octet(0x7D);
+            emit_octet(static_cast<uint8_t>(byte ^ 0x20u));
+        } else {
+            emit_octet(byte);
         }
     };
 
-    uint8_t ones = 0;
-    auto emit_stuffed_byte = [&](uint8_t byte) {
-        for (int b = 0; b < 8 && n < max_bits; ++b) {
-            uint8_t bit = static_cast<uint8_t>((byte >> b) & 1u);
-            out_bits[n++] = bit;
-            if (bit) {
-                ++ones;
-                if (ones == 5 && n < max_bits) {
-                    out_bits[n++] = 0; // Zero-bit stuffing
-                    ones = 0;
-                }
-            } else {
-                ones = 0;
-            }
-        }
-    };
-
-    for (size_t i = 0; i < leading_flags; ++i) emit_raw_byte(kHdlcFlag);
-    for (size_t i = 0; i < payload_len; ++i) emit_stuffed_byte(payload[i]);
+    for (size_t i = 0; i < leading_flags; ++i) emit_octet(kHdlcFlag);
+    for (size_t i = 0; i < payload_len; ++i) emit_escaped(payload[i]);
 
     uint16_t fcs = crc16_hdlc(payload, payload_len);
-    emit_stuffed_byte(static_cast<uint8_t>(fcs & 0xFFu));
-    emit_stuffed_byte(static_cast<uint8_t>((fcs >> 8) & 0xFFu));
+    // Figure 4 FCS mapping: the 16 FCS bits are transmitted MSB (bit 15) first.
+    // On-wire octets are assembled LSB first, so reverse each FCS octet's bit order.
+    emit_escaped(bit_reverse8(static_cast<uint8_t>(fcs >> 8)));
+    emit_escaped(bit_reverse8(static_cast<uint8_t>(fcs & 0xFFu)));
 
-    for (size_t i = 0; i < trailing_flags; ++i) emit_raw_byte(kHdlcFlag);
+    for (size_t i = 0; i < trailing_flags; ++i) emit_octet(kHdlcFlag);
     return n;
 }
 
@@ -226,7 +309,8 @@ void HdlcDecoder::reset() {
     shift_reg_ = 0;
     cur_byte_ = 0;
     bit_in_byte_ = 0;
-    ones_run_ = 0;
+    escaped_ = false;
+    escaped_flag_abort_ = false;
     in_frame_ = false;
     frame_len_ = 0;
     flag_count_ = 0;
@@ -238,7 +322,7 @@ bool HdlcDecoder::push_bit(uint8_t bit, uint8_t* out_frame, size_t max_len, size
     bit &= 1u;
     shift_reg_ = static_cast<uint8_t>((shift_reg_ >> 1) | (bit << 7));
 
-    // Check for GALF (0x81) or FLAG (0x7E) in the raw bit stream.
+    // Check GALF (0x81) in the raw bit stream.
     if (shift_reg_ == kHdlcGalf) {
         ++galf_count_;
     }
@@ -246,11 +330,13 @@ bool HdlcDecoder::push_bit(uint8_t bit, uint8_t* out_frame, size_t max_len, size
     if (shift_reg_ == kHdlcFlag) {
         ++flag_count_;
         bool complete = false;
-        if (in_frame_ && frame_len_ >= 3) {
-            // Verify CRC-16-CCITT (last 2 bytes are FCS, little-endian).
+        if (in_frame_ && frame_len_ >= 4 && !escaped_) {
             size_t payload_len = frame_len_ - 2;
-            uint16_t rx_fcs = static_cast<uint16_t>(frame_buf_[payload_len]) |
-                              (static_cast<uint16_t>(frame_buf_[payload_len + 1]) << 8);
+            uint8_t fcs_w0 = frame_buf_[payload_len];
+            uint8_t fcs_w1 = frame_buf_[payload_len + 1];
+            uint16_t rx_fcs = static_cast<uint16_t>(
+                (static_cast<uint16_t>(bit_reverse8(fcs_w0)) << 8) |
+                static_cast<uint16_t>(bit_reverse8(fcs_w1)));
             uint16_t calc_fcs = crc16_hdlc(frame_buf_, payload_len);
             if (rx_fcs == calc_fcs && payload_len <= max_len) {
                 std::memcpy(out_frame, frame_buf_, payload_len);
@@ -259,47 +345,45 @@ bool HdlcDecoder::push_bit(uint8_t bit, uint8_t* out_frame, size_t max_len, size
             } else {
                 ++crc_errors_;
             }
+        } else if (in_frame_ && frame_len_ >= 4 && escaped_) {
+            // 7D 7E aborts the frame (Section 8.4).
+            ++crc_errors_;
         }
         in_frame_ = true;
         frame_len_ = 0;
         cur_byte_ = 0;
         bit_in_byte_ = 0;
-        ones_run_ = 0;
+        escaped_ = false;
         return complete;
     }
 
     if (!in_frame_) return false;
 
-    // HDLC abort (7 consecutive ones).
-    if (ones_run_ >= 6 && bit == 1) {
-        in_frame_ = false;
-        frame_len_ = 0;
-        ones_run_ = 0;
-        return false;
-    }
-
-    // Remove stuffed zero after five consecutive ones.
-    if (ones_run_ == 5 && bit == 0) {
-        ones_run_ = 0;
-        return false;
-    }
-
-    if (bit) {
-        ++ones_run_;
-    } else {
-        ones_run_ = 0;
-    }
-
     cur_byte_ |= static_cast<uint8_t>(bit << bit_in_byte_);
-    if (++bit_in_byte_ == 8) {
-        if (frame_len_ < sizeof(frame_buf_)) {
-            frame_buf_[frame_len_++] = cur_byte_;
-        } else {
+    if (++bit_in_byte_ < 8) return false;
+    uint8_t octet = cur_byte_;
+    cur_byte_ = 0;
+    bit_in_byte_ = 0;
+
+    if (escaped_) {
+        escaped_ = false;
+        if (octet == kHdlcFlag) {
+            // 7D 7E abort.
             in_frame_ = false;
             frame_len_ = 0;
+            return false;
         }
-        cur_byte_ = 0;
-        bit_in_byte_ = 0;
+        octet = static_cast<uint8_t>(octet ^ 0x20u);
+    } else if (octet == 0x7D) {
+        escaped_ = true;
+        return false;
+    }
+
+    if (frame_len_ < sizeof(frame_buf_)) {
+        frame_buf_[frame_len_++] = octet;
+    } else {
+        in_frame_ = false;
+        frame_len_ = 0;
     }
     return false;
 }
@@ -406,6 +490,7 @@ void HandshakeSession::reset() {
     rx_valid_frames_ = 0;
     tx_frames_ = 0;
     ack_tail_ = 0;
+    cleardown_bauds_ = 0;
     negotiated_g992_2_a_ = false;
     negotiated_rs16_ = false;
     peer_is_spldsl_ = false;
@@ -427,9 +512,11 @@ void HandshakeSession::enter_state(State next) {
     tx_repeat_ = false;
 
     if (next == State::Tx_MS) ack_tail_ = 0;
-    if (next == State::C_Galf1) {
+    if (next == State::C_Flags2 || next == State::R_Flags2) cleardown_bauds_ = 0;
+    if (next == State::C_Galf1 || next == State::C_Galf2) {
         load_tx_octet_stream(kHdlcGalf);
-    } else if (next == State::R_Flag1 || next == State::C_Flag1) {
+    } else if (next == State::R_Flag1 || next == State::C_Flag1 ||
+               next == State::C_Flags2 || next == State::R_Flags2) {
         load_tx_octet_stream(kHdlcFlag);
     } else if (next == State::Tx_CLR) {
         load_tx_message(MsgType::CLR);
@@ -439,6 +526,10 @@ void HandshakeSession::enter_state(State next) {
         load_tx_message(MsgType::ACK1);
     } else if (next == State::Tx_MS) {
         load_tx_message(MsgType::MS);
+    } else if (next == State::C_Silent2) {
+        tx_bit_len_ = 0;
+        tx_bit_pos_ = 0;
+        tx_repeat_ = false;
     }
 }
 
@@ -454,7 +545,7 @@ void HandshakeSession::load_tx_octet_stream(uint8_t octet) {
 void HandshakeSession::load_tx_message(MsgType type) {
     uint8_t msg[64] = {};
     size_t msg_len = build_message(type, true, true, msg, sizeof(msg));
-    tx_bit_len_ = hdlc_encode_bits(msg, msg_len, tx_bits_, sizeof(tx_bits_), 4, 4);
+    tx_bit_len_ = hdlc_encode_bits(msg, msg_len, tx_bits_, sizeof(tx_bits_), 4, 3);
     tx_bit_pos_ = 0;
     tx_repeat_ = true;
     ++tx_frames_;
@@ -576,13 +667,32 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 out_tx_phase_flip = next_tx_bit();
                 if (state_bauds_ >= tx_bit_len_ && got_frame && parsed.valid && parsed.type == MsgType::ACK1)
                     ack_tail_ = 1;
-                // The HDLC receiver reports the first closing flag. Allow the
-                // remaining three flags to pass before switching sample rates.
-                if (ack_tail_ && ++ack_tail_ >= 26) {
-                    negotiated_g992_2_a_ = true;
-                    enter_state(State::Complete);
+                if (ack_tail_ && ++ack_tail_ >= 20) {
+                    // Continue transmitting flags briefly, then 4 octets of Galf (C-GALF2).
+                    enter_state(State::C_Flags2);
                 } else if (state_bauds_ > 4000) {
                     enter_state(State::Idle);
+                }
+                break;
+
+            case State::C_Flags2:
+                out_tx_silent = false;
+                out_tx_phase_flip = next_tx_bit();
+                if (state_bauds_ >= 32) enter_state(State::C_Galf2);
+                break;
+
+            case State::C_Galf2:
+                out_tx_silent = false;
+                out_tx_phase_flip = next_tx_bit();
+                if (state_bauds_ >= 32) enter_state(State::C_Silent2);
+                break;
+
+            case State::C_Silent2:
+                out_tx_silent = true;
+                // Stay silent for the cleardown interval, then terminate the session.
+                if (state_bauds_ >= 128) {
+                    negotiated_g992_2_a_ = true;
+                    enter_state(State::Complete);
                 }
                 break;
 
@@ -669,10 +779,22 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 break;
 
             case State::Tx_Ack1_MS:
-                // Send ACK(1) for MS for one full frame, then transition to Complete!
+                // Send ACK(1) for MS for one full frame, then continue flags while
+                // the ATU-C initiates the cleardown procedure.
                 out_tx_silent = false;
                 out_tx_phase_flip = next_tx_bit();
                 if (state_bauds_ >= tx_bit_len_ && tx_bit_len_ > 0) {
+                    enter_state(State::R_Flags2);
+                }
+                break;
+
+            case State::R_Flags2:
+                out_tx_silent = false;
+                out_tx_phase_flip = next_tx_bit();
+                // Detecting Galfs or silence from ATU-C ends our flags after a bounded time.
+                if ((hdlc_.galf_count() - galf_start_count_) >= 2 || silent_detect_bauds_ >= 8 ||
+                    state_bauds_ >= 220) {
+                    negotiated_g992_2_a_ = true;
                     enter_state(State::Complete);
                 }
                 break;
