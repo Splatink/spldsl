@@ -239,6 +239,9 @@ size_t SPLDSL_RAM_FUNC(PicoFddHal::exchange_block)(const int16_t* tx_samples_q15
     }
 
     if (avail >= kRxRingSamples - 16u) {
+        // The RX ring nearly overflowed: Core 1 missed the 246.377 us symbol budget and the
+        // resync discards the backlog. Count it so the console can expose symbol overruns.
+        ++rx_slips_;
         rx_rd_idx_ = (rx_rd_idx_ + avail - rx_block_samples_) & (kRxRingSamples - 1u);
     }
 

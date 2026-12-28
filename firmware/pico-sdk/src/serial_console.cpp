@@ -523,6 +523,29 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         return;
     }
 
+    // Dedicated G.992.2 ATM echo-probe reply (2 bytes). The peer's transceiver answers
+    // PingReq directly, so a probe never becomes a chat message on the peer and this is
+    // the only place the initiator sees it. Stale/unsolicited ids are ignored.
+    if (type == BleMsgType::Ping && len >= 2) {
+        if (ping_active_ && ping_waiting_ack_ && data[1] == ping_id_) {
+            ping_waiting_ack_ = false;
+            uint32_t rtt_ms = static_cast<uint32_t>((now_us - ping_sent_us_) / 1000ULL);
+            if (ping_ok_ == 0 || rtt_ms < ping_rtt_min_ms_) ping_rtt_min_ms_ = rtt_ms;
+            if (rtt_ms > ping_rtt_max_ms_) ping_rtt_max_ms_ = rtt_ms;
+            ping_rtt_sum_ms_ += rtt_ms;
+            ++ping_ok_;
+            if (session_active_ && monitor_view_ == MonitorView::None) {
+                write_str("!");
+            }
+            if (ping_sent_ >= ping_total_) {
+                cli_finish_ping(now_us, false);
+            } else {
+                ping_next_send_us_ = now_us + 350000ULL;
+            }
+        }
+        return;
+    }
+
     if (len < 3) return;
 
     if (type == BleMsgType::Text) {
@@ -558,23 +581,6 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         }
     } else if (type == BleMsgType::TextAck) {
         uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
-        if (ping_active_ && ping_waiting_ack_ && seq == ping_seq_) {
-            ping_waiting_ack_ = false;
-            uint32_t rtt_ms = static_cast<uint32_t>((now_us - ping_sent_us_) / 1000ULL);
-            if (ping_ok_ == 0 || rtt_ms < ping_rtt_min_ms_) ping_rtt_min_ms_ = rtt_ms;
-            if (rtt_ms > ping_rtt_max_ms_) ping_rtt_max_ms_ = rtt_ms;
-            ping_rtt_sum_ms_ += rtt_ms;
-            ++ping_ok_;
-            if (session_active_ && monitor_view_ == MonitorView::None) {
-                write_str("!");
-            }
-            if (ping_sent_ >= ping_total_) {
-                cli_finish_ping(now_us, false);
-            } else {
-                ping_next_send_us_ = now_us + 350000ULL;
-            }
-            return;
-        }
         if (dial_active_ && !dial_acked_ && seq == dial_seq_) {
             dial_acked_ = true;
             dial_ack_us_ = now_us;
@@ -594,6 +600,24 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
                 add_log(now_us, "Message acknowledged #%u", static_cast<unsigned>(seq));
                 if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
                     cli_async_notify("%%ARQ-6-ACK: Message #%u delivered", static_cast<unsigned>(seq));
+                }
+                break;
+            }
+        }
+    } else if (type == BleMsgType::TextFail) {
+        // The modem's ARQ exhausted its bounded retransmissions for this message.
+        uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+        for (size_t i = 0; i < msg_count_; ++i) {
+            size_t idx = (msg_head_ + kMaxChatEntries - 1 - i) % kMaxChatEntries;
+            ChatEntry& e = msgs_[idx];
+            if (e.mine && e.seq == seq && e.status == MsgStatus::Sending) {
+                e.status = MsgStatus::Failed;
+                std::snprintf(chat_status_, sizeof(chat_status_), "Failed #%u", static_cast<unsigned>(seq));
+                add_log(now_us, "Message #%u not acknowledged (ARQ retries exhausted)",
+                        static_cast<unsigned>(seq));
+                if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
+                    cli_async_notify("%%ARQ-5-FAIL: Message #%u not acknowledged after retries",
+                                     static_cast<unsigned>(seq));
                 }
                 break;
             }

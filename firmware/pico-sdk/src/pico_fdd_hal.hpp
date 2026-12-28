@@ -42,6 +42,9 @@ public:
     size_t rx_block_samples() const { return rx_block_samples_; }
     uint32_t tx_stall_count() const { return tx_stalls_; }
     uint32_t adc_over_count() const { return adc_overs_; }
+    // Number of times the Core 1 loop fell behind the 246.377 us DMT symbol budget and the
+    // RX ring resync had to discard samples. Nonzero means symbol processing overran.
+    uint32_t rx_slip_count() const { return rx_slips_; }
 
 private:
     void expand_pdm_10bit_ring(const int16_t* samples_q15, size_t count);
@@ -82,6 +85,7 @@ private:
 
     uint32_t tx_stalls_ = 0;
     uint32_t adc_overs_ = 0;
+    uint32_t rx_slips_ = 0;
 };
 
 } // namespace spldsl::pico

@@ -143,6 +143,8 @@ volatile uint32_t g_adc_overs = 0;
 volatile uint32_t g_tx_stalls = 0;
 volatile uint32_t g_tx_dur_us = 0;
 volatile uint32_t g_demod_us = 0;
+volatile uint32_t g_demod_max_us = 0;
+volatile uint32_t g_rx_slips = 0;
 volatile uint8_t g_active_snr_margin = 2;
 volatile uint8_t g_active_max_mod = 6;
 volatile uint32_t g_active_tone_mask = spldsl::kDefaultToneMask;
@@ -262,7 +264,12 @@ void core1_entry() {
             uint64_t t2 = g_clock_hal.now_us();
             g_tx_dur_us = static_cast<uint32_t>(t1 - t0);
             g_demod_us = static_cast<uint32_t>(t2 - t1);
+            // Worst-case per-symbol processing against the 246.377 us DMT symbol budget.
+            if (t2 - t1 > g_demod_max_us) g_demod_max_us = static_cast<uint32_t>(t2 - t1);
         }
+
+        // Host-facing services (ARQ text retransmissions, bandwidth-test duration & reports).
+        modem.tick(now_us);
 
         // Publish telemetry snapshot to Core 0 at 4 Hz.
         if (now_us - last_stats_us >= g_stats_interval_us) {
@@ -286,6 +293,7 @@ void core1_entry() {
             }
             g_adc_overs = g_fdd_hal.adc_over_count();
             g_tx_stalls = g_fdd_hal.tx_stall_count();
+            g_rx_slips = g_fdd_hal.rx_slip_count();
             g_active_snr_margin = modem.config().target_snr_margin_db;
             g_active_max_mod = modem.config().max_bits_per_tone;
             const auto band = modem.rx_band();
@@ -350,6 +358,8 @@ spldsl::PhyCounters snapshot_phy_counters() {
     phy.tx_stalls = g_tx_stalls;
     phy.tx_dur_us = g_tx_dur_us;
     phy.demod_us = g_demod_us;
+    phy.demod_max_us = g_demod_max_us;
+    phy.rx_slips = g_rx_slips;
     phy.live_cfg.snr_margin_db = g_active_snr_margin;
     phy.live_cfg.max_mod_bits = g_active_max_mod;
     phy.live_cfg.tone_mask = g_active_tone_mask;

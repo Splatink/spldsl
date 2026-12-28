@@ -147,13 +147,25 @@ void test_ios_workflows() {
         expect(cmd, "Invalid input");
     }
     assert(c.dsl_config().admin_up && h.tx_packets.empty());
-    expect("dsl target-snr-margin 5\r!\rdo sh int br\r", "DSL0");
+    // A target-margin change is applied by an automatic retrain; the console must say so.
+    {
+        const auto margin_out = run("dsl target-snr-margin 5\r!\rdo sh int br\r");
+        assert(margin_out.find("DSL0") != std::string::npos);
+        assert(margin_out.find("%DSL-5-PROFILE") != std::string::npos);
+    }
     assert(c.dsl_config().admin_up);
     expect("end\rsh run\r", "end\r\nEdge#");
     const auto body = h.out.substr(h.out.find("!\r\n"));
     const auto config = body.substr(0, body.find("end\r\n")+5);
     run("conf t\rno hostname\rint d0\rdefault\r");
-    assert(run(config.c_str()).find('%') == std::string::npos);
+    {
+        // Replaying the body re-applies the margin change, which legitimately announces
+        // the automatic retrain; nothing else may report an error.
+        const auto replay = run(config.c_str());
+        assert(replay.find("% Unable to queue") == std::string::npos);
+        assert(replay.find("% Invalid input") == std::string::npos);
+        assert(replay.find("%DSL-5-PROFILE") != std::string::npos);
+    }
     assert(c.cli_mode() == SerialConsole::CliMode::Exec);
     assert(run("sh run\r").find(config) != std::string::npos);
 
@@ -293,16 +305,21 @@ void test_cisco_cli() {
 
     phy.adc_overs = 7;
     phy.tx_stalls = 2;
-    phy.fail_stages[5] = 3;
+    phy.rx_slips = 1;
+    phy.demod_max_us = 300;
     console.on_stats_update(snap, phy, t += 1000);
     feed_str(console, "clear counters\r\r", t);
     ++phy.adc_overs;
+    ++phy.rx_slips;
     console.on_stats_update(snap, phy, t += 1000);
     h.clear_out();
     feed_str(console, "sh int dsl 0 counters\r", t);
-    assert(h.out.find("ADC overflows  : 1") != std::string::npos);
+    assert(h.out.find("ADC overruns   : 1") != std::string::npos);
     assert(h.out.find("TX DMA stalls  : 0") != std::string::npos);
-    assert(h.out.find("truncated=0") != std::string::npos);
+    assert(h.out.find("RX ring slips  : 1") != std::string::npos);
+    // Worst-case symbol processing is a boot high-water mark against the 246 us budget.
+    assert(h.out.find("worst_demod=300 us") != std::string::npos);
+    assert(h.out.find("ATM RX cells") != std::string::npos);
     feed_str(console, "clear counters\r\r", t);
 
     // `show dsl tones` full & `brief`, `spectrum brief`, `version brief`
@@ -333,12 +350,22 @@ void test_cisco_cli() {
     feed_str(console, "sh\tver\tbr\r", t);
     assert(h.out.find("SPLDSL " SPLDSL_BUILD_VERSION " |") != std::string::npos);
 
-    // Bidirectional TX + RX bandwidth test via `test bandwidth start` & `show bandwidth`
+    // Full-duplex bandwidth test via `test bandwidth start` & `show bandwidth`
     h.clear_tx();
+    h.clear_out();
     feed_str(console, "test band start\r", t);
     assert(console.speedtest_running());
+    assert(h.out.find("12 s full-duplex") != std::string::npos);
     assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::SpeedTest) &&
            h.tx_packets[0][1] == 1);
+    // The modem's Running reports keep `show bandwidth` live while the test runs.
+    auto rep_run = make_ble_speedtest_packet(SpeedTestState::Running, 2000, 12000, 48000, 9000, 36000, 0);
+    console.on_rx_packet(rep_run.data(), rep_run.size(), t += 1000);
+    assert(console.speedtest_running());
+    h.clear_out();
+    feed_str(console, "sh band\r", t);
+    assert(h.out.find("Testing wire") != std::string::npos);
+    assert(h.out.find("12.0 kB") != std::string::npos);
     auto rep_done = make_ble_speedtest_packet(SpeedTestState::Complete, 12000, 60000, 80000, 58500, 78000, 1);
     h.clear_out();
     console.on_rx_packet(rep_done.data(), rep_done.size(), t += 100000);
@@ -348,6 +375,7 @@ void test_cisco_cli() {
 
     h.clear_out();
     feed_str(console, "sh band\r", t);
+    assert(h.out.find("Complete") != std::string::npos);
     assert(h.out.find("TX Goodput") != std::string::npos);
     assert(h.out.find("80.0 kbps") != std::string::npos);
     assert(h.out.find("RX Goodput") != std::string::npos);
@@ -465,6 +493,28 @@ void test_cisco_cli() {
     std::string sent_txt(reinterpret_cast<const char*>(h.tx_packets[0].data() + 3), h.tx_packets[0].size() - 3);
     assert(sent_txt == "hello from cisco cli");
 
+    // A full 64-byte message is accepted (the modem fragments it across two ATM cells);
+    // 65 bytes is rejected by the grammar before any side effect.
+    h.clear_tx();
+    {
+        const std::string msg64(64, 'Z');
+        feed_str(console, ("send " + msg64 + "\r").c_str(), t);
+        assert(h.tx_packets.size() == 1);
+        assert(h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Text));
+        assert(h.tx_packets[0].size() == 3 + 64);
+        std::string sent64(reinterpret_cast<const char*>(h.tx_packets[0].data() + 3),
+                           h.tx_packets[0].size() - 3);
+        assert(sent64 == msg64);
+    }
+    h.clear_tx();
+    h.clear_out();
+    {
+        const std::string msg65(65, 'Y');
+        feed_str(console, ("send " + msg65 + "\r").c_str(), t);
+        assert(h.tx_packets.empty());
+        assert(h.out.find("Invalid input") != std::string::npos);
+    }
+
     // Close CLI session cleanly
     feed_str(console, "exit\r", t);
     assert(!console.session_active());
@@ -555,29 +605,54 @@ void test_cli_diagnostics_and_monitor() {
         console.on_stats_update(snap, phy, t += 10000);
     }
 
-    // `test dsl ping 2` -> Cisco IOS blocking mode with inline `!!` and pacing
+    // `test dsl ping 2` -> Cisco IOS blocking mode over the dedicated G.992.2 ATM echo
+    // path: probes carry a ping id, replies are matched by id, and no chat entry is made.
     h.clear_out();
     h.clear_tx();
     feed_str(console, "test dsl ping 2\r", t);
     assert(console.ping_running());
     assert(h.out.find("Type escape sequence to abort.") != std::string::npos);
-    assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Text));
+    assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Ping));
+    assert(h.tx_packets[0].size() == 2);
+    const uint8_t ping_id1 = h.tx_packets[0][1];
     // Normal keystrokes are ignored while ping blocks the CLI
     console.on_rx_byte('x', t += 1000);
     assert(console.ping_running());
-    uint16_t seq1 = static_cast<uint16_t>(h.tx_packets[0][1]) | (static_cast<uint16_t>(h.tx_packets[0][2]) << 8);
-    uint8_t ack1[3] = {static_cast<uint8_t>(BleMsgType::TextAck), static_cast<uint8_t>(seq1 & 0xFF), static_cast<uint8_t>(seq1 >> 8)};
-    console.on_rx_packet(ack1, sizeof(ack1), t += 18000);
+    uint8_t reply1[2] = {static_cast<uint8_t>(BleMsgType::Ping), ping_id1};
+    console.on_rx_packet(reply1, sizeof(reply1), t += 18000);
     assert(console.ping_running());
     assert(h.tx_packets.size() == 1); // Waiting 350 ms pacing before probe #2
     console.tick(t += 360000, true);
     assert(h.tx_packets.size() == 2);
-    uint16_t seq2 = static_cast<uint16_t>(h.tx_packets[1][1]) | (static_cast<uint16_t>(h.tx_packets[1][2]) << 8);
-    uint8_t ack2[3] = {static_cast<uint8_t>(BleMsgType::TextAck), static_cast<uint8_t>(seq2 & 0xFF), static_cast<uint8_t>(seq2 >> 8)};
-    console.on_rx_packet(ack2, sizeof(ack2), t += 22000);
+    const uint8_t ping_id2 = h.tx_packets[1][1];
+    assert(ping_id2 != ping_id1); // ids advance so stale replies cannot match
+    uint8_t reply2[2] = {static_cast<uint8_t>(BleMsgType::Ping), ping_id2};
+    console.on_rx_packet(reply2, sizeof(reply2), t += 22000);
     assert(!console.ping_running());
     assert(h.out.find("!!") != std::string::npos);
     assert(h.out.find("Success rate is 100 percent (2/2)") != std::string::npos);
+    // Stale/unsolicited probe ids are ignored and never become chat messages.
+    {
+        const size_t msgs_before = console.message_count();
+        uint8_t stale[2] = {static_cast<uint8_t>(BleMsgType::Ping), 0x7F};
+        console.on_rx_packet(stale, sizeof(stale), t += 1000);
+        assert(console.message_count() == msgs_before);
+    }
+
+    // ARQ text failure: after bounded retransmissions the modem reports TextFail and the
+    // console marks the message failed instead of leaving it "sending" forever.
+    h.clear_out();
+    h.clear_tx();
+    feed_str(console, "send ack-lost\r", t);
+    assert(h.tx_packets.size() == 1 && h.tx_packets[0][0] == static_cast<uint8_t>(BleMsgType::Text));
+    const uint16_t fail_seq = static_cast<uint16_t>(h.tx_packets[0][1]) | (static_cast<uint16_t>(h.tx_packets[0][2]) << 8);
+    uint8_t fail_pkt[3] = {static_cast<uint8_t>(BleMsgType::TextFail),
+                           static_cast<uint8_t>(fail_seq & 0xFF), static_cast<uint8_t>(fail_seq >> 8)};
+    console.on_rx_packet(fail_pkt, sizeof(fail_pkt), t += 700000);
+    assert(h.out.find("%ARQ-5-FAIL") != std::string::npos);
+    h.clear_out();
+    feed_str(console, "sh mes br\r", t);
+    assert(h.out.find("failed") != std::string::npos);
 
     // `test retrain` -> transitions Training -> Showtime -> PASS
     h.clear_out();
@@ -684,14 +759,19 @@ void test_slave_profile_honesty_and_flash_persistence() {
     hs.clear_tx();
     hs.clear_out();
     feed_str(slave, "dsl max-modulation qpsk\r", t);
-    assert(hs.out.find('%') == std::string::npos);
+    // Profile changes apply via an automatic retrain and must announce it; nothing else errors.
+    assert(hs.out.find("%DSL-5-PROFILE") != std::string::npos);
+    assert(hs.out.find("% Invalid") == std::string::npos);
+    assert(hs.out.find("% Unable") == std::string::npos);
     assert(!hs.tx_packets.empty());
     assert(slave.dsl_config().max_mod_bits == 2);
 
     hs.clear_tx();
     hs.clear_out();
     feed_str(slave, "dsl target-snr-margin 6\r", t);
-    assert(hs.out.find('%') == std::string::npos);
+    assert(hs.out.find("%DSL-5-PROFILE") != std::string::npos);
+    assert(hs.out.find("% Invalid") == std::string::npos);
+    assert(hs.out.find("% Unable") == std::string::npos);
     assert(!hs.tx_packets.empty());
     assert(slave.dsl_config().snr_margin_db == 6);
 

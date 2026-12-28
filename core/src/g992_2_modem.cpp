@@ -70,8 +70,15 @@ void G992Modem::set_config(const G992Config& cfg) {
                         cfg.medley_capacity != cfg_.medley_capacity ||
                         (cfg.rx_414k != cfg_.rx_414k) || (cfg.is_atu_c != cfg_.is_atu_c) ||
                         (cfg.admin_up != cfg_.admin_up);
+    // The target SNR margin, bits-per-tone cap and RS parity are only signalled and applied
+    // during G.992.2 initialization (MSG1 / RATES / B&G), so a change takes effect on the
+    // next retrain. Reset immediately instead of silently keeping the old profile until
+    // some unrelated event retrains the line; the CLI announces the retrain.
+    bool profile_changed = (cfg.target_snr_margin_db != cfg_.target_snr_margin_db) ||
+                           (cfg.max_bits_per_tone != cfg_.max_bits_per_tone) ||
+                           (cfg.rs_parity_bytes != cfg_.rs_parity_bytes);
     cfg_ = cfg;
-    if (role_changed) {
+    if (role_changed || profile_changed) {
         build_reverb_patterns();
         reset();
     }
@@ -190,6 +197,7 @@ void G992Modem::reset() {
     tx_atm_pos_ = kAtmCellBytes;
     user_tx_head_ = 0;
     user_tx_tail_ = 0;
+    user_tx_count_ = 0;
     tx_bytes_per_sym_ = 0;
     rx_bytes_per_sym_ = 0;
     rs_r_ = cfg_.rs_parity_bytes;
@@ -206,9 +214,27 @@ void G992Modem::reset() {
     los_syms_ = 0;
     avg_snr_db_ = 0.0f;
     avg_atten_db_ = 0.0f;
-    speedtest_active_ = false;
+    // A bandwidth test in progress dies with the line. Report the loss once the link is
+    // back up (tick() has the clock); queued user cells are gone with the reset.
+    if (speedtest_state_ == SpeedTestState::Running) {
+        speedtest_state_ = SpeedTestState::LinkLost;
+        speedtest_link_lost_ = true;
+    }
     speedtest_tx_bytes_ = 0;
     speedtest_rx_bytes_ = 0;
+    speedtest_peer_start_ = false;
+    speedtest_peer_stop_ = false;
+    speedtest_end_us_ = 0;
+    // Keep reliable text across a retrain: requeue the in-flight message so it
+    // retransmits with fresh retry bounds once Showtime is restored. Delivery
+    // is at-least-once: a peer that already delivered the message but lost the ACK will
+    // deliver it again after its own retrain clears the reassembly state.
+    arq_clear_inflight(/*requeue=*/true);
+    // Receiver reassembly state does not survive the restart either.
+    rx_text_len_ = 0;
+    rx_text_next_frag_ = 0;
+    rx_text_seq_ = 0xFFFF;
+    last_rx_text_seq_ = 0xFFFF;
 
     drift_per_symbol_ = timing_error_ = 0;
     best_reverb_corr_ = 0;
@@ -1134,7 +1160,8 @@ void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol)(ComplexF* tones) {
             if (user_tx_tail_ != user_tx_head_) {
                 atm_make_cell(kUserVpi, kUserVci, 0, false, user_tx_q_[user_tx_tail_], tx_atm_cell_);
                 user_tx_tail_ = (user_tx_tail_ + 1) % kUserCellQueueDepth;
-            } else if (speedtest_active_) {
+                --user_tx_count_;
+            } else if (speedtest_state_ == SpeedTestState::Running) {
                 uint8_t st_pay[kAtmPayloadBytes] = {};
                 st_pay[0] = static_cast<uint8_t>(AtmUserTag::SpeedData);
                 st_pay[1] = static_cast<uint8_t>(speedtest_tx_bytes_ & 0xFFu);
@@ -1347,21 +1374,76 @@ void G992Modem::handle_rx_atm_cell(const uint8_t cell[kAtmCellBytes]) {
     uint8_t out_pkt[80] = {};
 
     if (tag == AtmUserTag::Text) {
-        uint16_t seq = static_cast<uint16_t>(p[1]) | (static_cast<uint16_t>(p[2]) << 8);
-        size_t len = std::min<size_t>(p[3], kAtmPayloadBytes - 4);
-        // Send ACK back over ATM PVC 0/35.
+        // [tag][seq_lo][seq_hi][frag_len][nfrag][data...42]
+        // seq bits 0..8 are the message id, bits 9..10 the fragment index. Messages of up to
+        // kMaxTextPayload (64) bytes need at most kTextMaxFrags (2) cells.
+        const uint16_t wire_seq = static_cast<uint16_t>(p[1]) | (static_cast<uint16_t>(p[2]) << 8);
+        const uint8_t frag_len = p[3];
+        const uint8_t nfrag = p[4];
+        const uint16_t msg_seq = static_cast<uint16_t>(wire_seq & 0x01FFu);
+        const uint8_t frag_idx = static_cast<uint8_t>((wire_seq >> 9) & 0x03u);
+        if (nfrag == 0 || nfrag > kTextMaxFrags || frag_idx >= nfrag ||
+            frag_len == 0 || frag_len > kTextFragBytes) {
+            return;
+        }
+        // Only the final fragment of a message may be short, and the reassembled
+        // message must fit the CLI text payload limit.
+        if (frag_idx + 1 < nfrag && frag_len != kTextFragBytes) return;
+        if (frag_idx + 1 == nfrag &&
+            static_cast<size_t>(frag_idx) * kTextFragBytes + frag_len > kMaxTextPayload) {
+            return;
+        }
+
+        // Duplicate of an already-delivered message (the sender retransmits when its ACK is
+        // lost): re-ACK so the sender can complete, but never deliver twice.
+        if (msg_seq == last_rx_text_seq_) {
+            uint8_t ack_pay[kAtmPayloadBytes] = {};
+            ack_pay[0] = static_cast<uint8_t>(AtmUserTag::TextAck);
+            ack_pay[1] = static_cast<uint8_t>(msg_seq & 0xFFu);
+            ack_pay[2] = static_cast<uint8_t>(msg_seq >> 8);
+            enqueue_user_cell(ack_pay);
+            return;
+        }
+
+        // Reassembly accepts strictly in-order fragments of the current message. Fragment 0
+        // starts (or restarts) reassembly; anything else out of order is dropped and the
+        // sender's bounded retransmissions recover it.
+        if (frag_idx == 0) {
+            rx_text_seq_ = msg_seq;
+            rx_text_next_frag_ = 0;
+            rx_text_len_ = 0;
+        } else if (msg_seq != rx_text_seq_ || frag_idx != rx_text_next_frag_) {
+            return;
+        }
+        if (rx_text_len_ + frag_len > kMaxTextPayload) return;
+        std::memcpy(rx_text_buf_ + rx_text_len_, p + 5, frag_len);
+        rx_text_len_ += frag_len;
+        ++rx_text_next_frag_;
+        if (frag_idx + 1 < nfrag) return; // wait for the remaining fragments
+
+        // Message complete: deliver once, then ACK the message id (fragments stripped).
+        last_rx_text_seq_ = msg_seq;
+        const size_t total_len = rx_text_len_;
+        rx_text_len_ = 0;
+        rx_text_next_frag_ = 0;
+        rx_text_seq_ = 0xFFFF;
         uint8_t ack_pay[kAtmPayloadBytes] = {};
         ack_pay[0] = static_cast<uint8_t>(AtmUserTag::TextAck);
-        ack_pay[1] = p[1];
-        ack_pay[2] = p[2];
+        ack_pay[1] = static_cast<uint8_t>(msg_seq & 0xFFu);
+        ack_pay[2] = static_cast<uint8_t>(msg_seq >> 8);
         enqueue_user_cell(ack_pay);
 
         if (rx_cb_) {
-            size_t n = make_ble_text_packet(seq, p + 4, len, out_pkt, sizeof(out_pkt));
+            size_t n = make_ble_text_packet(msg_seq, rx_text_buf_, total_len, out_pkt, sizeof(out_pkt));
             if (n > 0) rx_cb_(out_pkt, n, rx_user_);
         }
     } else if (tag == AtmUserTag::TextAck) {
-        uint16_t seq = static_cast<uint16_t>(p[1]) | (static_cast<uint16_t>(p[2]) << 8);
+        const uint16_t seq = static_cast<uint16_t>(p[1]) | (static_cast<uint16_t>(p[2]) << 8);
+        // Complete the in-flight ARQ message when this ACK is for it; stale ACKs are
+        // forwarded to the host, which matches them against its message history.
+        if (arq_inflight_active_ && seq == arq_inflight_.seq) {
+            arq_clear_inflight(/*requeue=*/false);
+        }
         if (rx_cb_) {
             size_t n = make_ble_text_ack_packet(seq, out_pkt, sizeof(out_pkt));
             if (n > 0) rx_cb_(out_pkt, n, rx_user_);
@@ -1379,6 +1461,11 @@ void G992Modem::handle_rx_atm_cell(const uint8_t cell[kAtmCellBytes]) {
         }
     } else if (tag == AtmUserTag::SpeedData) {
         speedtest_rx_bytes_ += (kAtmPayloadBytes - 2);
+    } else if (tag == AtmUserTag::SpeedCtl) {
+        // The peer coordinates a bandwidth test. Cell handling has no clock, so tick()
+        // applies the request with a timestamp.
+        if (p[1] != 0) speedtest_peer_start_ = true;
+        else speedtest_peer_stop_ = true;
     }
 }
 
@@ -1387,21 +1474,41 @@ bool G992Modem::enqueue_user_cell(const uint8_t payload[kAtmPayloadBytes]) {
     if (next == user_tx_tail_) return false;
     std::memcpy(user_tx_q_[user_tx_head_], payload, kAtmPayloadBytes);
     user_tx_head_ = next;
+    ++user_tx_count_;
     return true;
 }
 
-void G992Modem::on_host_tx_write(const uint8_t* data, size_t len, uint64_t /*now_us*/) {
+size_t G992Modem::pending_user_cells() const {
+    return user_tx_count_;
+}
+
+bool G992Modem::take_user_cell(uint8_t out_payload[kAtmPayloadBytes]) {
+    if (user_tx_tail_ == user_tx_head_ || !out_payload) return false;
+    std::memcpy(out_payload, user_tx_q_[user_tx_tail_], kAtmPayloadBytes);
+    user_tx_tail_ = (user_tx_tail_ + 1) % kUserCellQueueDepth;
+    --user_tx_count_;
+    return true;
+}
+
+void G992Modem::on_host_tx_write(const uint8_t* data, size_t len, uint64_t now_us) {
     if (!data || len < 1) return;
     BleMsgType type = static_cast<BleMsgType>(data[0]);
     if (type == BleMsgType::Text && len >= 4) {
-        uint8_t pay[kAtmPayloadBytes] = {};
-        pay[0] = static_cast<uint8_t>(AtmUserTag::Text);
-        pay[1] = data[1];
-        pay[2] = data[2];
-        size_t tlen = std::min<size_t>(len - 3, kAtmPayloadBytes - 4);
-        pay[3] = static_cast<uint8_t>(tlen);
-        std::memcpy(pay + 4, data + 3, tlen);
-        enqueue_user_cell(pay);
+        // Queue the message for ARQ transmission; tick() puts it on the wire with bounded
+        // retransmissions. The queue is bounded, so the oldest message makes room.
+        size_t tlen = std::min<size_t>(len - 3, kMaxTextPayload);
+        if (tlen == 0) return;
+        if (text_q_count_ == kTextQDepth) {
+            text_q_head_ = (text_q_head_ + 1) % kTextQDepth;
+            --text_q_count_;
+        }
+        ArqText& slot = text_q_[text_q_tail_];
+        slot.seq = static_cast<uint16_t>(data[1] | (static_cast<uint16_t>(data[2]) << 8));
+        slot.len = static_cast<uint8_t>(tlen);
+        slot.nfrag = static_cast<uint8_t>((tlen + kTextFragBytes - 1) / kTextFragBytes);
+        std::memcpy(slot.data, data + 3, tlen);
+        text_q_tail_ = (text_q_tail_ + 1) % kTextQDepth;
+        ++text_q_count_;
     } else if (type == BleMsgType::Ping && len >= 2) {
         last_ping_id_ = data[1];
         uint8_t pay[kAtmPayloadBytes] = {};
@@ -1409,14 +1516,171 @@ void G992Modem::on_host_tx_write(const uint8_t* data, size_t len, uint64_t /*now
         pay[1] = data[1];
         enqueue_user_cell(pay);
     } else if (type == BleMsgType::SpeedTest && len >= 2) {
-        speedtest_active_ = (data[1] != 0);
-        if (speedtest_active_) {
-            speedtest_tx_bytes_ = 0;
-            speedtest_rx_bytes_ = 0;
+        if (data[1] != 0) {
+            if (state_ == InitState::Showtime && cfg_.admin_up) {
+                speedtest_begin(now_us);
+                speedtest_report(now_us, SpeedTestState::Running);
+                // Ask the peer to run its side of the full-duplex test.
+                uint8_t pay[kAtmPayloadBytes] = {};
+                pay[0] = static_cast<uint8_t>(AtmUserTag::SpeedCtl);
+                pay[1] = 1;
+                enqueue_user_cell(pay);
+            } else {
+                // Not in Showtime: report the current state so the console resynchronizes
+                // instead of waiting forever for a Running packet that never comes.
+                speedtest_report(now_us, speedtest_state_);
+            }
+        } else if (speedtest_state_ == SpeedTestState::Running) {
+            speedtest_end_us_ = now_us;
+            speedtest_rereports_ = 3;
+            speedtest_report(now_us, SpeedTestState::Stopped);
+            uint8_t pay[kAtmPayloadBytes] = {};
+            pay[0] = static_cast<uint8_t>(AtmUserTag::SpeedCtl);
+            pay[1] = 0;
+            enqueue_user_cell(pay);
+        } else {
+            speedtest_report(now_us, speedtest_state_);
         }
     } else if (type == BleMsgType::Config && len >= 2) {
         if (data[1] == 1) {
             retrain();
+        }
+    }
+}
+
+void G992Modem::speedtest_begin(uint64_t now_us) {
+    speedtest_state_ = SpeedTestState::Running;
+    speedtest_start_us_ = now_us;
+    speedtest_end_us_ = 0;
+    speedtest_last_report_us_ = now_us;
+    speedtest_rereports_ = 0;
+    speedtest_link_lost_ = false;
+    speedtest_tx_bytes_ = 0;
+    speedtest_rx_bytes_ = 0;
+}
+
+void G992Modem::speedtest_report(uint64_t now_us, SpeedTestState state) {
+    speedtest_state_ = state;
+    speedtest_last_report_us_ = now_us;
+    if (!rx_cb_) return;
+    const uint64_t end_us = (state == SpeedTestState::Running) ? now_us : speedtest_end_us_;
+    const uint64_t elapsed_us = (end_us > speedtest_start_us_) ? (end_us - speedtest_start_us_) : 0;
+    const uint32_t elapsed_ms = static_cast<uint32_t>(std::min<uint64_t>(elapsed_us / 1000, 65535));
+    const uint32_t tx_bps = elapsed_us
+        ? static_cast<uint32_t>((static_cast<uint64_t>(speedtest_tx_bytes_) * 8000000ULL) / elapsed_us)
+        : 0;
+    const uint32_t rx_bps = elapsed_us
+        ? static_cast<uint32_t>((static_cast<uint64_t>(speedtest_rx_bytes_) * 8000000ULL) / elapsed_us)
+        : 0;
+    uint8_t pkt[kSpeedTestPacketBytes] = {};
+    // Full-duplex: both directions run for the whole test, so the phase field is unused.
+    size_t n = make_ble_speedtest_packet(state, static_cast<uint16_t>(elapsed_ms),
+                                         speedtest_tx_bytes_, tx_bps,
+                                         speedtest_rx_bytes_, rx_bps, 0,
+                                         pkt, sizeof(pkt));
+    if (n > 0) rx_cb_(pkt, n, rx_user_);
+}
+
+void G992Modem::arq_send_inflight_cells() {
+    for (uint8_t f = 0; f < arq_inflight_.nfrag; ++f) {
+        const size_t off = static_cast<size_t>(f) * kTextFragBytes;
+        const size_t flen = std::min<size_t>(kTextFragBytes, static_cast<size_t>(arq_inflight_.len) - off);
+        const uint16_t wire_seq = static_cast<uint16_t>((arq_inflight_.seq & 0x01FFu) |
+                                                        (static_cast<uint16_t>(f) << 9));
+        uint8_t pay[kAtmPayloadBytes] = {};
+        pay[0] = static_cast<uint8_t>(AtmUserTag::Text);
+        pay[1] = static_cast<uint8_t>(wire_seq & 0xFFu);
+        pay[2] = static_cast<uint8_t>(wire_seq >> 8);
+        pay[3] = static_cast<uint8_t>(flen);
+        pay[4] = arq_inflight_.nfrag;
+        std::memcpy(pay + 5, arq_inflight_.data + off, flen);
+        // Best effort: a fragment that does not fit is recovered by the next retransmission.
+        enqueue_user_cell(pay);
+    }
+}
+
+void G992Modem::arq_clear_inflight(bool requeue) {
+    if (!arq_inflight_active_) return;
+    if (requeue && text_q_count_ < kTextQDepth) {
+        // Requeue for retransmission after the link returns (e.g. following a retrain).
+        text_q_[text_q_tail_] = arq_inflight_;
+        text_q_tail_ = (text_q_tail_ + 1) % kTextQDepth;
+        ++text_q_count_;
+    }
+    arq_inflight_active_ = false;
+    arq_retries_ = 0;
+}
+
+void G992Modem::tick(uint64_t now_us) {
+    // 1. Peer-coordinated bandwidth test requests (cells carry no clock; apply here).
+    if (speedtest_peer_start_) {
+        speedtest_peer_start_ = false;
+        if (state_ == InitState::Showtime && cfg_.admin_up &&
+            speedtest_state_ != SpeedTestState::Running) {
+            speedtest_begin(now_us);
+            speedtest_report(now_us, SpeedTestState::Running);
+        }
+    }
+    if (speedtest_peer_stop_) {
+        speedtest_peer_stop_ = false;
+        if (speedtest_state_ == SpeedTestState::Running) {
+            speedtest_end_us_ = now_us;
+            speedtest_rereports_ = 3;
+            speedtest_report(now_us, SpeedTestState::Stopped);
+        }
+    }
+    // 2. Report a bandwidth test lost to retrain/LOS (reset() flagged it; it has no clock).
+    if (speedtest_link_lost_) {
+        speedtest_link_lost_ = false;
+        speedtest_end_us_ = speedtest_last_report_us_;
+        speedtest_rereports_ = 3;
+        speedtest_report(now_us, SpeedTestState::LinkLost);
+    }
+    // 3. Bandwidth test duration cap, progress and terminal reporting.
+    if (speedtest_state_ == SpeedTestState::Running) {
+        const uint64_t elapsed = (now_us > speedtest_start_us_) ? (now_us - speedtest_start_us_) : 0;
+        if (elapsed >= cfg_.speedtest_duration_us) {
+            speedtest_end_us_ = speedtest_start_us_ + cfg_.speedtest_duration_us;
+            speedtest_rereports_ = 3;
+            speedtest_report(now_us, (speedtest_tx_bytes_ || speedtest_rx_bytes_)
+                                         ? SpeedTestState::Complete : SpeedTestState::NoAcks);
+        } else if (now_us - speedtest_last_report_us_ >= kSpeedTestReportUs) {
+            speedtest_report(now_us, SpeedTestState::Running);
+        }
+    } else if (speedtest_rereports_ > 0 && now_us - speedtest_last_report_us_ >= kSpeedTestReportUs) {
+        // A terminal packet lost in the Core 0 <-> Core 1 ring would otherwise leave the
+        // console stuck on "Testing wire"; re-send it a bounded number of times.
+        --speedtest_rereports_;
+        speedtest_report(now_us, speedtest_state_);
+    }
+    // 4. Reliable CLI text: start the next message in Showtime, or retransmit/fail the
+    // in-flight one after the ARQ deadline.
+    if (!arq_inflight_active_ && text_q_count_ > 0 && state_ == InitState::Showtime) {
+        const ArqText& head = text_q_[text_q_head_];
+        const size_t free_slots = (kUserCellQueueDepth - 1) - user_tx_count_;
+        if (free_slots >= head.nfrag) {
+            arq_inflight_ = head;
+            text_q_head_ = (text_q_head_ + 1) % kTextQDepth;
+            --text_q_count_;
+            arq_inflight_active_ = true;
+            arq_retries_ = 0;
+            arq_send_inflight_cells();
+            arq_deadline_us_ = now_us + kTextArqRetryUs;
+        }
+    }
+    if (arq_inflight_active_ && now_us >= arq_deadline_us_) {
+        if (arq_retries_ < kTextArqMaxRetries) {
+            ++arq_retries_;
+            arq_send_inflight_cells();
+            arq_deadline_us_ = now_us + kTextArqRetryUs;
+        } else {
+            // Bounded retries exhausted: report the failure to the host instead of leaving
+            // the message queued as "sending" forever.
+            uint8_t fail[3] = {static_cast<uint8_t>(BleMsgType::TextFail),
+                               static_cast<uint8_t>(arq_inflight_.seq & 0xFFu),
+                               static_cast<uint8_t>(arq_inflight_.seq >> 8)};
+            arq_clear_inflight(/*requeue=*/false);
+            if (rx_cb_) rx_cb_(fail, sizeof(fail), rx_user_);
         }
     }
 }

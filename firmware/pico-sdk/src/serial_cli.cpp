@@ -80,7 +80,7 @@ constexpr CmdHelp kConfigIfCmds[] = {
     {"hostname", "Set system network name"},
     {"default",  "Restore all dsl 0 line settings to defaults"},
     {"do",       "Run an EXEC command from interface configuration mode"},
-    {"dsl",      "Configure SPLDSL line parameters (role, margin, mod, sra, tones...)"},
+    {"dsl",      "Configure SPLDSL line parameters (margin, modulation cap, stats interval)"},
     {"end",      "Exit configuration mode to EXEC"},
     {"exit",     "Exit interface configuration mode"},
     {"no",       "Negate a setting (no shutdown)"},
@@ -648,7 +648,7 @@ constexpr CmdHelp kRunning[] = {
 };
 constexpr CmdHelp kLength[] = {{"<0-255>", "Number of lines, 0 disables paging"}};
 constexpr CmdHelp kMonitor[] = {{"monitor", "Disable terminal notifications"}};
-constexpr CmdHelp kProbe[] = {{"ping", "Send ARQ probes to the DSL peer"}};
+constexpr CmdHelp kProbe[] = {{"ping", "Send echo probes to the DSL peer"}};
 constexpr CmdHelp kCount[] = {{"<1-20>", "Repeat count (default 5)"}};
 constexpr CmdHelp kHost[] = {{"WORD", "This system's network name (1-24 characters)"}};
 constexpr CmdHelp kNumber[] = {{"0", "Interface number"}};
@@ -1239,6 +1239,13 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
     if (!action_apply_config(now_us, "DSL0 configuration updated")) {
         dsl_cfg_ = previous;
         write_str("% Unable to queue DSL0 configuration. Change discarded.\r\n");
+    } else if ((dsl_cfg_.snr_margin_db != previous.snr_margin_db) ||
+               (dsl_cfg_.max_mod_bits != previous.max_mod_bits)) {
+        // The transceiver only applies the target margin and bits-per-tone cap during
+        // G.992.2 initialization (MSG1 / RATES / B&G), so the modem retrains automatically.
+        // Tell the operator instead of silently dropping the line back to the handshake.
+        add_log(now_us, "Line profile change applied; dsl 0 retraining");
+        cli_async_notify("%%DSL-5-PROFILE: line profile changed; dsl 0 retraining to apply");
     }
 }
 
@@ -1321,25 +1328,36 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             uint32_t tx_f = raw_stats_.tx_frames_total - counter_base_tx_;
             uint32_t crc_e = raw_stats_.crc_errors_total - counter_base_crc_;
             uint32_t fec_c = raw_stats_.fec_corrected_total - counter_base_fec_;
+            const bool showtime = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
             write_fmt("DSL0 MAC / PHY Counters:\r\n"
-                      "  TX frames      : %lu\r\n"
-                      "  RX frames      : %lu\r\n"
-                      "  CRC errors     : %lu\r\n"
-                      "  FEC corrected  : %lu bits\r\n"
-                      "  ADC overflows  : %lu\r\n"
+                      "  TX superframes : %lu\r\n"
+                      "  RX superframes : %lu\r\n"
+                      "  CRC/RS/HEC err : %lu\r\n"
+                      "  RS corrected   : %lu bytes\r\n"
+                      "  ADC overruns   : %lu\r\n"
                       "  TX DMA stalls  : %lu\r\n"
-                      "  PHY fail stages: no_sync=%lu hdr_crc=%lu truncated=%lu payload_crc=%lu\r\n"
-                      "  Timing         : last_tx=%lu us, last_demod=%lu us\r\n",
+                      "  RX ring slips  : %lu\r\n"
+                      "  Symbol timing  : last_demod=%lu us, worst_demod=%lu us (DMT budget 246 us)\r\n",
                       static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
                       static_cast<unsigned long>(crc_e), static_cast<unsigned long>(fec_c),
                       static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs),
                       static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls),
-                      static_cast<unsigned long>(phy_.fail_stages[2] - counter_base_phy_.fail_stages[2]),
-                      static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
-                      static_cast<unsigned long>(phy_.fail_stages[5] - counter_base_phy_.fail_stages[5]),
-                      static_cast<unsigned long>(phy_.fail_stages[6] - counter_base_phy_.fail_stages[6]),
-                      static_cast<unsigned long>(phy_.tx_dur_us),
-                      static_cast<unsigned long>(phy_.demod_us));
+                      static_cast<unsigned long>(phy_.rx_slips - counter_base_phy_.rx_slips),
+                      static_cast<unsigned long>(phy_.demod_us),
+                      static_cast<unsigned long>(phy_.demod_max_us));
+            // Diagnostic slots 3..6 carry G.994.1 counters during the handshake and ATM/RS
+            // counters in Showtime (see the Core 1 telemetry mapping in main.cpp).
+            if (showtime) {
+                write_fmt("  ATM RX cells   : %lu (HEC errors %lu)\r\n",
+                          static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
+                          static_cast<unsigned long>(phy_.fail_stages[4] - counter_base_phy_.fail_stages[4]));
+            } else {
+                write_fmt("  G.994.1 RX     : flags=%lu galf=%lu valid=%lu crc_err=%lu\r\n",
+                          static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
+                          static_cast<unsigned long>(phy_.fail_stages[4] - counter_base_phy_.fail_stages[4]),
+                          static_cast<unsigned long>(phy_.fail_stages[5] - counter_base_phy_.fail_stages[5]),
+                          static_cast<unsigned long>(phy_.fail_stages[6] - counter_base_phy_.fail_stages[6]));
+            }
             return;
         }
 
@@ -1403,7 +1421,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       "    RX band          : %s\r\n"
                       "    Data tones       : %u loaded     Max modulation : %s\r\n"
                       "    Negotiated TX/RX : %s / %s kbps\r\n"
-                      "    TX duration      : %s ms        RX demod       : %s ms\r\n",
+                      "    Block exchange   : %s ms        RX demod       : %s ms\r\n",
                       band_s,
                       static_cast<unsigned>(raw_stats_.active_tones),
                       modulation_name(raw_stats_.max_mod_bits),
@@ -1517,7 +1535,9 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 col_y[x] = std::clamp(y, 0, kRows - 1);
             }
             for (int r = 0; r < kRows; ++r) {
-                const char* yl = (r == 0) ? "3.3V " : (r == kRows / 2) ? "1.65V" : (r == kRows - 1) ? "0.0V " : "     ";
+                // Relative full-scale rows: the capture is a normalized echo-cancelled
+                // sample value, so no calibrated voltage axis is claimed.
+                const char* yl = (r == 0) ? "+FS  " : (r == kRows / 2) ? " 0   " : (r == kRows - 1) ? "-FS  " : "      ";
                 write_fmt("%s|", yl);
                 for (int x = 0; x < kCols; ++x) {
                     write_str(col_y[x] == r ? "*" : " ");
@@ -1590,14 +1610,12 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         fmt1(sec_s, sizeof(sec_s), static_cast<float>(st_latest_.elapsed_ms) / 1000.0f);
         fmt1(tx_kb, sizeof(tx_kb), static_cast<float>(st_latest_.bytes_acked) / 1000.0f);
         fmt1(rx_kb, sizeof(rx_kb), static_cast<float>(st_latest_.rx_bytes) / 1000.0f);
-        const char* phase_s = (st_latest_.state == SpeedTestState::Running)
-                                  ? (st_latest_.phase ? " (RX phase)" : " (TX phase)")
-                                  : "";
-        write_fmt("Bandwidth test status : %s%s\r\n"
+        // Full-duplex: both directions run for the whole test, so there is no TX/RX phase.
+        write_fmt("Bandwidth test status : %s\r\n"
                   "  TX Goodput          : %s kbps (%lu bps, %s kB / %lu bytes)\r\n"
                   "  RX Goodput          : %s kbps (%lu bps, %s kB / %lu bytes)\r\n"
                   "  Elapsed             : %s s\r\n",
-                  label, phase_s,
+                  label,
                   tx_k, static_cast<unsigned long>(st_latest_.bps), tx_kb, static_cast<unsigned long>(st_latest_.bytes_acked),
                   rx_k, static_cast<unsigned long>(st_latest_.rx_bps), rx_kb, static_cast<unsigned long>(st_latest_.rx_bytes),
                   sec_s);
@@ -1722,30 +1740,23 @@ void SerialConsole::cli_start_ping(uint8_t count, uint64_t now_us) {
     ping_rtt_sum_ms_ = 0;
     ping_next_send_us_ = now_us;
     write_fmt("Type escape sequence to abort.\r\n"
-              "Sending %u, ARQ echo probes over dsl 0, timeout is 2 seconds:\r\n",
+              "Sending %u, DSL echo probes over dsl 0, timeout is 2 seconds:\r\n",
               static_cast<unsigned>(count));
     cli_send_next_ping(now_us);
 }
 
 void SerialConsole::cli_send_next_ping(uint64_t now_us) {
     ++ping_sent_;
-    uint16_t seq = next_text_seq_;
-    next_text_seq_ = static_cast<uint16_t>((next_text_seq_ + 1u) & kChatSeqMask);
-    ping_seq_ = seq;
+    // Dedicated G.992.2 ATM echo probe: the peer's transceiver replies with PingReply
+    // directly, so the probe never shows up as a chat message on the peer and never
+    // consumes an ARQ message sequence number.
+    ping_id_ = static_cast<uint8_t>((ping_id_ + 1u) & 0xFFu);
+    if (ping_id_ == 0) ping_id_ = 1;
     ping_sent_us_ = now_us;
     ping_waiting_ack_ = true;
 
-    char payload[24];
-    int plen = std::snprintf(payload, sizeof(payload), "PING %u/%u",
-                             static_cast<unsigned>(ping_sent_),
-                             static_cast<unsigned>(ping_total_));
-    if (plen < 0) plen = 0;
-    uint8_t pkt[3 + 24];
-    pkt[0] = static_cast<uint8_t>(BleMsgType::Text);
-    pkt[1] = static_cast<uint8_t>(seq & 0xFFu);
-    pkt[2] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
-    std::memcpy(pkt + 3, payload, static_cast<size_t>(plen));
-    if (!tx_fn_ || !tx_fn_(pkt, 3u + static_cast<size_t>(plen), user_)) {
+    uint8_t pkt[2] = {static_cast<uint8_t>(BleMsgType::Ping), ping_id_};
+    if (!tx_fn_ || !tx_fn_(pkt, sizeof(pkt), user_)) {
         ping_waiting_ack_ = false;
         if (monitor_view_ == MonitorView::None) write_str(".");
         if (ping_sent_ >= ping_total_) {
@@ -1812,7 +1823,7 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
     if (std::strcmp(sub, "bandwidth") == 0) {
         const bool start = ntoks == 1 ? !st_running_ : iequals(toks[1], "start");
         if (action_speedtest(start, now_us)) {
-            write_str(start ? "Bandwidth test started (6 s TX + 6 s RX; 'show bandwidth' or Ctrl-C to stop).\r\n"
+            write_str(start ? "Bandwidth test started (12 s full-duplex, both directions; 'show bandwidth' or Ctrl-C to stop).\r\n"
                             : "Bandwidth test stop requested.\r\n");
         } else {
             write_str("% Cannot start bandwidth test (link must be in Showtime).\r\n");
@@ -1900,7 +1911,14 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls));
         check("TX DMA stalls", v, phy_.tx_stalls == counter_base_phy_.tx_stalls ? "PASS" : "WARN");
         std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs));
-        check("ADC overflows", v, phy_.adc_overs == counter_base_phy_.adc_overs ? "PASS" : "WARN");
+        check("ADC overruns", v, phy_.adc_overs == counter_base_phy_.adc_overs ? "PASS" : "WARN");
+        std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.rx_slips - counter_base_phy_.rx_slips));
+        check("RX ring slips", v, phy_.rx_slips == counter_base_phy_.rx_slips ? "PASS" : "WARN");
+        // Core 1 must decode each DMT symbol inside the 246.377 us G.992.2 symbol budget;
+        // the worst-case high-water mark exposes any overrun since boot (or last reload).
+        std::snprintf(v, sizeof(v), "%lu us", static_cast<unsigned long>(phy_.demod_max_us));
+        check("Worst symbol time", v,
+              phy_.demod_max_us <= 246 ? "PASS" : (phy_.demod_max_us <= 492 ? "WARN" : "FAIL"));
 
         // The G.992.2 transceiver reports link, SNR and error counters only. Analog levels
         // are not measured in firmware, so they are listed rather than guessed at.

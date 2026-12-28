@@ -37,12 +37,22 @@ const char* init_state_name(InitState s);
 
 // User-plane ATM PVC (VPI=0, VCI=35) sub-frame types carried inside 48-byte ATM payloads
 // for Pico-to-Pico CLI text/ping/speedtest (ignored as standard user PVC by a Cisco 877).
+//
+// Text cells fragment long CLI messages across cells (kMaxTextPayload = 64 bytes needs two
+// 42-byte fragments). Payload layout:
+//   Text    : [tag][seq_lo][seq_hi][frag_len][nfrag][data...]
+//             seq carries the message id in bits 0..8 and the fragment index in bits 9..10.
+//   TextAck : [tag][seq_lo][seq_hi] (message id, fragments stripped)
+//   PingReq/PingReply : [tag][id]
+//   SpeedData : [tag][tx_bytes_lo] (bulk filler; receiver counts payload bytes)
+//   SpeedCtl : [tag][action: 0=stop, 1=start] (coordinates a peer-run bandwidth test)
 enum class AtmUserTag : uint8_t {
     Text      = 0x01,
     TextAck   = 0x02,
     PingReq   = 0x03,
     PingReply = 0x04,
     SpeedData = 0x05,
+    SpeedCtl  = 0x06,
 };
 
 struct G992Config {
@@ -56,6 +66,7 @@ struct G992Config {
     uint8_t max_bits_per_tone = 6;    // Max QAM bits/tone (2..8; default 6 = 64-QAM)
     uint8_t rs_parity_bytes = 4;      // Reed-Solomon parity bytes per codeword (0, 2, 4, 8, 16)
     bool echo_cancel_enabled = true;  // Frequency-domain echo cancellation for simultaneous FDD
+    uint32_t speedtest_duration_us = 12000000; // Wire bandwidth test duration (12 s default; shortened in tests)
 };
 
 struct G992Telemetry {
@@ -120,8 +131,29 @@ public:
     // Host/CLI TX commands (text, ping, speedtest, config).
     void on_host_tx_write(const uint8_t* data, size_t len, uint64_t now_us = 0);
 
+    // Time-driven housekeeping for the host-facing services (ARQ text retransmissions and
+    // bandwidth-test duration/reporting). Call once per Core 1 loop iteration with a
+    // monotonic microsecond clock; it never touches the real-time symbol path.
+    void tick(uint64_t now_us);
+
     // Queue a user ATM cell payload (48 bytes) on VPI=0, VCI=35.
     bool enqueue_user_cell(const uint8_t payload[kAtmPayloadBytes]);
+
+    // Process one complete 53-byte ATM cell from the user PVC. The production Showtime RX
+    // path calls this from decode_showtime_symbol(); it is public so native tests can
+    // exercise ARQ duplicate handling and re-ACK behaviour without a full wire simulation.
+    void handle_rx_atm_cell(const uint8_t cell[kAtmCellBytes]);
+
+    // User-cell TX queue observation/drain. The Showtime TX scheduler drains the queue
+    // internally; these accessors let tests count queued ACK cells and simulate cell loss.
+    size_t pending_user_cells() const;
+    bool take_user_cell(uint8_t out_payload[kAtmPayloadBytes]);
+
+    SpeedTestState speedtest_state() const { return speedtest_state_; }
+
+    // User-cell queue capacity (usable depth is one less; the ring distinguishes full/empty
+    // by sacrificing one slot). Exposed so tests can saturate the peer's ACK path.
+    static constexpr size_t kUserCellQueueDepth = 8;
 
     // Populate telemetry snapshot (both native G992Telemetry and legacy StatsSnapshot for SerialConsole).
     G992Telemetry telemetry() const;
@@ -171,7 +203,6 @@ private:
                         ComplexF* out_tones);
     void encode_showtime_symbol(ComplexF* tones);
     void decode_showtime_symbol(const ComplexF* rx_tones);
-    void handle_rx_atm_cell(const uint8_t cell[kAtmCellBytes]);
 
     // TX/RX band helpers (abstracts ATU-C vs ATU-R symmetry)
     size_t tx_num_tones() const { return cfg_.is_atu_c ? kDsNumTones : kUsNumTones; }
@@ -286,10 +317,47 @@ private:
     size_t tx_atm_pos_ = kAtmCellBytes;
 
     // Small user cell ring buffer (8 cells = 384 user bytes)
-    static constexpr size_t kUserCellQueueDepth = 8;
     uint8_t user_tx_q_[kUserCellQueueDepth][kAtmPayloadBytes] = {};
     size_t user_tx_head_ = 0;
     size_t user_tx_tail_ = 0;
+    size_t user_tx_count_ = 0;
+
+    // --- Reliable CLI text (ARQ) over the user PVC ---
+    // Messages of up to kMaxTextPayload (64) bytes are fragmented into ATM text cells of
+    // kTextFragBytes (42) payload bytes. The sender keeps one message in flight and waits
+    // for the peer's TextAck; unacknowledged messages are retransmitted up to
+    // kTextArqMaxRetries times, then reported to the host as BleMsgType::TextFail. The
+    // receiver reassembles fragments in order, delivers each message once and re-ACKs
+    // duplicates (delivery is at-least-once across retrains).
+    static constexpr size_t kTextFragBytes = 42;             // 48B ATM payload - [tag][seq:2][len][nfrag] header (+1B pad)
+    static constexpr size_t kTextMaxFrags = (kMaxTextPayload + kTextFragBytes - 1) / kTextFragBytes;
+    static constexpr uint64_t kTextArqRetryUs = 150000;      // ~9 Showtime superframes (17 ms each)
+    static constexpr uint8_t kTextArqMaxRetries = 4;         // bounded: 5 attempts total
+    static constexpr size_t kTextQDepth = 4;
+    struct ArqText {
+        uint16_t seq = 0;
+        uint8_t len = 0;
+        uint8_t nfrag = 0;
+        uint8_t data[kMaxTextPayload] = {};
+    };
+    ArqText text_q_[kTextQDepth] = {};
+    size_t text_q_head_ = 0;
+    size_t text_q_tail_ = 0;
+    size_t text_q_count_ = 0;
+    ArqText arq_inflight_{};
+    bool arq_inflight_active_ = false;
+    uint8_t arq_retries_ = 0;
+    uint64_t arq_deadline_us_ = 0;
+    // Receiver reassembly state (one message at a time; out-of-order fragments are dropped
+    // and recovered by the sender's bounded retransmissions).
+    uint8_t rx_text_buf_[kMaxTextPayload] = {};
+    size_t rx_text_len_ = 0;
+    uint8_t rx_text_next_frag_ = 0;
+    uint16_t rx_text_seq_ = 0xFFFF;
+    uint16_t last_rx_text_seq_ = 0xFFFF;
+
+    void arq_send_inflight_cells();
+    void arq_clear_inflight(bool requeue);
 
     // Telemetry & link-loss tracking
     uint32_t sf_tx_total_ = 0;
@@ -304,9 +372,24 @@ private:
     int8_t last_scope_[kScopeSamples] = {};
     uint8_t last_spectrum_[kSpectrumBins] = {};
     uint16_t last_ping_id_ = 0;
-    bool speedtest_active_ = false;
+    // --- Wire bandwidth test (full-duplex: both directions run for the whole duration) ---
+    // The initiator also sends a SpeedCtl(start) cell so the peer runs its side; both ends
+    // report Running progress and a terminal Complete/NoAcks/Stopped/LinkLost status to
+    // their consoles via BleMsgType::SpeedTest packets.
+    static constexpr uint64_t kSpeedTestReportUs = 500000; // progress report interval
+    SpeedTestState speedtest_state_ = SpeedTestState::Idle;
+    uint64_t speedtest_start_us_ = 0;
+    uint64_t speedtest_end_us_ = 0;    // timestamp the running test stopped (terminal states)
+    uint64_t speedtest_last_report_us_ = 0;
+    uint8_t speedtest_rereports_ = 0; // bounded re-report after a terminal state (ring-buffer loss)
+    bool speedtest_peer_start_ = false; // SpeedCtl cell received; started by tick() with a timestamp
+    bool speedtest_peer_stop_ = false;
+    bool speedtest_link_lost_ = false;  // set by reset() while Running; reported by tick()
     uint32_t speedtest_tx_bytes_ = 0;
     uint32_t speedtest_rx_bytes_ = 0;
+
+    void speedtest_report(uint64_t now_us, SpeedTestState state);
+    void speedtest_begin(uint64_t now_us);
 };
 
 } // namespace spldsl::g992

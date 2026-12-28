@@ -46,6 +46,7 @@ enum class BleMsgType : uint8_t {
     Config = 0x04,     // [type][action: 0=noop, 1=retrain, 2=full][see cfgpkt for action=2]
     Ping = 0x05,       // [type][id]
     SpeedTest = 0x06,  // TX: [0x06][action: 0=stop, 1=start] | RX: [0x06][state][elapsed_ms:u16][tx_bytes:u32][tx_bps:u32][rx_bytes:u32][rx_bps:u32][phase:u8]
+    TextFail = 0x07,   // [type][seq_lo][seq_hi] — ARQ gave up: message not acknowledged
 };
 
 enum class SpeedTestState : uint8_t {

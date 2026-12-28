@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "spldsl/g992_2_modem.hpp"
@@ -189,6 +190,9 @@ struct RxCapture {
     std::vector<std::string> texts;
     uint32_t text_acks = 0;
     uint32_t pings = 0;
+    uint32_t text_fails = 0;
+    // Speedtest status packets reported to the host (state, tx bytes, rx bytes).
+    std::vector<std::tuple<SpeedTestState, uint32_t, uint32_t>> speedtests;
 };
 
 void on_host_rx(const uint8_t* data, size_t len, void* user) {
@@ -201,6 +205,14 @@ void on_host_rx(const uint8_t* data, size_t len, void* user) {
         ++cap->text_acks;
     } else if (type == BleMsgType::Ping) {
         ++cap->pings;
+    } else if (type == BleMsgType::TextFail) {
+        ++cap->text_fails;
+    } else if (type == BleMsgType::SpeedTest && len >= 21) {
+        auto rd32 = [&](size_t off) {
+            return static_cast<uint32_t>(data[off]) | (static_cast<uint32_t>(data[off + 1]) << 8) |
+                   (static_cast<uint32_t>(data[off + 2]) << 16) | (static_cast<uint32_t>(data[off + 3]) << 24);
+        };
+        cap->speedtests.emplace_back(static_cast<SpeedTestState>(data[1]), rd32(4), rd32(12));
     }
 }
 
@@ -259,6 +271,7 @@ void run_e2e_fdd_test(bool add_echo_and_noise, const char* label) {
     bool sent_user_data = false;
     int dmt_syms = 0;
     int showtime_syms = 0;
+    uint64_t sim_us = 0;
     while (dmt_syms < 3000 && showtime_syms < 220) {
         // Simultaneous FDD copper wire model:
         // At X+ node: V_rx = 0.75 * V_local_tx + 0.25 * V_remote_tx + AWGN
@@ -282,6 +295,10 @@ void run_e2e_fdd_test(bool add_echo_and_noise, const char* label) {
 
         atu_c.step_dmt_symbol(rx_c, kUsSymLen, tx_c, kDsSymLen);
         atu_r.step_dmt_symbol(rx_r, rx_r_n, tx_r, kUsSymLen);
+        // Drive the host-facing services (ARQ text scheduling) on the symbol clock.
+        sim_us += 246;
+        atu_c.tick(sim_us);
+        atu_r.tick(sim_us);
 
         if (atu_c.is_showtime() && atu_r.is_showtime()) {
             ++showtime_syms;
@@ -413,6 +430,7 @@ void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, boo
     int16_t rx_c[kRx414SymLen] = {}, rx_r[kRx414SymLen] = {};
     int dmt_syms = 0, showtime_syms = 0;
     bool sent_user = false;
+    uint64_t sim_us = 0;
     while (dmt_syms < 2500 && showtime_syms < 600) {
         // Resample tx_c (272 @ 1.104 MHz) -> 102 @ 414 kHz (linear interp) and tx_r (68 @ 276 kHz) -> 102 @ 414 kHz
         for (size_t i = 0; i < kRx414SymLen; ++i) {
@@ -453,6 +471,9 @@ void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, boo
             std::memset(rx_c, 0, sizeof(rx_c));
         atu_c.step_dmt_symbol(rx_c, kRx414SymLen, tx_c, kDsSymLen);
         atu_r.step_dmt_symbol(rx_r, kRx414SymLen, tx_r, kUsSymLen);
+        sim_us += 246;
+        atu_c.tick(sim_us);
+        atu_r.tick(sim_us);
 
         if (lose_table) {
             assert(!atu_c.is_showtime());
@@ -532,6 +553,397 @@ void test_a43_timing() {
     }
 }
 
+// ==================== Host-service regression tests (ARQ text, ping, speedtest) ====================
+
+// Clean full-rate FDD wire model: each receiver sees 1/4 of the peer's TX signal.
+struct FddWire {
+    bool dead = false;
+    int16_t tx_c[kDsSymLen] = {};
+    int16_t tx_r[kUsSymLen] = {};
+    int16_t rx_c[kUsSymLen] = {};
+    int16_t rx_r[kDsSymLen] = {};
+
+    void step(G992Modem& c, G992Modem& r) {
+        if (dead) {
+            std::memset(rx_c, 0, sizeof(rx_c));
+            std::memset(rx_r, 0, sizeof(rx_r));
+        } else {
+            for (size_t i = 0; i < kUsSymLen; ++i) {
+                rx_c[i] = static_cast<int16_t>(0.25f * static_cast<float>(tx_r[i]));
+            }
+            for (size_t i = 0; i < kDsSymLen; ++i) {
+                rx_r[i] = static_cast<int16_t>(0.25f * static_cast<float>(tx_c[i]));
+            }
+        }
+        c.step_dmt_symbol(rx_c, kUsSymLen, tx_c, kDsSymLen);
+        r.step_dmt_symbol(rx_r, kDsSymLen, tx_r, kUsSymLen);
+    }
+};
+
+// G.994.1 handshake + G.992.2 DMT init until both ends sit in ATM-synced Showtime.
+// Returns the simulated microseconds consumed. Drives tick() so host services run.
+uint64_t run_dmt_to_showtime(G992Modem& c, G992Modem& r, FddWire& wire, uint64_t sim_us, int max_syms) {
+    int dmt = 0, synced = 0;
+    while (dmt < max_syms) {
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+        ++dmt;
+        if (c.is_showtime() && r.is_showtime() &&
+            c.telemetry().atm_sync && r.telemetry().atm_sync) {
+            if (++synced >= 20) return sim_us;
+        } else {
+            synced = 0;
+        }
+    }
+    assert(c.is_showtime() && r.is_showtime());
+    return sim_us;
+}
+
+uint64_t bring_up_showtime(G992Modem& c, G992Modem& r, FddWire& wire, int max_syms = 3000) {
+    handshake(c, r);
+    return run_dmt_to_showtime(c, r, wire, 0, max_syms);
+}
+
+// 64-byte CLI messages must survive the two-fragment ATM path intact and be ACKed once.
+void test_arq_text_fragmentation() {
+    RxCapture cap_c{}, cap_r{};
+    G992Config cfg_c{}, cfg_r{};
+    cfg_c.is_atu_c = true;
+    cfg_r.is_atu_c = false;
+    G992Modem c, r;
+    c.init(cfg_c, on_host_rx, &cap_c);
+    r.init(cfg_r, on_host_rx, &cap_r);
+    FddWire wire;
+    uint64_t sim_us = bring_up_showtime(c, r, wire);
+
+    std::string msg(64, 'x');
+    for (size_t i = 0; i < msg.size(); ++i) msg[i] = static_cast<char>('A' + (i % 26));
+    auto pkt = make_ble_text_packet(11, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+    c.on_host_tx_write(pkt.data(), pkt.size(), sim_us);
+
+    bool delivered = false, acked = false;
+    for (int i = 0; i < 300 && !(delivered && acked); ++i) {
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+        delivered = !cap_r.texts.empty();
+        acked = cap_c.text_acks >= 1;
+    }
+    assert(delivered && cap_r.texts.size() == 1 && cap_r.texts[0] == msg);
+    assert(acked && cap_c.text_fails == 0);
+    std::printf("  [PASS] ARQ text: 64-byte message fragmented over 2 ATM cells, delivered once + ACKed\n");
+}
+
+// A message in flight when the wire dies must survive the retrain (requeued, retransmitted)
+// and still be delivered exactly once after the link comes back.
+void test_arq_survives_retrain() {
+    RxCapture cap_c{}, cap_r{};
+    G992Config cfg_c{}, cfg_r{};
+    cfg_c.is_atu_c = true;
+    cfg_r.is_atu_c = false;
+    G992Modem c, r;
+    c.init(cfg_c, on_host_rx, &cap_c);
+    r.init(cfg_r, on_host_rx, &cap_r);
+    FddWire wire;
+    uint64_t sim_us = bring_up_showtime(c, r, wire);
+
+    const std::string msg = "retrain-arq";
+    auto pkt = make_ble_text_packet(12, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+    c.on_host_tx_write(pkt.data(), pkt.size(), sim_us);
+    // Let tick() put the message in flight, then kill the line before the peer can ACK.
+    wire.step(c, r);
+    sim_us += 246;
+    c.tick(sim_us);
+    r.tick(sim_us);
+    wire.dead = true;
+    // ATU-C detects LOS via lost sync symbols (~276 syms); ATU-R falls back to the
+    // ATM-delineation watchdog (60 unsynced superframes ~= 4140 syms) because its frozen
+    // echo canceller keeps some residual energy on a dead wire. Allow for both.
+    for (int i = 0; i < 6000 && !(c.in_g994_phase() && r.in_g994_phase()); ++i) {
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+    }
+    assert(c.in_g994_phase() && r.in_g994_phase());
+
+    // Re-handshake and re-enter Showtime; the requeued message must retransmit and land.
+    handshake(c, r);
+    wire.dead = false;
+    sim_us = run_dmt_to_showtime(c, r, wire, sim_us, 3000);
+    bool delivered = false, acked = false;
+    for (int i = 0; i < 3000 && !(delivered && acked); ++i) {
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+        delivered = !cap_r.texts.empty();
+        acked = cap_c.text_acks >= 1;
+    }
+    assert(delivered && cap_r.texts.size() == 1 && cap_r.texts[0] == msg);
+    assert(acked && cap_c.text_fails == 0);
+    std::printf("  [PASS] ARQ text: message in flight across a retrain is requeued, retransmitted and delivered once\n");
+}
+
+// With the peer's ACK path saturated (user-cell queue flooded), the sender must give up
+// after bounded retransmissions and report BleMsgType::TextFail instead of retrying forever.
+void test_arq_bounded_retry_textfail() {
+    RxCapture cap_c{}, cap_r{};
+    G992Config cfg_c{}, cfg_r{};
+    cfg_c.is_atu_c = true;
+    cfg_r.is_atu_c = false;
+    G992Modem c, r;
+    c.init(cfg_c, on_host_rx, &cap_c);
+    r.init(cfg_r, on_host_rx, &cap_r);
+    FddWire wire;
+    uint64_t sim_us = bring_up_showtime(c, r, wire);
+
+    uint8_t junk[kAtmPayloadBytes] = {};
+    junk[0] = 0x7E; // unknown user tag: ignored by the receiver, but it occupies the queue
+    auto flood = [&] {
+        while (r.pending_user_cells() < G992Modem::kUserCellQueueDepth - 1) {
+            if (!r.enqueue_user_cell(junk)) break;
+        }
+    };
+    flood();
+
+    const std::string msg = "no-ack-msg";
+    auto pkt = make_ble_text_packet(13, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+    c.on_host_tx_write(pkt.data(), pkt.size(), sim_us);
+
+    bool failed = false;
+    for (int i = 0; i < 6000 && !failed; ++i) {
+        flood(); // keep the peer's ACK enqueue path saturated
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+        failed = cap_c.text_fails >= 1;
+    }
+    assert(failed);
+    // The peer still received the message exactly once (duplicates deduplicated), but its
+    // ACKs never made it back, so the sender reported a bounded-retry failure.
+    assert(cap_r.texts.size() == 1 && cap_r.texts[0] == msg);
+    assert(cap_c.text_acks == 0);
+    std::printf("  [PASS] ARQ text: unacknowledged message reported as failed after bounded retransmissions\n");
+}
+
+// Duplicate cells of an already-delivered message are never re-delivered, but the ACK is
+// re-sent so a sender that lost the original ACK can still complete.
+void test_arq_duplicate_handling() {
+    RxCapture cap{};
+    G992Config cfg{};
+    G992Modem m;
+    m.init(cfg, on_host_rx, &cap);
+
+    auto make_cell = [](const uint8_t* pay, uint8_t out[kAtmCellBytes]) {
+        atm_make_cell(kUserVpi, kUserVci, 0, false, pay, out);
+    };
+    uint8_t cell[kAtmCellBytes];
+    uint8_t drained[kAtmPayloadBytes];
+
+    // A 64-byte message is two fragments: 42 + 22 bytes.
+    std::string msg(64, 'q');
+    for (size_t i = 0; i < msg.size(); ++i) msg[i] = static_cast<char>('0' + (i % 10));
+    uint8_t pay0[kAtmPayloadBytes] = {}, pay1[kAtmPayloadBytes] = {};
+    pay0[0] = static_cast<uint8_t>(AtmUserTag::Text);
+    pay0[1] = 21; pay0[2] = 0;      // seq 21, fragment 0
+    pay0[3] = 42; pay0[4] = 2;
+    std::memcpy(pay0 + 5, msg.data(), 42);
+    const uint16_t wire_seq1 = static_cast<uint16_t>(21 | (1 << 9));
+    pay1[0] = static_cast<uint8_t>(AtmUserTag::Text);
+    pay1[1] = static_cast<uint8_t>(wire_seq1 & 0xFFu);
+    pay1[2] = static_cast<uint8_t>(wire_seq1 >> 8);
+    pay1[3] = 22; pay1[4] = 2;
+    std::memcpy(pay1 + 5, msg.data() + 42, 22);
+
+    make_cell(pay0, cell);
+    m.handle_rx_atm_cell(cell);
+    assert(cap.texts.empty()); // fragment 0 alone must not deliver
+    make_cell(pay1, cell);
+    m.handle_rx_atm_cell(cell);
+    assert(cap.texts.size() == 1 && cap.texts[0] == msg);
+    assert(m.pending_user_cells() == 1); // one ACK cell queued
+    assert(m.take_user_cell(drained));
+    assert(drained[0] == static_cast<uint8_t>(AtmUserTag::TextAck));
+    assert(drained[1] == 21 && drained[2] == 0);
+    assert(!m.take_user_cell(drained));
+
+    // Full retransmission of the delivered message: no second delivery, ACK re-sent.
+    make_cell(pay0, cell);
+    m.handle_rx_atm_cell(cell);
+    make_cell(pay1, cell);
+    m.handle_rx_atm_cell(cell);
+    assert(cap.texts.size() == 1);
+    assert(m.pending_user_cells() == 2);
+    assert(m.take_user_cell(drained) && m.take_user_cell(drained));
+    assert(!m.take_user_cell(drained));
+
+    // Out-of-order fragments are dropped until the message restarts at fragment 0.
+    uint8_t pay_o0[kAtmPayloadBytes] = {}, pay_o1[kAtmPayloadBytes] = {};
+    const uint16_t seq_o = 22;
+    const uint16_t wire_o1 = static_cast<uint16_t>(seq_o | (1 << 9));
+    pay_o0[0] = static_cast<uint8_t>(AtmUserTag::Text);
+    pay_o0[1] = static_cast<uint8_t>(seq_o & 0xFFu);
+    pay_o0[2] = 0;
+    pay_o0[3] = 42; pay_o0[4] = 2;
+    std::memcpy(pay_o0 + 5, msg.data(), 42);
+    pay_o1[0] = static_cast<uint8_t>(AtmUserTag::Text);
+    pay_o1[1] = static_cast<uint8_t>(wire_o1 & 0xFFu);
+    pay_o1[2] = static_cast<uint8_t>(wire_o1 >> 8);
+    pay_o1[3] = 22; pay_o1[4] = 2;
+    std::memcpy(pay_o1 + 5, msg.data() + 42, 22);
+    make_cell(pay_o1, cell);
+    m.handle_rx_atm_cell(cell); // fragment 1 first: dropped
+    assert(cap.texts.size() == 1 && m.pending_user_cells() == 0);
+    make_cell(pay_o0, cell);
+    m.handle_rx_atm_cell(cell);
+    make_cell(pay_o1, cell);
+    m.handle_rx_atm_cell(cell);
+    assert(cap.texts.size() == 2 && cap.texts[1] == msg);
+    assert(m.pending_user_cells() == 1);
+
+    // A single-cell message (<= 42 bytes) delivers immediately and is ACKed.
+    uint8_t pay_s[kAtmPayloadBytes] = {};
+    pay_s[0] = static_cast<uint8_t>(AtmUserTag::Text);
+    pay_s[1] = 23; pay_s[2] = 0;
+    pay_s[3] = 9; pay_s[4] = 1;
+    std::memcpy(pay_s + 5, "short-msg", 9);
+    make_cell(pay_s, cell);
+    m.handle_rx_atm_cell(cell);
+    assert(cap.texts.size() == 3 && cap.texts[2] == "short-msg");
+    assert(m.pending_user_cells() == 2);
+    std::printf("  [PASS] ARQ text: duplicate/out-of-order cells deduplicated, completed messages ACKed\n");
+}
+
+// The bandwidth test must report progress and a terminal result to both consoles, carry
+// bulk in both directions (full-duplex), and stop cleanly on request.
+void test_speedtest_full_duplex() {
+    RxCapture cap_c{}, cap_r{};
+    G992Config cfg_c{}, cfg_r{};
+    cfg_c.is_atu_c = true;
+    cfg_r.is_atu_c = false;
+    cfg_c.speedtest_duration_us = 250000; // shortened for simulation
+    cfg_r.speedtest_duration_us = 250000;
+    G992Modem c, r;
+    c.init(cfg_c, on_host_rx, &cap_c);
+    r.init(cfg_r, on_host_rx, &cap_r);
+    FddWire wire;
+    uint64_t sim_us = bring_up_showtime(c, r, wire);
+
+    uint8_t start[2] = {static_cast<uint8_t>(BleMsgType::SpeedTest), 1};
+    c.on_host_tx_write(start, sizeof(start), sim_us);
+
+    SpeedTestState c_final = SpeedTestState::Running, r_final = SpeedTestState::Running;
+    uint32_t c_tx = 0, c_rx = 0, c_bps = 0, c_rx_bps = 0;
+    bool c_started = false, r_started = false;
+    bool done = false;
+    for (int i = 0; i < 4000 && !done; ++i) {
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+        for (const auto& st : cap_c.speedtests) {
+            if (std::get<0>(st) == SpeedTestState::Running) c_started = true;
+            else {
+                c_final = std::get<0>(st);
+                c_tx = std::get<1>(st);
+                c_rx = std::get<2>(st);
+            }
+        }
+        for (const auto& st : cap_r.speedtests) {
+            if (std::get<0>(st) == SpeedTestState::Running) r_started = true;
+            else r_final = std::get<0>(st);
+        }
+        done = (c_final != SpeedTestState::Running) && (r_final != SpeedTestState::Running);
+    }
+    assert(c_started && r_started);          // initiator ACK + peer participation
+    assert(c_final == SpeedTestState::Complete && r_final == SpeedTestState::Complete);
+    assert(c_tx > 0 && c_rx > 0);            // bulk flowed in both directions
+    assert(c_tx + c_rx > 0);
+    std::printf("  [PASS] Bandwidth test: 12 s-style run reported Complete to both consoles (TX %u B, RX %u B)\n",
+                c_tx, c_rx);
+
+    // A stopped test reports Stopped and the peer follows via the SpeedCtl cell.
+    cap_c.speedtests.clear();
+    cap_r.speedtests.clear();
+    uint8_t start2[2] = {static_cast<uint8_t>(BleMsgType::SpeedTest), 1};
+    c.on_host_tx_write(start2, sizeof(start2), sim_us);
+    for (int i = 0; i < 200; ++i) {
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+    }
+    uint8_t stop[2] = {static_cast<uint8_t>(BleMsgType::SpeedTest), 0};
+    c.on_host_tx_write(stop, sizeof(stop), sim_us);
+    c.tick(sim_us);
+    bool c_stopped = false;
+    for (int i = 0; i < 400 && !c_stopped; ++i) {
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+        for (const auto& st : cap_c.speedtests) {
+            if (std::get<0>(st) == SpeedTestState::Stopped) c_stopped = true;
+        }
+    }
+    assert(c_stopped);
+    // The peer's Running test ends when it receives the SpeedCtl(stop) cell.
+    bool r_stopped = false;
+    for (int i = 0; i < 400 && !r_stopped; ++i) {
+        wire.step(c, r);
+        sim_us += 246;
+        c.tick(sim_us);
+        r.tick(sim_us);
+        for (const auto& st : cap_r.speedtests) {
+            if (std::get<0>(st) == SpeedTestState::Stopped) r_stopped = true;
+        }
+    }
+    assert(r_stopped);
+    std::printf("  [PASS] Bandwidth test: stop command reports Stopped locally and on the peer\n");
+}
+
+// set_config must retrain automatically when the target margin or bits-per-tone cap
+// changes, because G.992.2 only applies them during initialization. Unrelated settings
+// (e.g. the bandwidth-test duration knob) must not drop a live Showtime link.
+void test_profile_change_retrains() {
+    RxCapture cap_c{}, cap_r{};
+    G992Config cfg_c{}, cfg_r{};
+    cfg_c.is_atu_c = true;
+    cfg_r.is_atu_c = false;
+    G992Modem c, r;
+    c.init(cfg_c, on_host_rx, &cap_c);
+    r.init(cfg_r, on_host_rx, &cap_r);
+    FddWire wire;
+    uint64_t sim_us = bring_up_showtime(c, r, wire);
+    assert(c.is_showtime() && r.is_showtime());
+
+    // An unrelated setting must not reset a live link.
+    auto cfg = c.config();
+    cfg.speedtest_duration_us = 500000;
+    c.set_config(cfg);
+    assert(c.is_showtime());
+
+    // A margin change forces a fresh G.994.1 handshake instead of silently keeping the
+    // old profile until some unrelated retrain.
+    cfg.target_snr_margin_db = 9;
+    c.set_config(cfg);
+    assert(c.config().target_snr_margin_db == 9);
+    assert(!c.is_showtime() && c.state() == InitState::G994_Handshake);
+
+    // Same for the bits-per-tone cap.
+    auto cfg2 = c.config();
+    cfg2.max_bits_per_tone = 4;
+    c.set_config(cfg2);
+    assert(c.config().max_bits_per_tone == 4);
+    assert(!c.is_showtime() && c.state() == InitState::G994_Handshake);
+    std::printf("  [PASS] Profile honesty: margin/modulation changes retrain; unrelated settings do not\n");
+}
+
 } // namespace
 
 int main() {
@@ -550,6 +962,12 @@ int main() {
     run_e2e_414k_test(37, 0.0,  "delay37+0ppm");
     run_e2e_414k_test(37, 30.0, "delay37+30ppm");
     run_e2e_414k_test(37, -30.0, "delay37-30ppm");
+    test_arq_text_fragmentation();
+    test_arq_survives_retrain();
+    test_arq_bounded_retry_textfail();
+    test_arq_duplicate_handling();
+    test_speedtest_full_duplex();
+    test_profile_change_retrains();
     std::printf("All ITU-T G.992.2 tests PASSED!\n");
     return 0;
 }
