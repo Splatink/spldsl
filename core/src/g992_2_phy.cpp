@@ -47,15 +47,37 @@ static FftTwiddles SPLDSL_RAM_DATA("g992_twiddles") g_twiddles;
 void SPLDSL_RAM_FUNC(complex_fft)(ComplexF* x, size_t n, bool inverse) {
     if (!g_twiddles.inited) g_twiddles.init();
 
-    // Bit-reversal permutation.
-    for (size_t i = 1, j = 0; i < n; ++i) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            ComplexF tmp = x[i];
-            x[i] = x[j];
-            x[j] = tmp;
+    // Bit-reversal permutation (precomputed LUTs for N = 32 and 64).
+    if (n == 32) {
+        static constexpr uint8_t kBitRev32[32] = {
+            0,16,8,24,4,20,12,28,2,18,10,26,6,22,14,30,
+            1,17,9,25,5,21,13,29,3,19,11,27,7,23,15,31
+        };
+        for (size_t i = 0; i < 32; ++i) {
+            size_t j = kBitRev32[i];
+            if (i < j) { ComplexF tmp = x[i]; x[i] = x[j]; x[j] = tmp; }
+        }
+    } else if (n == 64) {
+        static constexpr uint8_t SPLDSL_RAM_DATA("bitrev64_q15") kBitRev64[64] = {
+            0,32,16,48,8,40,24,56,4,36,20,52,12,44,28,60,
+            2,34,18,50,10,42,26,58,6,38,22,54,14,46,30,62,
+            1,33,17,49,9,41,25,57,5,37,21,53,13,45,29,61,
+            3,35,19,51,11,43,27,59,7,39,23,55,15,47,31,63
+        };
+        for (size_t i = 0; i < 64; ++i) {
+            size_t j = kBitRev64[i];
+            if (i < j) { ComplexF tmp = x[i]; x[i] = x[j]; x[j] = tmp; }
+        }
+    } else {
+        for (size_t i = 1, j = 0; i < n; ++i) {
+            size_t bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) {
+                ComplexF tmp = x[i];
+                x[i] = x[j];
+                x[j] = tmp;
+            }
         }
     }
 
@@ -133,6 +155,11 @@ static __attribute__((always_inline)) inline void real_ifft_impl(const ComplexF 
         float xr = tones[k].re;
         float xi = tones[k].im;
         float yr = tones[M - k].re;
+        if (xr == 0.0f && xi == 0.0f && yr == 0.0f && tones[M - k].im == 0.0f) {
+            c[k].re = 0.0f;
+            c[k].im = 0.0f;
+            continue;
+        }
         float yi = -tones[M - k].im; // X*[M-k]
 
         float sr = 0.5f * (xr + yr);
@@ -249,6 +276,98 @@ void SPLDSL_RAM_FUNC(real_ifft_256)(const ComplexF tones[kDsNumTones], int16_t o
     real_ifft_impl<kDsFftN>(tones, out_time, scale);
 }
 
+void SPLDSL_RAM_FUNC(complex_fft64_q15)(int32_t re[64], int32_t im[64]) {
+    static constexpr uint8_t SPLDSL_RAM_DATA("bitrev64_q15") kBitRev64[64] = {
+        0,32,16,48,8,40,24,56,4,36,20,52,12,44,28,60,
+        2,34,18,50,10,42,26,58,6,38,22,54,14,46,30,62,
+        1,33,17,49,9,41,25,57,5,37,21,53,13,45,29,61,
+        3,35,19,51,11,43,27,59,7,39,23,55,15,47,31,63
+    };
+    for (size_t i = 0; i < 64; ++i) {
+        size_t j = kBitRev64[i];
+        if (i < j) {
+            int32_t tr = re[i]; re[i] = re[j]; re[j] = tr;
+            int32_t ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+    for (size_t i = 0; i < 64; i += 2) {
+        int32_t ur = re[i], ui = im[i], vr = re[i + 1], vi = im[i + 1];
+        re[i] = ur + vr; im[i] = ui + vi;
+        re[i + 1] = ur - vr; im[i + 1] = ui - vi;
+    }
+    for (size_t i = 0; i < 64; i += 4) {
+        int32_t u0r = re[i], u0i = im[i], v0r = re[i + 2], v0i = im[i + 2];
+        re[i] = u0r + v0r; im[i] = u0i + v0i;
+        re[i + 2] = u0r - v0r; im[i + 2] = u0i - v0i;
+        int32_t u1r = re[i + 1], u1i = im[i + 1];
+        int32_t v1r = -im[i + 3], v1i = re[i + 3]; // inverse: * (+j)
+        re[i + 1] = u1r + v1r; im[i + 1] = u1i + v1i;
+        re[i + 3] = u1r - v1r; im[i + 3] = u1i - v1i;
+    }
+    const int16_t* cos_t = g_twiddles.cos_q15;
+    const int16_t* sin_t = g_twiddles.sin_q15;
+    for (size_t len = 8; len <= 64; len <<= 1) {
+        const size_t half = len >> 1;
+        const size_t step = 256 / len;
+        for (size_t j = 0; j < half; ++j) {
+            const size_t idx = j * step;
+            const int32_t wr = cos_t[idx];
+            const int32_t wi = sin_t[idx]; // inverse: +sin
+            for (size_t i = j; i < 64; i += len) {
+                int32_t ur = re[i], ui = im[i];
+                int32_t xr = re[i + half], xi = im[i + half];
+                int32_t vr = (xr * wr - xi * wi) >> 15;
+                int32_t vi = (xr * wi + xi * wr) >> 15;
+                re[i] = ur + vr; im[i] = ui + vi;
+                re[i + half] = ur - vr; im[i + half] = ui - vi;
+            }
+        }
+    }
+}
+
+void SPLDSL_RAM_FUNC(real_ifft_128)(const ComplexF tones[64], int16_t out_time[128], float scale) {
+    if (!g_twiddles.inited) g_twiddles.init();
+    constexpr size_t M = 64;
+    // Scale tones with 1/64 fused before the FFT so intermediate stages never overflow
+    // int32_t when multiplied by Q15 twiddles (|re| * 32767 < 2^31).
+    const float pre = scale * (1.0f / 64.0f);
+    int32_t re[M], im[M];
+    re[0] = static_cast<int32_t>(0.5f * (tones[0].re + tones[0].im) * pre);
+    im[0] = static_cast<int32_t>(0.5f * (tones[0].re - tones[0].im) * pre);
+    const float* cos_f = g_twiddles.cos_n256;
+    const float* sin_f = g_twiddles.sin_n256;
+    for (size_t k = 1; k < M; ++k) {
+        float xr = tones[k].re;
+        float xi = tones[k].im;
+        float yr = tones[M - k].re;
+        float yi = -tones[M - k].im;
+        if (xr == 0.0f && xi == 0.0f && yr == 0.0f && yi == 0.0f) {
+            re[k] = 0;
+            im[k] = 0;
+            continue;
+        }
+        float sr = 0.5f * (xr + yr);
+        float si = 0.5f * (xi + yi);
+        float dr = 0.5f * (xr - yr);
+        float di = 0.5f * (xi - yi);
+        float wr = cos_f[k * 2];
+        float wi = sin_f[k * 2];
+        float tr = -wi * dr - wr * di;
+        float ti =  wr * dr - wi * di;
+        re[k] = static_cast<int32_t>((sr + tr) * pre);
+        im[k] = static_cast<int32_t>((si + ti) * pre);
+    }
+    complex_fft64_q15(re, im);
+    for (size_t i = 0; i < M; ++i) {
+        int32_t v0 = re[i];
+        int32_t v1 = im[i];
+        if (v0 > 32767) v0 = 32767; else if (v0 < -32767) v0 = -32767;
+        if (v1 > 32767) v1 = 32767; else if (v1 < -32767) v1 = -32767;
+        out_time[2 * i]     = static_cast<int16_t>(v0);
+        out_time[2 * i + 1] = static_cast<int16_t>(v1);
+    }
+}
+
 void SPLDSL_RAM_FUNC(real_fft_256)(const int16_t in_time[kDsFftN], ComplexF tones[kDsNumTones]) {
     real_fft_impl<kDsFftN>(in_time, tones);
 }
@@ -262,7 +381,7 @@ void SPLDSL_RAM_FUNC(real_fft_64)(const int16_t in_time[kUsFftN], ComplexF tones
 }
 
 void SPLDSL_RAM_FUNC(complex_fft16_q15)(int32_t re[16], int32_t im[16]) {
-    static constexpr uint8_t kBitRev16[16] = {
+    static constexpr uint8_t SPLDSL_RAM_DATA("bitrev16_q15") kBitRev16[16] = {
         0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15
     };
     for (size_t i = 0; i < 16; ++i) {
@@ -305,7 +424,7 @@ void SPLDSL_RAM_FUNC(complex_fft16_q15)(int32_t re[16], int32_t im[16]) {
 }
 
 void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones],
-                                    size_t first, size_t last) {
+                                    size_t first, size_t last, size_t extra_tone) {
     if (!g_twiddles.inited) g_twiddles.init();
     int32_t ar[16], ai[16], br[16], bi[16], cr[16], ci[16];
     for (size_t m = 0; m < 16; ++m) {
@@ -355,7 +474,8 @@ void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF to
         tones[0].im = static_cast<float>((zr[0] - zi[0]) * 8);
         first = 1;
     }
-    for (size_t k = first; k <= last && k < kRx414NumTones; ++k) {
+    auto unpack_bin = [&](size_t k) {
+        if (k == 0 || k >= kRx414NumTones) return;
         int32_t xr = zr[k],      xi = zi[k];
         int32_t yr = zr[48 - k], yi = -zi[48 - k];
         int32_t er = (xr + yr) >> 1;
@@ -368,7 +488,9 @@ void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF to
         int32_t ti = (wr * oi + wi * or_) >> 12;
         tones[k].re = static_cast<float>((er + tr) * 8);
         tones[k].im = static_cast<float>((ei + ti) * 8);
-    }
+    };
+    for (size_t k = first; k <= last && k < kRx414NumTones; ++k) unpack_bin(k);
+    if (extra_tone > 0 && (extra_tone < first || extra_tone > last)) unpack_bin(extra_tone);
 }
 
 uint8_t SPLDSL_RAM_FUNC(InitPrbs9::next_bit)() {
@@ -410,17 +532,17 @@ void init_prbs_tables() {
 }
 } // namespace
 
-uint8_t g992_ds_prbs_bit(uint32_t index) {
+uint8_t SPLDSL_RAM_FUNC(g992_ds_prbs_bit)(uint32_t index) {
     if (!g_prbs_inited) init_prbs_tables();
     return g_ds_prbs[index % 511u];
 }
 
-uint8_t g992_us_prbs_bit(uint32_t index) {
+uint8_t SPLDSL_RAM_FUNC(g992_us_prbs_bit)(uint32_t index) {
     if (!g_prbs_inited) init_prbs_tables();
     return g_us_prbs[index % 63u];
 }
 
-ComplexF g992_4qam_from_bits(uint8_t b0, uint8_t b1, bool invert) {
+ComplexF SPLDSL_RAM_FUNC(g992_4qam_from_bits)(uint8_t b0, uint8_t b1, bool invert) {
     // Table 9: 00=++, 01=+-, 11=--, 10=-+. b0 sets X sign, b1 sets Y sign (1 -> -).
     float x = b0 ? -1.0f : 1.0f;
     float y = b1 ? -1.0f : 1.0f;
@@ -428,7 +550,7 @@ ComplexF g992_4qam_from_bits(uint8_t b0, uint8_t b1, bool invert) {
     return {x, y};
 }
 
-void g992_ds_sync_symbol(ComplexF out[kDsNumTones], bool invert, bool mask_inactive,
+void SPLDSL_RAM_FUNC(g992_ds_sync_symbol)(ComplexF out[kDsNumTones], bool invert, bool mask_inactive,
                          size_t first_tone, size_t last_tone) {
     std::memset(out, 0, kDsNumTones * sizeof(ComplexF));
     for (size_t k = 1; k < kDsNumTones; ++k) {
@@ -448,7 +570,7 @@ void g992_ds_sync_symbol(ComplexF out[kDsNumTones], bool invert, bool mask_inact
     }
 }
 
-void g992_us_sync_symbol(ComplexF out[kUsNumTones], bool invert, bool mask_inactive,
+void SPLDSL_RAM_FUNC(g992_us_sync_symbol)(ComplexF out[kUsNumTones], bool invert, bool mask_inactive,
                          size_t first_tone, size_t last_tone) {
     std::memset(out, 0, kUsNumTones * sizeof(ComplexF));
     for (size_t k = 1; k < kUsNumTones; ++k) {
@@ -459,12 +581,16 @@ void g992_us_sync_symbol(ComplexF out[kUsNumTones], bool invert, bool mask_inact
     }
 }
 
-void g992_ds_medley_symbol(ComplexF out[kDsNumTones], uint32_t symbol_index, bool mask_inactive,
+void SPLDSL_RAM_FUNC(g992_ds_medley_symbol)(ComplexF out[kDsNumTones], uint32_t symbol_index, bool mask_inactive,
                            size_t first_tone, size_t last_tone) {
-    std::memset(out, 0, kDsNumTones * sizeof(ComplexF));
+    if (!mask_inactive) {
+        std::memset(out, 0, kDsNumTones * sizeof(ComplexF));
+        first_tone = 1;
+        last_tone = kDsNumTones - 1;
+    }
     const uint32_t base = symbol_index * 256u; // 256 bits per downstream DMT symbol
-    for (size_t k = 1; k < kDsNumTones; ++k) {
-        if (mask_inactive && (k < first_tone || k > last_tone)) continue;
+    for (size_t k = first_tone; k <= last_tone && k < kDsNumTones; ++k) {
+        if (k == 0) continue;
         if (k == kDsPilotTone) {
             out[k] = {1.0f, 1.0f};
             continue;
@@ -475,26 +601,30 @@ void g992_ds_medley_symbol(ComplexF out[kDsNumTones], uint32_t symbol_index, boo
     }
 }
 
-void g992_us_medley_symbol(ComplexF out[kUsNumTones], uint32_t symbol_index, bool mask_inactive,
+void SPLDSL_RAM_FUNC(g992_us_medley_symbol)(ComplexF out[kUsNumTones], uint32_t symbol_index, bool mask_inactive,
                            size_t first_tone, size_t last_tone) {
-    std::memset(out, 0, kUsNumTones * sizeof(ComplexF));
+    if (!mask_inactive) {
+        std::memset(out, 0, kUsNumTones * sizeof(ComplexF));
+        first_tone = 1;
+        last_tone = kUsNumTones - 1;
+    }
     const uint32_t base = symbol_index * 64u; // 64 bits per upstream DMT symbol
-    for (size_t k = 1; k < kUsNumTones; ++k) {
-        if (mask_inactive && (k < first_tone || k > last_tone)) continue;
+    for (size_t k = first_tone; k <= last_tone && k < kUsNumTones; ++k) {
+        if (k == 0) continue;
         uint8_t b0 = g992_us_prbs_bit(base + 2u * static_cast<uint32_t>(k));
         uint8_t b1 = g992_us_prbs_bit(base + 2u * static_cast<uint32_t>(k) + 1u);
         out[k] = g992_4qam_from_bits(b0, b1);
     }
 }
 
-uint8_t ShowtimeScrambler23::scramble_bit(uint8_t in_bit) {
+uint8_t SPLDSL_RAM_FUNC(ShowtimeScrambler23::scramble_bit)(uint8_t in_bit) {
     uint8_t fb = static_cast<uint8_t>(((reg_ >> 17) ^ (reg_ >> 22)) & 1u);
     uint8_t out = static_cast<uint8_t>((in_bit & 1u) ^ fb);
     reg_ = ((reg_ << 1) | out) & 0x7FFFFFu;
     return out;
 }
 
-uint8_t ShowtimeScrambler23::descramble_bit(uint8_t in_bit) {
+uint8_t SPLDSL_RAM_FUNC(ShowtimeScrambler23::descramble_bit)(uint8_t in_bit) {
     uint8_t b = in_bit & 1u;
     uint8_t fb = static_cast<uint8_t>(((reg_ >> 17) ^ (reg_ >> 22)) & 1u);
     uint8_t out = static_cast<uint8_t>(b ^ fb);
@@ -889,7 +1019,7 @@ void SPLDSL_RAM_FUNC(atm_make_idle_cell)(uint8_t out_cell[kAtmCellBytes]) {
     std::memset(out_cell + kAtmHeaderBytes, 0x6A, kAtmPayloadBytes);
 }
 
-void atm_make_cell(uint8_t vpi, uint16_t vci, uint8_t pti, bool clp,
+void SPLDSL_RAM_FUNC(atm_make_cell)(uint8_t vpi, uint16_t vci, uint8_t pti, bool clp,
                    const uint8_t payload[kAtmPayloadBytes], uint8_t out_cell[kAtmCellBytes]) {
     out_cell[0] = static_cast<uint8_t>((vpi >> 4) & 0x0Fu);
     out_cell[1] = static_cast<uint8_t>(((vpi & 0x0Fu) << 4) | ((vci >> 12) & 0x0Fu));
@@ -903,12 +1033,12 @@ void atm_make_cell(uint8_t vpi, uint16_t vci, uint8_t pti, bool clp,
     }
 }
 
-bool atm_is_idle_cell(const uint8_t cell[kAtmCellBytes]) {
+bool SPLDSL_RAM_FUNC(atm_is_idle_cell)(const uint8_t cell[kAtmCellBytes]) {
     return cell[0] == 0x00 && cell[1] == 0x00 && cell[2] == 0x00 &&
            (cell[3] == 0x01 || cell[3] == 0x00);
 }
 
-void atm_parse_header(const uint8_t hdr[kAtmHeaderBytes], uint8_t& out_vpi, uint16_t& out_vci, uint8_t& out_pti) {
+void SPLDSL_RAM_FUNC(atm_parse_header)(const uint8_t hdr[kAtmHeaderBytes], uint8_t& out_vpi, uint16_t& out_vci, uint8_t& out_pti) {
     out_vpi = static_cast<uint8_t>(((hdr[0] & 0x0Fu) << 4) | ((hdr[1] >> 4) & 0x0Fu));
     out_vci = static_cast<uint16_t>(((hdr[1] & 0x0Fu) << 12) | (hdr[2] << 4) | ((hdr[3] >> 4) & 0x0Fu));
     out_pti = static_cast<uint8_t>((hdr[3] >> 1) & 0x07u);
@@ -1023,37 +1153,96 @@ void TimeEchoCanceller::reset() {
 void SPLDSL_RAM_FUNC(TimeEchoCanceller::process)(const int16_t* local_tx_276k, int16_t* rx_inout, size_t count,
                                                  bool adapt, float mu) {
     if (!local_tx_276k || !rx_inout || count == 0) return;
-    (void)mu;
 
-    for (size_t n = 0; n < count; ++n) {
-        for (size_t t = kTaps - 1; t > 0; --t) hist_[t] = hist_[t - 1];
-        hist_[0] = static_cast<int32_t>(local_tx_276k[n]);
+    // Build contiguous history + input buffer so the inner loop has zero shift-register
+    // copies and can load adjacent int16_t pairs directly with ARMv8-M DSP SMUAD.
+    // buf[0..6] = oldest..newest history (hist_[6]..hist_[0]), buf[7 + n] = local_tx[n].
+    int16_t buf[kDsSymLen + 8];
+    const size_t n_clamped = (count <= kDsSymLen) ? count : kDsSymLen;
+    for (int i = 0; i < 7; ++i) buf[i] = static_cast<int16_t>(hist_[6 - i]);
+    for (size_t i = 0; i < n_clamped; ++i) buf[7 + i] = local_tx_276k[i];
 
-        int32_t y_q15 = 0;
-        for (size_t t = 0; t < kTaps; ++t) {
-            y_q15 += (w_q15_[t] * hist_[t]) >> 15;
+    if (!adapt) {
+#if defined(__ARM_FEATURE_DSP)
+        auto pack2 = [](int32_t lo, int32_t hi) -> uint32_t {
+            if (lo > 32767) lo = 32767; else if (lo < -32767) lo = -32767;
+            if (hi > 32767) hi = 32767; else if (hi < -32767) hi = -32767;
+            return static_cast<uint32_t>(static_cast<uint16_t>(lo)) |
+                   (static_cast<uint32_t>(static_cast<uint16_t>(hi)) << 16);
+        };
+        const uint32_t w76 = pack2(w_q15_[7], w_q15_[6]);
+        const uint32_t w54 = pack2(w_q15_[5], w_q15_[4]);
+        const uint32_t w32 = pack2(w_q15_[3], w_q15_[2]);
+        const uint32_t w10 = pack2(w_q15_[1], w_q15_[0]);
+        for (size_t n = 0; n < n_clamped; ++n) {
+            uint32_t x76, x54, x32, x10;
+            std::memcpy(&x76, buf + n + 0, 4);
+            std::memcpy(&x54, buf + n + 2, 4);
+            std::memcpy(&x32, buf + n + 4, 4);
+            std::memcpy(&x10, buf + n + 6, 4);
+            int32_t p0, p1, p2, p3;
+            __asm__("smuad %0, %1, %2" : "=r"(p0) : "r"(x76), "r"(w76));
+            __asm__("smuad %0, %1, %2" : "=r"(p1) : "r"(x54), "r"(w54));
+            __asm__("smuad %0, %1, %2" : "=r"(p2) : "r"(x32), "r"(w32));
+            __asm__("smuad %0, %1, %2" : "=r"(p3) : "r"(x10), "r"(w10));
+            int32_t y_q15 = (p0 >> 15) + (p1 >> 15) + (p2 >> 15) + (p3 >> 15);
+            int32_t e = static_cast<int32_t>(rx_inout[n]) - y_q15;
+            if (e > 32767) e = 32767;
+            else if (e < -32767) e = -32767;
+            rx_inout[n] = static_cast<int16_t>(e);
         }
-
-        int32_t e = static_cast<int32_t>(rx_inout[n]) - y_q15;
-        if (e > 32767) e = 32767;
-        else if (e < -32767) e = -32767;
-        rx_inout[n] = static_cast<int16_t>(e);
-
-        if (adapt) {
-            int64_t energy = 10000;
-            for (size_t t = 0; t < kTaps; ++t) {
-                energy += static_cast<int64_t>(hist_[t]) * hist_[t];
-            }
-            // Exact integer NLMS (mu = 0.25 -> 8192 in Q15): dw_q15 = (8192 * e * x) / energy.
-            for (size_t t = 0; t < kTaps; ++t) {
-                int64_t num = static_cast<int64_t>(8192) * e * hist_[t];
-                int32_t dw = static_cast<int32_t>(num / energy);
-                w_q15_[t] += dw;
-                if (w_q15_[t] > 65536) w_q15_[t] = 65536;
-                else if (w_q15_[t] < -65536) w_q15_[t] = -65536;
-            }
-            ++updates_;
+#else
+        const int32_t w0 = w_q15_[0], w1 = w_q15_[1], w2 = w_q15_[2], w3 = w_q15_[3];
+        const int32_t w4 = w_q15_[4], w5 = w_q15_[5], w6 = w_q15_[6], w7 = w_q15_[7];
+        for (size_t n = 0; n < n_clamped; ++n) {
+            const int16_t* p = buf + n;
+            int32_t y_q15 = ((w7 * p[0] + w6 * p[1]) >> 15) + ((w5 * p[2] + w4 * p[3]) >> 15)
+                          + ((w3 * p[4] + w2 * p[5]) >> 15) + ((w1 * p[6] + w0 * p[7]) >> 15);
+            int32_t e = static_cast<int32_t>(rx_inout[n]) - y_q15;
+            if (e > 32767) e = 32767;
+            else if (e < -32767) e = -32767;
+            rx_inout[n] = static_cast<int16_t>(e);
         }
+#endif
+    } else {
+        const float mu_scale = mu * 32768.0f;
+        int32_t w0 = w_q15_[0], w1 = w_q15_[1], w2 = w_q15_[2], w3 = w_q15_[3];
+        int32_t w4 = w_q15_[4], w5 = w_q15_[5], w6 = w_q15_[6], w7 = w_q15_[7];
+        for (size_t n = 0; n < n_clamped; ++n) {
+            const int16_t* p = buf + n;
+            const int32_t h7 = p[0], h6 = p[1], h5 = p[2], h4 = p[3];
+            const int32_t h3 = p[4], h2 = p[5], h1 = p[6], h0 = p[7];
+            int32_t y_q15 = ((w7 * h7 + w6 * h6) >> 15) + ((w5 * h5 + w4 * h4) >> 15)
+                          + ((w3 * h3 + w2 * h2) >> 15) + ((w1 * h1 + w0 * h0) >> 15);
+            int32_t e = static_cast<int32_t>(rx_inout[n]) - y_q15;
+            if (e > 32767) e = 32767;
+            else if (e < -32767) e = -32767;
+            rx_inout[n] = static_cast<int16_t>(e);
+
+            // Adapt every 7th sample (coprime to 64/96/102/256/272, zero-divide via
+            // ((n + updates_) & 7u) == 0u): ~7,400 uniform-phase updates during ECT.
+            if (((n + updates_) & 7u) == 0u) {
+                float energy = 10000.0f
+                    + static_cast<float>(h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3)
+                    + static_cast<float>(h4 * h4 + h5 * h5 + h6 * h6 + h7 * h7);
+                const float gain = mu_scale * static_cast<float>(e) / energy;
+                auto upd = [&](int32_t& w, int32_t h) {
+                    w += static_cast<int32_t>(gain * static_cast<float>(h));
+                    if (w > 32767) w = 32767;
+                    else if (w < -32767) w = -32767;
+                };
+                upd(w0, h0); upd(w1, h1); upd(w2, h2); upd(w3, h3);
+                upd(w4, h4); upd(w5, h5); upd(w6, h6); upd(w7, h7);
+                ++updates_;
+            }
+        }
+        w_q15_[0] = w0; w_q15_[1] = w1; w_q15_[2] = w2; w_q15_[3] = w3;
+        w_q15_[4] = w4; w_q15_[5] = w5; w_q15_[6] = w6; w_q15_[7] = w7;
+    }
+
+    for (int i = 0; i < 8; ++i) {
+        int idx = static_cast<int>(n_clamped) + 6 - i;
+        hist_[i] = (idx >= 0) ? buf[idx] : 0;
     }
 }
 

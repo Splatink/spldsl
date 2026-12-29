@@ -431,6 +431,10 @@ void DpskDemodulator::reset() {
     std::memset(sum_, 0, sizeof(sum_));
     std::memset(previous_, 0, sizeof(previous_));
     std::memset(score_, 0, sizeof(score_));
+    std::memset(carrier_power_, 0, sizeof(carrier_power_));
+    last_power_ = 0;
+    last_dot_ = 0;
+    std::memset(last_carrier_power_, 0, sizeof(last_carrier_power_));
     phase_ = active_phase_ = 0;
 }
 
@@ -447,15 +451,19 @@ bool SPLDSL_RAM_FUNC(DpskDemodulator::process_block)(const int16_t* samples, siz
             i += x * cos_q15_[c][n];
             q += x * sin_q15_[c][n];
         }
+        int32_t c_pwr = 0;
         for (size_t j = 2*c; j < 2*c + 2; ++j) {
             int32_t block = (j & 1 ? q : i) >> 15;
             sum_[j] += block - history_[phase_][j];
             history_[phase_][j] = block;
             int32_t value = sum_[j] >> 5;
             dot += value * previous_[phase_][j];
-            power += value * value;
+            int32_t v2 = value * value;
+            power += v2;
+            c_pwr += v2;
             previous_[phase_][j] = value;
         }
+        carrier_power_[phase_][c] = c_pwr;
     }
     dot_[phase_] = dot;
     power_[phase_] = power;
@@ -465,6 +473,10 @@ bool SPLDSL_RAM_FUNC(DpskDemodulator::process_block)(const int16_t* samples, siz
     for (size_t p = 0; p < kBlocksPerSymbol; ++p) {
         if (score_[p] > score_[active_phase_] + score_[active_phase_] / 8) active_phase_ = p;
     }
+    last_power_ = static_cast<uint32_t>(power_[active_phase_] > 0 ? power_[active_phase_] : 0);
+    last_dot_ = dot_[active_phase_];
+    for (size_t c = 0; c < 3; ++c)
+        last_carrier_power_[c] = static_cast<uint32_t>(carrier_power_[active_phase_][c] > 0 ? carrier_power_[active_phase_][c] : 0);
     result.signal_power = static_cast<float>(power_[active_phase_]);
     result.tone_present = power_[active_phase_] > 250;
     result.metric = static_cast<float>(dot_[active_phase_]);

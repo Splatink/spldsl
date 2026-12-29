@@ -132,6 +132,20 @@ public:
                           int16_t* out_tx_q15, size_t max_tx);
     size_t step_dmt_symbol(const int16_t* rx_samples, size_t rx_count,
                            int16_t* out_tx_q15, size_t max_tx);
+    // Provide a hardware-aligned 414 kHz local TX echo reference for the next
+    // step_dmt_symbol() call. When supplied by the HAL, TX caches stay active
+    // and internal TX->414 kHz resampling is bypassed.
+    void set_echo_reference(const int16_t* tx_414, size_t count);
+    void set_profile_clock(uint64_t (*now_us_fn)()) { prof_now_us_ = now_us_fn; }
+    uint32_t prof_us(size_t idx) const { return idx < 4 ? prof_us_[idx] : 0; }
+    uint8_t init_crc_pass() const { return init_crc_pass_; }
+    uint8_t init_crc_fail() const { return init_crc_fail_; }
+    uint8_t diag_bits_tx() const { return bits_per_sym_tx_; }
+    uint8_t diag_bits_rx() const { return bits_per_sym_rx_; }
+    float diag_corr() const { return diag_corr_; }
+    uint32_t diag_preamble_ok() const { return diag_preamble_ok_; }
+    uint32_t diag_rms_pre() const { return diag_rms_pre_; }
+    uint32_t diag_rms_post() const { return diag_rms_post_; }
 
     void on_host_tx_write(const uint8_t* data, size_t len, uint64_t now_us = 0);
     void tick(uint64_t now_us);
@@ -148,6 +162,8 @@ public:
     const uint8_t* tx_bits_table() const { return bits_tx_; }
     const uint8_t* rx_bits_table() const { return bits_rx_; }
     const g994::HandshakeSession& g994_session() const { return g994_session_; }
+    const g994::DpskDemodulator& g994_demod() const { return g994_demod_; }
+    const TimeEchoCanceller& tdec() const { return tdec_; }
 
     struct RxBand {
         uint32_t sample_rate_hz = 0;
@@ -263,6 +279,20 @@ private:
     g994::DpskModulator g994_mod_;
     g994::DpskDemodulator g994_demod_;
     g994::HandshakeSession g994_session_;
+    int16_t tx_cache_[kDsSymLen] = {};
+    int16_t reverb_cache_[2][kDsSymLen] = {};
+    bool reverb_cache_valid_[2] = {};
+    int8_t tx_sync_sign_ = 0; // +1 = +reverb, -1 = -reverb, 0 = normal synthesis
+    uint8_t tx_cache_kind_ = 0;
+    bool tx_cache_cp_ = false;
+    uint64_t (*prof_now_us_)() = nullptr;
+    uint32_t prof_us_[4] = {};
+    uint8_t init_crc_pass_ = 0;
+    uint8_t init_crc_fail_ = 0;
+    float diag_corr_ = 0.0f;
+    uint32_t diag_preamble_ok_ = 0;
+    uint32_t diag_rms_pre_ = 0;
+    uint32_t diag_rms_post_ = 0;
     bool handshake_silent_ = true;
 
     // DMT front-end buffers
@@ -274,6 +304,7 @@ private:
     int16_t last_tx_full_[kDsSymLen] = {};
     int16_t last_tx_414_[kRx414SymLen] = {};
     size_t last_tx_414_len_ = 0;
+    bool external_echo_ref_ = false;
     float dc_est_ = 0.0f;
     int16_t fir_hist_[10] = {};
     int16_t raw_hist_[4 * kRx414SymLen] = {};

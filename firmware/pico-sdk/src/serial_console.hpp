@@ -11,6 +11,7 @@ namespace spldsl {
 
 struct PhyCounters {
     uint32_t fail_stages[7] = {};
+    uint32_t g994_pwr[4] = {}; // [0]=total power, [1..3]=per-carrier power
     uint32_t adc_overs = 0;
     uint32_t tx_stalls = 0;
     uint32_t tx_dur_us = 0;

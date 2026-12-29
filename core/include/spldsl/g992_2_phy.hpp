@@ -61,12 +61,14 @@ struct ComplexF {
 // Real IFFT: takes Hermitian-symmetric half-spectrum `tones[0..N/2-1]` (tones[0].re = DC,
 // tones[0].im = Nyquist) and produces `N` real time-domain samples in `out_q15` (with optional CP).
 void real_ifft_256(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale = 1.0f);
+void real_ifft_128(const ComplexF tones[64], int16_t out_time[128], float scale = 1.0f);
 void real_fft_256(const int16_t in_time[kDsFftN], ComplexF tones[kDsNumTones]);
 
 void real_ifft_64(const ComplexF tones[kUsNumTones], int16_t out_time[kUsFftN], float scale = 1.0f);
 void real_fft_64(const int16_t in_time[kUsFftN], ComplexF tones[kUsNumTones]);
 void real_fft_96(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones],
-                 size_t first = 0, size_t last = kRx414NumTones - 1);
+                 size_t first = 0, size_t last = kRx414NumTones - 1,
+                 size_t extra_tone = 0);
 
 // ======================== ITU-T G.992.2 PRBS & Scramblers ========================
 // 9-bit initialization PRBS: d_n = d_{n-4} XOR d_{n-9}, initialized to all 1s (period 511).
@@ -246,6 +248,7 @@ public:
                  bool adapt, float mu = 0.25f);
 
     bool is_trained() const { return updates_ >= 64; }
+    int32_t weight_q15(size_t i) const { return i < kTaps ? w_q15_[i] : 0; }
 
 private:
     int32_t w_q15_[kTaps] = {};

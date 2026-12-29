@@ -306,11 +306,20 @@ void G992Modem::reset() {
     msg_stage_ = 0;
     msg_symbol_index_ = 0;
     msg_error_ = false;
+    init_crc_pass_ = 0;
+    init_crc_fail_ = 0;
+    diag_corr_ = 0.0f;
+    diag_preamble_ok_ = 0;
     c_rx_bg_stage_ = r_rx_bg_stage_ = 0;
 
     std::memset(fir_hist_, 0, sizeof(fir_hist_));
     std::memset(raw_hist_, 0, sizeof(raw_hist_));
     std::memset(last_tx_414_, 0, sizeof(last_tx_414_));
+    tx_cache_kind_ = 0;
+    tx_cache_cp_ = false;
+    reverb_cache_valid_[0] = false;
+    reverb_cache_valid_[1] = false;
+    tx_sync_sign_ = 0;
     last_tx_414_len_ = 0;
     dc_est_ = 0.0f;
     std::memset(h_est_, 0, sizeof(h_est_));
@@ -372,6 +381,28 @@ void G992Modem::reset() {
     last_rx_text_seq_ = 0xFFFF;
 
     build_reverb_patterns();
+    // Precompute the 511 MEDLEY TX waveforms into the caller-supplied SRAM cache
+    // so MEDLEY runs in ~1.5 us/symbol instead of running an IFFT on every symbol.
+    if (cfg_.medley_cache && narrow_profile()) {
+        const size_t n_fft = cfg_.is_atu_c ? kDsFftN : kUsFftN;
+        if (cfg_.medley_capacity >= 511u * n_fft) {
+            const bool saved_cp = tx_cp_;
+            tx_cp_ = false;
+            const size_t tf = tx_first_tone(), tl = tx_last_tone();
+            ComplexF mt[kDsNumTones];
+            for (uint32_t m = 0; m < 511u; ++m) {
+                if (cfg_.is_atu_c) {
+                    std::memset(mt, 0, sizeof(mt));
+                    g992_ds_medley_symbol(mt, m, true, tf, tl);
+                } else {
+                    std::memset(mt, 0, sizeof(mt));
+                    g992_us_medley_symbol(mt, m, true, tf, tl);
+                }
+                synthesize_dmt_tx(mt, cfg_.medley_cache + static_cast<size_t>(m) * n_fft);
+            }
+            tx_cp_ = saved_cp;
+        }
+    }
     init_rx_frontend();
     InitState start = cfg_.admin_up ? InitState::G994_Handshake : InitState::Offline;
     enter_tx_state(start);
@@ -381,7 +412,7 @@ void G992Modem::reset() {
 
 void G992Modem::retrain() { reset(); }
 
-void G992Modem::update_overall_state() {
+void SPLDSL_RAM_FUNC(G992Modem::update_overall_state)() {
     if (tx_state_ == InitState::Showtime && rx_state_ == InitState::Showtime) {
         state_ = InitState::Showtime;
     } else if (tx_state_ == InitState::Offline || rx_state_ == InitState::Offline) {
@@ -432,7 +463,7 @@ void G992Modem::enter_rx_state(InitState next) {
     update_overall_state();
 }
 
-size_t G992Modem::tx_symbol_samples() const {
+size_t SPLDSL_RAM_FUNC(G992Modem::tx_symbol_samples)() const {
     if (cfg_.is_atu_c) return tx_cp_ ? kDsSymLen : kDsFftN;
     return tx_cp_ ? kUsSymLen : kUsFftN;
 }
@@ -443,11 +474,54 @@ size_t G992Modem::rx_symbol_samples() const {
     return rx_cp_ ? kDsSymLen : kDsFftN;
 }
 
-void G992Modem::synthesize_dmt_tx(const ComplexF* tones, int16_t* out_tx) {
+void SPLDSL_RAM_FUNC(G992Modem::synthesize_dmt_tx)(const ComplexF* tones, int16_t* out_tx) {
     const bool narrow = narrow_profile();
     if (cfg_.is_atu_c) {
-        const float scale = (cfg_.rx_414k && narrow) ? 112000.0f : 60000.0f;
-        if (tx_cp_) {
+        const float scale = (cfg_.rx_414k && narrow) ? 360000.0f : 60000.0f;
+        if (narrow && cfg_.rx_414k) {
+            // Half-rate 128-pt IFFT (64-pt complex core, ~2.5x faster than 256-pt)
+            // followed by 2x linear upsampling to 1.104 MHz. All narrowband DS tones
+            // (37..47 = 160..203 kHz) lie well below the 276 kHz Nyquist frequency.
+            const float half_scale = scale * 0.5f;
+            int16_t body128[128];
+            real_ifft_128(tones, body128, half_scale);
+            if (tones[kDsPilotTone].re != 0.0f) {
+                // Tone 64 is exact Nyquist of 552 kHz: cos(pi * n) = (-1)^n.
+                const int32_t p = static_cast<int32_t>(tones[kDsPilotTone].re * (half_scale / 64.0f));
+                for (size_t i = 0; i < 128; ++i) {
+                    int32_t v = body128[i] + ((i & 1u) ? -p : p);
+                    if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
+                    body128[i] = static_cast<int16_t>(v);
+                }
+            }
+            if (tx_cp_) {
+                // Direct 2x linear upsample from [body128[120..127], body128[0..127]] into out_tx[0..271].
+                for (size_t i = 0; i < 7; ++i) {
+                    int32_t a = body128[120 + i], b = body128[121 + i];
+                    out_tx[2 * i] = static_cast<int16_t>(a);
+                    out_tx[2 * i + 1] = static_cast<int16_t>((a + b) >> 1);
+                }
+                {
+                    int32_t a = body128[127], b = body128[0];
+                    out_tx[14] = static_cast<int16_t>(a);
+                    out_tx[15] = static_cast<int16_t>((a + b) >> 1);
+                }
+                for (size_t i = 0; i < 127; ++i) {
+                    int32_t a = body128[i], b = body128[i + 1];
+                    out_tx[16 + 2 * i] = static_cast<int16_t>(a);
+                    out_tx[17 + 2 * i] = static_cast<int16_t>((a + b) >> 1);
+                }
+                out_tx[270] = body128[127];
+                out_tx[271] = body128[127];
+            } else {
+                for (size_t i = 0; i < 127; ++i) {
+                    out_tx[2 * i] = body128[i];
+                    out_tx[2 * i + 1] = static_cast<int16_t>((static_cast<int32_t>(body128[i]) + body128[i + 1]) >> 1);
+                }
+                out_tx[254] = body128[127];
+                out_tx[255] = body128[127];
+            }
+        } else if (tx_cp_) {
             int16_t body[kDsFftN];
             real_ifft_256(tones, body, scale);
             std::memcpy(out_tx, body + (kDsFftN - kDsCp), kDsCp * sizeof(int16_t));
@@ -455,11 +529,13 @@ void G992Modem::synthesize_dmt_tx(const ComplexF* tones, int16_t* out_tx) {
         } else {
             real_ifft_256(tones, out_tx, scale);
         }
-        const size_t n_out = tx_cp_ ? kDsSymLen : kDsFftN;
-        const size_t n_us = n_out / 4;
-        for (size_t i = 0; i < n_us; ++i) last_tx_276k_[i] = out_tx[i * 4];
+        if (cfg_.echo_cancel_enabled && !external_echo_ref_) {
+            const size_t n_out = tx_cp_ ? kDsSymLen : kDsFftN;
+            const size_t n_us = n_out / 4;
+            for (size_t i = 0; i < n_us; ++i) last_tx_276k_[i] = out_tx[i * 4];
+        }
     } else {
-        const float scale = 28000.0f;
+        const float scale = (cfg_.rx_414k && narrow) ? 112000.0f : 28000.0f;
         if (tx_cp_) {
             int16_t body[kUsFftN];
             real_ifft_64(tones, body, scale);
@@ -474,36 +550,47 @@ void G992Modem::synthesize_dmt_tx(const ComplexF* tones, int16_t* out_tx) {
         std::memcpy(last_tx_276k_, out_tx, n_tx * sizeof(int16_t));
     }
     // Store the 414 kHz resampling of this TX block for narrow echo cancellation.
-    {
+    // Pure integer Q16 linear interpolation (avoids soft-double divides on Cortex-M33).
+    if (cfg_.echo_cancel_enabled && !external_echo_ref_) {
         const size_t n_out = tx_cp_ ? (cfg_.is_atu_c ? kDsSymLen : kUsSymLen)
                                     : (cfg_.is_atu_c ? kDsFftN : kUsFftN);
-        const size_t n414 = cfg_.is_atu_c ? (n_out * 3 / 8) : (n_out * 3 / 2);
-        for (size_t i = 0; i < n414 && i < kRx414SymLen; ++i) {
-            double f = static_cast<double>(i) * static_cast<double>(n_out) / static_cast<double>(n414);
-            size_t idx = static_cast<size_t>(f);
-            double frac = f - idx;
-            double v = out_tx[idx] * (1.0 - frac) +
-                       out_tx[(idx + 1 < n_out) ? idx + 1 : idx] * frac;
-            last_tx_414_[i] = static_cast<int16_t>(std::lround(v));
+        const size_t n414 = std::min<size_t>(
+            cfg_.is_atu_c ? (n_out * 3 / 8) : (n_out * 3 / 2), kRx414SymLen);
+        if (n414 > 0) {
+            const uint32_t step_q16 = static_cast<uint32_t>((static_cast<uint64_t>(n_out) << 16) / n414);
+            uint32_t pos_q16 = 0;
+            for (size_t i = 0; i < n414; ++i) {
+                size_t idx = pos_q16 >> 16;
+                int32_t frac = static_cast<int32_t>(pos_q16 & 0xFFFFu);
+                int32_t a = out_tx[idx];
+                int32_t b = out_tx[(idx + 1 < n_out) ? idx + 1 : idx];
+                last_tx_414_[i] = static_cast<int16_t>(a + (((b - a) * frac) >> 16));
+                pos_q16 += step_q16;
+            }
         }
-        last_tx_414_len_ = std::min<size_t>(n414, kRx414SymLen);
+        last_tx_414_len_ = n414;
     }
 }
 
-void G992Modem::analyze_rx(const int16_t* rx_samples, size_t rx_count, ComplexF* out_tones) {
-    std::memset(out_tones, 0, kDsNumTones * sizeof(ComplexF));
-    int16_t cleaned[kDsSymLen] = {};
+void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx_count, ComplexF* out_tones) {
+    std::memset(out_tones, 0, (cfg_.rx_414k ? kRx414NumTones : kDsNumTones) * sizeof(ComplexF));
+    int16_t cleaned[kDsSymLen];
     const size_t n = std::min(rx_count, sizeof(cleaned) / sizeof(cleaned[0]));
     if (cfg_.rx_414k) {
-        // Run a continuous slow DC tracker; a per-block mean would introduce a
-        // step in the middle of a symbol whose CP boundary falls inside the block.
+        // Block-rate slow DC tracker: subtract constant dc inside the sample loop
+        // (~3 us vs ~24 us per-sample update) with zero step inside a symbol.
+        const int32_t dc = static_cast<int32_t>(dc_est_);
+        int32_t sum = 0;
         for (size_t i = 0; i < n; ++i) {
-            float x = static_cast<float>(rx_samples[i]);
-            dc_est_ += (x - dc_est_) * (1.0f / 4096.0f);
-            int32_t v = static_cast<int32_t>(std::lround(x - dc_est_));
+            int32_t x = rx_samples[i];
+            sum += x;
+            int32_t v = x - dc;
             if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
             cleaned[i] = static_cast<int16_t>(v);
-            cleaned_buf_[i] = cleaned[i];
+        }
+        if (n > 0) {
+            float block_mean = static_cast<float>(sum) / static_cast<float>(n);
+            dc_est_ += (block_mean - dc_est_) * (static_cast<float>(n) / 4096.0f);
         }
     } else {
         int32_t dc_sum = 0;
@@ -534,34 +621,50 @@ void G992Modem::analyze_rx(const int16_t* rx_samples, size_t rx_count, ComplexF*
             }
         }
     }
-    // Scope snapshot.
-    size_t scope_n = std::min(n, static_cast<size_t>(kScopeSamples));
-    for (size_t i = 0; i < scope_n; ++i) {
-        int32_t v = cleaned[i] >> 7;
-        if (v > 127) v = 127; else if (v < -128) v = -128;
-        last_scope_[i] = static_cast<int8_t>(v);
-    }
-
     if (cfg_.rx_414k) {
         const size_t sym_len = rx_cp_ ? kRx414SymLen : kRx414FftN;
         if (n < sym_len) return;
         // Remove the local TX echo with an adaptive NLMS filter when enabled.
-        if (cfg_.echo_cancel_enabled && last_tx_414_len_ >= sym_len) {
-            int16_t ref[kRx414SymLen];
-            std::memcpy(ref, last_tx_414_, sym_len * sizeof(int16_t));
-            bool adapt = cfg_.is_atu_c ? (tx_state_ == InitState::Ect)
-                                       : (r_phase_ == RPhase::Ect);
-            tdec_.process(ref, cleaned, sym_len, adapt, 0.25f);
+        bool ect_adapt = false;
+        const bool snap_rms = ((rx_syms_ & 0x3Fu) == 0u);
+        if (snap_rms) {
+            uint32_t acc = 0;
+            for (size_t i = 0; i < sym_len; ++i) {
+                int32_t v = cleaned[i];
+                acc += static_cast<uint32_t>(v < 0 ? -v : v);
+            }
+            diag_rms_pre_ = acc / static_cast<uint32_t>(sym_len);
         }
-        // The adaptive NLMS echo canceller above removes the local TX echo; no
-        // narrowband FIR is used because it would add ISI longer than the CP and
-        // would attenuate the full Annex A upstream band on a real ATU-R peer.
-        int16_t band[kRx414SymLen];
-        std::memcpy(band, cleaned, sym_len * sizeof(int16_t));
+        if (cfg_.echo_cancel_enabled && last_tx_414_len_ >= sym_len) {
+            ect_adapt = cfg_.is_atu_c ? (tx_state_ == InitState::Ect)
+                                      : (r_phase_ == RPhase::Ect);
+            tdec_.process(last_tx_414_, cleaned, sym_len, ect_adapt, 0.0625f);
+        }
+        if (snap_rms) {
+            uint32_t acc = 0;
+            for (size_t i = 0; i < sym_len; ++i) {
+                int32_t v = cleaned[i];
+                acc += static_cast<uint32_t>(v < 0 ? -v : v);
+            }
+            diag_rms_post_ = acc / static_cast<uint32_t>(sym_len);
+        }
+        // Scope snapshot AFTER echo cancellation (only needed for CLI display; every 32nd symbol).
+        if ((rx_syms_ & 0x1Fu) == 0) {
+            size_t scope_n = std::min(n, static_cast<size_t>(kScopeSamples));
+            for (size_t i = 0; i < scope_n; ++i) {
+                int32_t v = cleaned[i] >> 7;
+                if (v > 127) v = 127; else if (v < -128) v = -128;
+                last_scope_[i] = static_cast<int8_t>(v);
+            }
+        }
+        // During C-ECT / R-ECT neither endpoint decodes rx_tones (ATU-C is in Quiet3,
+        // ATU-R only sees C-PILOT3 outside 37..47). Skipping the 96-pt FFT keeps ECT
+        // well below 100 us so NLMS converges with zero RX ring slips.
+        if (ect_adapt && narrow_profile()) return;
         if (rx_cp_) {
             constexpr size_t H = 4 * kRx414SymLen;
-            std::memmove(raw_hist_, raw_hist_ + sym_len, (H - sym_len) * sizeof(int16_t));
-            std::memcpy(raw_hist_ + H - sym_len, cleaned, sym_len * sizeof(int16_t));
+            for (size_t i = 0; i < H - sym_len; ++i) raw_hist_[i] = raw_hist_[i + sym_len];
+            for (size_t i = 0; i < sym_len; ++i) raw_hist_[H - sym_len + i] = cleaned[i];
             auto rotate_fe = [&](int shift) {
                 if (shift == 0) return;
                 for (size_t k = rx_first_tone(); k <= rx_last_tone(); ++k) {
@@ -582,25 +685,39 @@ void G992Modem::analyze_rx(const int16_t* rx_samples, size_t rx_count, ComplexF*
                 }
             };
             if (!cp_locked_) {
-                for (size_t r = 0; r < sym_len; ++r) {
-                    const size_t st = sym_len + r + kRx414Cp;
-                    int64_t dot = 0;
-                    for (size_t n = 0; n < kRx414FftN; ++n)
-                        dot += static_cast<int32_t>(raw_hist_[st + n]) *
-                               static_cast<int32_t>(sync_ref_414_[n]);
-                    cp_corr_acc_[r] += dot * dot;
-                }
-                if (++cp_acquire_syms_ >= 16) {
-                    size_t best_r = 0;
-                    int64_t best = cp_corr_acc_[0];
-                    for (size_t r = 1; r < sym_len; ++r) {
-                        if (cp_corr_acc_[r] > best) { best = cp_corr_acc_[r]; best_r = r; }
-                    }
-                    rx_sym_offset_ = best_r;
-                    diag_cp_offset = static_cast<uint32_t>(best_r);
-                    cp_locked_ = true;
-                } else {
+                // Wait 2 symbols for the 4-symbol raw_hist_ window to fill with CP-framed
+                // symbols, then run full 96-sample correlation across 102 lags over 7 symbols
+                // (16 lags/symbol). Finishes at symbol 9 (well inside the 32-symbol 0x55
+                // preamble) and avoids stride-2 aliasing of the 160-203 kHz downstream band.
+                if (cp_acquire_syms_ < 2u) {
+                    ++cp_acquire_syms_;
                     rx_sym_offset_ = 0;
+                } else {
+                    const size_t step = cp_acquire_syms_ - 2u;
+                    const size_t r_start = (step & 0x0Fu) * 16u;
+                    for (size_t k = 0; k < 16u; ++k) {
+                        const size_t r = r_start + k;
+                        if (r >= sym_len) break;
+                        const size_t st = sym_len + r + kRx414Cp;
+                        int32_t dot = 0;
+                        for (size_t n = 0; n < kRx414FftN; ++n)
+                            dot += (static_cast<int32_t>(raw_hist_[st + n]) >> 4) *
+                                   (static_cast<int32_t>(sync_ref_414_[n]) >> 4);
+                        cp_corr_acc_[r] = static_cast<int64_t>(dot) * static_cast<int64_t>(dot);
+                    }
+                    ++cp_acquire_syms_;
+                    if ((step + 1u) * 16u >= sym_len) {
+                        size_t best_r = 0;
+                        int64_t best = cp_corr_acc_[0];
+                        for (size_t r = 1; r < sym_len; ++r) {
+                            if (cp_corr_acc_[r] > best) { best = cp_corr_acc_[r]; best_r = r; }
+                        }
+                        rx_sym_offset_ = best_r;
+                        diag_cp_offset = static_cast<uint32_t>(best_r);
+                        cp_locked_ = true;
+                    } else {
+                        rx_sym_offset_ = 0;
+                    }
                 }
             } else {
                 bool track_sync = false;
@@ -636,7 +753,7 @@ void G992Modem::analyze_rx(const int16_t* rx_samples, size_t rx_count, ComplexF*
                     }
                 }
             }
-            const bool in_data_phase = (rx_state_ == InitState::Medley);
+            const bool in_data_phase = (rx_state_ == InitState::Medley) && ((rx_syms_ & 7u) == 0);
             if (cp_locked_ && in_data_phase) {
                 const size_t r0 = rx_sym_offset_;
                 size_t rp = (r0 + 1) % sym_len;
@@ -677,11 +794,15 @@ void G992Modem::analyze_rx(const int16_t* rx_samples, size_t rx_count, ComplexF*
                     cp_track_init_ = false;
                 }
             }
+            const size_t rf = rx_first_tone(), rl = rx_last_tone();
+            const size_t pilot_bin = cfg_.is_atu_c ? 0u : static_cast<size_t>(kRx414FftN - kDsPilotTone);
             const size_t body_start = sym_len + rx_sym_offset_ + kRx414Cp;
             if (body_start + kRx414FftN <= H)
-                real_fft_96(raw_hist_ + body_start, out_tones, 0, kRx414DsLastTone);
+                real_fft_96(raw_hist_ + body_start, out_tones, rf, rl, pilot_bin);
         } else {
-            real_fft_96(cleaned, out_tones, 0, kRx414DsLastTone);
+            const size_t rf = rx_first_tone(), rl = rx_last_tone();
+            const size_t pilot_bin = cfg_.is_atu_c ? 0u : static_cast<size_t>(kRx414FftN - kDsPilotTone);
+            real_fft_96(cleaned, out_tones, rf, rl, pilot_bin);
         }
     } else if (cfg_.is_atu_c) {
         // Full-rate upstream receiver: 64-pt FFT at 276 kHz.
@@ -711,7 +832,7 @@ void G992Modem::analyze_rx(const int16_t* rx_samples, size_t rx_count, ComplexF*
     }
 }
 
-void G992Modem::train_reverb(const ComplexF* rx_tones, float alpha, bool invert) {
+void SPLDSL_RAM_FUNC(G992Modem::train_reverb)(const ComplexF* rx_tones, float alpha, bool invert) {
     const size_t f = rx_first_tone(), l = rx_last_tone();
     for (size_t k = f; k <= l; ++k) {
         if (k == rx_pilot_tone()) continue;
@@ -735,7 +856,7 @@ void G992Modem::train_reverb(const ComplexF* rx_tones, float alpha, bool invert)
     }
 }
 
-float G992Modem::sync_correlation(const ComplexF* rx_tones, bool use_feq) const {
+float SPLDSL_RAM_FUNC(G992Modem::sync_correlation)(const ComplexF* rx_tones, bool use_feq) const {
     const size_t f = rx_first_tone(), l = rx_last_tone();
     float dot = 0.0f, ey = 0.0f, ee = 0.0f;
     for (size_t k = f; k <= l; ++k) {
@@ -756,7 +877,7 @@ float G992Modem::sync_correlation(const ComplexF* rx_tones, bool use_feq) const 
     return dot / std::sqrt(ey * ee);
 }
 
-uint8_t G992Modem::demod_sync_bit(const ComplexF* rx_tones) const {
+uint8_t SPLDSL_RAM_FUNC(G992Modem::demod_sync_bit)(const ComplexF* rx_tones) const {
     const size_t f = rx_first_tone(), l = rx_last_tone();
     float dot = 0.0f;
     for (size_t k = f; k <= l; ++k) {
@@ -770,7 +891,7 @@ uint8_t G992Modem::demod_sync_bit(const ComplexF* rx_tones) const {
     return dot < 0.0f ? 1u : 0u;
 }
 
-uint8_t G992Modem::demod_qpsk_byte_ds(const ComplexF* rx_tones) const {
+uint8_t SPLDSL_RAM_FUNC(G992Modem::demod_qpsk_byte_ds)(const ComplexF* rx_tones) const {
     static constexpr size_t kPrimary[4] = {43, 44, 45, 46};
     uint8_t byte = 0;
     for (int j = 0; j < 4; ++j) {
@@ -789,7 +910,7 @@ uint8_t G992Modem::demod_qpsk_byte_ds(const ComplexF* rx_tones) const {
     return byte;
 }
 
-uint8_t G992Modem::demod_qpsk_byte_us(const ComplexF* rx_tones) const {
+uint8_t SPLDSL_RAM_FUNC(G992Modem::demod_qpsk_byte_us)(const ComplexF* rx_tones) const {
     static constexpr size_t kPrimary[4] = {10, 11, 12, 13};
     uint8_t byte = 0;
     for (int j = 0; j < 4; ++j) {
@@ -808,7 +929,7 @@ uint8_t G992Modem::demod_qpsk_byte_us(const ComplexF* rx_tones) const {
     return byte;
 }
 
-void G992Modem::modulate_qpsk_byte_ds(uint8_t byte, ComplexF* tones) const {
+void SPLDSL_RAM_FUNC(G992Modem::modulate_qpsk_byte_ds)(uint8_t byte, ComplexF* tones) const {
     std::memset(tones, 0, kDsNumTones * sizeof(ComplexF));
     static constexpr size_t kPrimary[4] = {43, 44, 45, 46};
     for (int j = 0; j < 4; ++j) {
@@ -821,7 +942,7 @@ void G992Modem::modulate_qpsk_byte_ds(uint8_t byte, ComplexF* tones) const {
     tones[kDsPilotTone] = {1.0f, 1.0f};
 }
 
-void G992Modem::modulate_qpsk_byte_us(uint8_t byte, ComplexF* tones) const {
+void SPLDSL_RAM_FUNC(G992Modem::modulate_qpsk_byte_us)(uint8_t byte, ComplexF* tones) const {
     std::memset(tones, 0, kDsNumTones * sizeof(ComplexF));
     static constexpr size_t kPrimary[4] = {10, 11, 12, 13};
     for (int j = 0; j < 4; ++j) {
@@ -833,24 +954,24 @@ void G992Modem::modulate_qpsk_byte_us(uint8_t byte, ComplexF* tones) const {
     }
 }
 
-void G992Modem::compute_snr_block(const ComplexF* rx_tones, uint32_t medley_index, bool downstream) {
-    ComplexF exp[kDsNumTones] = {};
+void SPLDSL_RAM_FUNC(G992Modem::compute_snr_block)(const ComplexF* rx_tones, uint32_t medley_index, bool downstream) {
+    ComplexF exp[kDsNumTones];
     if (downstream) {
         g992_ds_medley_symbol(exp, medley_index, true, rx_first_tone(), rx_last_tone());
     } else {
         g992_us_medley_symbol(exp, medley_index, true, rx_first_tone(), rx_last_tone());
     }
     const size_t f = rx_first_tone(), l = rx_last_tone();
-    double pkk = 0.0, pkp = 0.0;
-    const float kc_med = 0.5f * static_cast<float>(f + l);
+    const bool update_feq = (medley_index < 64) || ((medley_index & 3u) == 0u);
     for (size_t k = f; k <= l; ++k) {
         if (k == rx_pilot_tone()) continue;
-        ComplexF e = exp[k];
-        float e2 = e.re * e.re + e.im * e.im;
+        const ComplexF e = exp[k];
+        const float e2 = e.re * e.re + e.im * e.im;
         if (e2 < 0.25f) continue;
+        const float inv_e2 = (e2 == 2.0f) ? 0.5f : (1.0f / e2);
         if (medley_index < 64) {
-            float hr = (rx_tones[k].re * e.re + rx_tones[k].im * e.im) / e2;
-            float hi = (rx_tones[k].im * e.re - rx_tones[k].re * e.im) / e2;
+            float hr = (rx_tones[k].re * e.re + rx_tones[k].im * e.im) * inv_e2;
+            float hi = (rx_tones[k].im * e.re - rx_tones[k].re * e.im) * inv_e2;
             if (medley_index == 0) h_est_[k] = {hr, hi};
             else {
                 h_est_[k].re = 0.9f * h_est_[k].re + 0.1f * hr;
@@ -858,7 +979,8 @@ void G992Modem::compute_snr_block(const ComplexF* rx_tones, uint32_t medley_inde
             }
             float m2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
             if (m2 > 1e-6f) {
-                feq_[k] = {h_est_[k].re / m2, -h_est_[k].im / m2};
+                float inv_m2 = 1.0f / m2;
+                feq_[k] = {h_est_[k].re * inv_m2, -h_est_[k].im * inv_m2};
                 feq_showtime_[k] = feq_[k];
             }
             continue;
@@ -868,30 +990,21 @@ void G992Modem::compute_snr_block(const ComplexF* rx_tones, uint32_t medley_inde
         float er = y.re - e.re, ei = y.im - e.im;
         snr_acc_sig_[k] += e2;
         snr_acc_err_[k] += er * er + ei * ei;
-        {
-            float yr = y.re * e.re + y.im * e.im;
-            float yi = y.im * e.re - y.re * e.im;
-            float ph = std::atan2(yi, yr);
-            double kk = static_cast<double>(k) - static_cast<double>(kc_med);
-            double w = static_cast<double>(e2);
-            pkk += w * kk * kk;
-            pkp += w * kk * ph;
-        }
-        // Slow decision-directed channel update using the known MEDLEY point.
-        const float alpha = 0.02f;
-        float hr = (rx_tones[k].re * e.re + rx_tones[k].im * e.im) / e2;
-        float hi = (rx_tones[k].im * e.re - rx_tones[k].re * e.im) / e2;
-        h_est_[k].re = (1.0f - alpha) * h_est_[k].re + alpha * hr;
-        h_est_[k].im = (1.0f - alpha) * h_est_[k].im + alpha * hi;
-        float m2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
-        if (m2 > 1e-6f) {
-            feq_[k] = {h_est_[k].re / m2, -h_est_[k].im / m2};
-            feq_showtime_[k] = feq_[k];
+        if (update_feq) {
+            // Slow decision-directed channel update using the known MEDLEY point.
+            const float alpha = 0.08f;
+            float hr = (rx_tones[k].re * e.re + rx_tones[k].im * e.im) * inv_e2;
+            float hi = (rx_tones[k].im * e.re - rx_tones[k].re * e.im) * inv_e2;
+            h_est_[k].re = (1.0f - alpha) * h_est_[k].re + alpha * hr;
+            h_est_[k].im = (1.0f - alpha) * h_est_[k].im + alpha * hi;
+            float m2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
+            if (m2 > 1e-6f) {
+                float inv_m2 = 1.0f / m2;
+                feq_[k] = {h_est_[k].re * inv_m2, -h_est_[k].im * inv_m2};
+                feq_showtime_[k] = feq_[k];
+            }
         }
     }
-
-    (void)pkk;
-    (void)pkp;
 }
 
 void G992Modem::finish_medley_snr(bool downstream) {
@@ -1254,7 +1367,7 @@ uint8_t G992Modem::sync_byte_for_df(uint8_t df) const {
     return 0x00; // aoc stuffing
 }
 
-uint8_t G992Modem::next_bearer_byte() {
+uint8_t SPLDSL_RAM_FUNC(G992Modem::next_bearer_byte)() {
     if (tx_atm_pos_ >= kAtmCellBytes) {
         if (user_tx_tail_ != user_tx_head_) {
             atm_make_cell(kUserVpi, kUserVci, 0, false, user_tx_q_[user_tx_tail_], tx_atm_cell_);
@@ -1275,7 +1388,7 @@ uint8_t G992Modem::next_bearer_byte() {
     return bit_reverse8(tx_atm_cell_[tx_atm_pos_++]);
 }
 
-void G992Modem::encode_showtime_symbol(ComplexF* tones) {
+void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol)(ComplexF* tones) {
     std::memset(tones, 0, kDsNumTones * sizeof(ComplexF));
     const size_t tf = tx_first_tone(), tl = tx_last_tone(), tp = tx_pilot_tone();
     if (sf_sym_tx_ == kSuperframeDataSyms) {
@@ -1346,7 +1459,7 @@ void G992Modem::encode_showtime_symbol(ComplexF* tones) {
     ++sf_sym_tx_;
 }
 
-void G992Modem::decode_showtime_symbol(const ComplexF* rx_tones) {
+void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones) {
     const size_t rf = rx_first_tone(), rl = rx_last_tone(), rp = rx_pilot_tone();
     const size_t K = k_rx_ ? k_rx_ : 1;
     const size_t R = r_rx_;
@@ -1478,7 +1591,7 @@ static float band_energy(const ComplexF* tones, size_t first, size_t last, size_
     return e;
 }
 
-void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
+void SPLDSL_RAM_FUNC(G992Modem::process_atu_c_rx)(const ComplexF* rx_tones) {
     const size_t rf = rx_first_tone(), rl = rx_last_tone(), rp = rx_pilot_tone();
     if (c_reverb1_seen_ && c_sync_timer_ < 1000000u) ++c_sync_timer_;
     const float energy = band_energy(rx_tones, rf, rl, rp);
@@ -1498,6 +1611,7 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
             break;
 
         case CPhase::Reverb1:
+            if (c_sync_timer_ == 2500) diag_corr_ = corr;
             if (c_sync_timer_ >= 4096) {
                 c_phase_ = CPhase::Quiet3;
                 rx_state_ = InitState::Quiet2;
@@ -1570,6 +1684,9 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
             break;
 
         case CPhase::MsgRates1: {
+            if (init_rx_count_ == 42) {
+                diag_preamble_ok_ = static_cast<uint32_t>(std::fabs(corr) * 1000.0f);
+            }
             if (init_rx_count_ < kMaxMsgBits)
                 init_rx_bits_[init_rx_count_++] = demod_sync_bit(rx_tones);
             if (init_rx_count_ == 400 && msg_stage_ == 0) {
@@ -1577,7 +1694,7 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
                 uint16_t recv = 0;
                 for (int i = 0; i < 16; ++i)
                     recv = static_cast<uint16_t>((recv << 1) | (init_rx_bits_[384 + i] & 1u));
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 uint8_t rb[44] = {};
                 bits_to_bytes_lsb(init_rx_bits_ + 32, 352, rb);
                 for (int o = 0; o < 4; ++o) {
@@ -1604,7 +1721,7 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
                 uint16_t recv = 0;
                 for (int i = 0; i < 16; ++i)
                     recv = static_cast<uint16_t>((recv << 1) | (init_rx_bits_[448 + i] & 1u));
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 uint8_t mb = static_cast<uint8_t>(get_field_bits(init_rx_bits_ + 400, 0, 4));
                 if (mb >= kMinToneBits && mb <= kMaxToneBits) peer_max_bits_ = mb;
                 uint8_t crc_tmp[2] = {};
@@ -1652,7 +1769,7 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
             if (msg_stage_ == 12) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_, 10);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 10);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 uint8_t bits80[80] = {};
                 bytes_to_bits_lsb(init_rx_bytes_, 10, bits80);
                 r_msg_ra_bmax_ = static_cast<uint16_t>(get_field_bits(bits80, 0, 12));
@@ -1664,7 +1781,7 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
             } else if (msg_stage_ == 15) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_ + 12, 1);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 13);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 r_rates_ra_byte_ = init_rx_bytes_[12];
                 have_r_crc_ra2_ = true;
                 c_phase_ = CPhase::ReverbRA;
@@ -1697,7 +1814,7 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
             if (msg_stage_ == 6) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_, 4);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 4);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 uint32_t m = static_cast<uint32_t>(init_rx_bytes_[0]) |
                              (static_cast<uint32_t>(init_rx_bytes_[1]) << 8) |
                              (static_cast<uint32_t>(init_rx_bytes_[2]) << 16) |
@@ -1706,7 +1823,7 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
             } else if (msg_stage_ == 9) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_ + 6, 1);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 7);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 r_rates2_byte_ = init_rx_bytes_[6];
                 int opt = option_from_rate_pattern(r_rates2_byte_);
                 if (opt >= 0) sel_ds_opt_ = static_cast<uint8_t>(opt);
@@ -1743,7 +1860,7 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
             if (c_rx_bg_stage_ == 512) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_, 510);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 510);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 parse_bg_downstream(init_rx_bytes_);
                 have_r_crc5_ = true;
                 c_phase_ = CPhase::Reverb6;
@@ -1775,14 +1892,17 @@ void G992Modem::process_atu_c_rx(const ComplexF* rx_tones) {
     }
 }
 
-void G992Modem::step_atu_c_tx(ComplexF* tx_tones) {
-    std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
+void SPLDSL_RAM_FUNC(G992Modem::step_atu_c_tx)(ComplexF* tx_tones) {
     const size_t tf = tx_first_tone(), tl = tx_last_tone();
     const bool narrow = narrow_profile();
+    const bool skip_cached_tones = (!cfg_.echo_cancel_enabled || external_echo_ref_) && narrow;
+    if (!skip_cached_tones) std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
     auto emit_sync = [&](bool invert) {
-        g992_ds_sync_symbol(tx_tones, invert, true, tf, tl);
+        if (!skip_cached_tones) g992_ds_sync_symbol(tx_tones, invert, true, tf, tl);
+        tx_sync_sign_ = invert ? -1 : 1;
     };
     auto emit_pilot = [&]() {
+        if (skip_cached_tones) std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
         tx_tones[kDsPilotTone] = {1.0f, 0.0f};
     };
     auto build_c_msg_ra_bytes = [&](uint8_t out[6]) {
@@ -1822,7 +1942,25 @@ void G992Modem::step_atu_c_tx(ComplexF* tx_tones) {
         if (t < 512) { emit_pilot(); tx_state_ = InitState::Pilot1; return; }
         if (t < 1024) { emit_sync(false); tx_state_ = InitState::Reverb1; return; }
         if (t < 4096) { emit_pilot(); tx_state_ = InitState::Pilot2; return; }
-        if (t < 4608) { emit_sync(false); tx_state_ = InitState::Ect; return; }
+        if (t < 4608) {
+            // Vendor-defined C-ECT: broadband PRBS across tones 1..47 (4.3-202.7 kHz)
+            // so the 8-tap echo canceller learns the full analog RC impulse response
+            // across both bands and cancels out-of-band CP-discontinuity sidelobes.
+            if (narrow && cfg_.rx_414k && cfg_.echo_cancel_enabled) {
+                if (!(skip_cached_tones && tx_cache_kind_ == 3 && tx_cp_ == tx_cache_cp_)) {
+                    std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
+                    g992_ds_medley_symbol(tx_tones, 0, true, 1, 47);
+                    for (size_t k = 1; k <= 47; ++k) {
+                        tx_tones[k].re *= 0.5f;
+                        tx_tones[k].im *= 0.5f;
+                    }
+                }
+            } else {
+                emit_sync(false);
+            }
+            tx_state_ = InitState::Ect;
+            return;
+        }
         if (t < 6144) { emit_sync(false); tx_state_ = InitState::Reverb2; return; }
         if (t < 6656) { emit_pilot(); tx_state_ = InitState::Pilot3; return; }
         if (t < 7680) { emit_sync(false); tx_state_ = InitState::Reverb3; return; }
@@ -1882,7 +2020,10 @@ void G992Modem::step_atu_c_tx(ComplexF* tx_tones) {
             break;
         }
         case InitState::Medley:
-            g992_ds_medley_symbol(tx_tones, tx_syms_, true, tf, tl);
+            if (!(skip_cached_tones && tx_syms_ > 0 && cfg_.medley_cache && cfg_.medley_capacity >= 511u * kDsFftN)) {
+                if (skip_cached_tones) std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
+                g992_ds_medley_symbol(tx_tones, tx_syms_, true, tf, tl);
+            }
             if (++tx_syms_ >= kMedleySymbols) {
                 tx_state_ = InitState::Reverb4;
                 tx_syms_ = 0;
@@ -2027,7 +2168,7 @@ void G992Modem::step_atu_c_tx(ComplexF* tx_tones) {
     }
 }
 
-void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
+void SPLDSL_RAM_FUNC(G992Modem::process_atu_r_rx)(const ComplexF* rx_tones) {
     const size_t rf = rx_first_tone(), rl = rx_last_tone(), rp = rx_pilot_tone();
     const float energy = band_energy(rx_tones, rf, rl, rp);
     const float corr = energy > kEnergyOff ? sync_correlation(rx_tones, true) : 0.0f;
@@ -2065,6 +2206,7 @@ void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
         case RPhase::Reverb1:
         case RPhase::Quiet3:
         case RPhase::Ect:
+            if (r_phase_ == RPhase::Quiet3 && r_phase_syms_ == 1500) diag_corr_ = corr;
             if (energy > kEnergyOn) train_reverb(rx_tones, 0.125f);
             if (r_phase_ == RPhase::Reverb2) r_rx_phase_ = RPhase::Reverb2;
             else if (r_phase_ == RPhase::Reverb3) r_rx_phase_ = RPhase::Reverb3;
@@ -2133,6 +2275,9 @@ void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
                 float palpha = (init_rx_count_ <= 27) ? 1.0f : 0.5f;
                 train_reverb(rx_tones, palpha, known != 0);
             }
+            if (init_rx_count_ == 42) {
+                diag_preamble_ok_ = static_cast<uint32_t>(std::fabs(corr) * 1000.0f);
+            }
             if (init_rx_count_ < kMaxMsgBits)
                 init_rx_bits_[init_rx_count_++] = demod_sync_bit(rx_tones);
             if (init_rx_count_ == 1008 && msg_stage_ == 0) {
@@ -2140,7 +2285,7 @@ void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
                 uint16_t recv = 0;
                 for (int i = 0; i < 16; ++i)
                     recv = static_cast<uint16_t>((recv << 1) | (init_rx_bits_[992 + i] & 1u));
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 uint8_t rb[120] = {};
                 bits_to_bytes_lsb(init_rx_bits_ + 32, 960, rb);
                 parse_c_rates(rb, rates_c1_);
@@ -2151,7 +2296,7 @@ void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
                 uint16_t recv = 0;
                 for (int i = 0; i < 16; ++i)
                     recv = static_cast<uint16_t>((recv << 1) | (init_rx_bits_[1056 + i] & 1u));
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 uint8_t mb = static_cast<uint8_t>(get_field_bits(init_rx_bits_ + 1008, 0, 4));
                 if (mb >= kMinToneBits && mb <= kMaxToneBits) {
                     c_msg1_max_bits_ = mb;
@@ -2201,12 +2346,12 @@ void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
             if (msg_stage_ == 122) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_, 120);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 120);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 parse_c_rates(init_rx_bytes_, rates_cra_);
             } else if (msg_stage_ == 130) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_ + 122, 6);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 128);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 have_c_crc_ra2_ = true;
                 r_rx_phase_ = RPhase::ReverbRA;
                 rx_state_ = InitState::ReverbRA;
@@ -2238,11 +2383,11 @@ void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
             if (msg_stage_ == 6) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_, 4);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 4);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
             } else if (msg_stage_ == 9) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_ + 6, 1);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 7);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 c_rates2_byte_ = init_rx_bytes_[6];
                 uint8_t ds_opt = (c_rates2_byte_ >> 4) & 0x0Fu;
                 uint8_t us_opt = c_rates2_byte_ & 0x0Fu;
@@ -2251,7 +2396,7 @@ void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
             } else if (msg_stage_ == 73) {
                 uint16_t calc = crc16_g992_init(init_rx_bytes_ + 9, 62);
                 uint16_t recv = unpack_crc16_bytes(init_rx_bytes_ + 71);
-                if (recv != calc) msg_error_ = true;
+                if (recv != calc) { msg_error_ = true; ++init_crc_fail_; } else ++init_crc_pass_;
                 parse_bg_upstream(init_rx_bytes_ + 9);
                 have_c_crc5_ = true;
                 r_rx_phase_ = RPhase::Reverb5;
@@ -2294,12 +2439,14 @@ void G992Modem::process_atu_r_rx(const ComplexF* rx_tones) {
     }
 }
 
-void G992Modem::step_atu_r_tx(ComplexF* tx_tones) {
-    std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
+void SPLDSL_RAM_FUNC(G992Modem::step_atu_r_tx)(ComplexF* tx_tones) {
     const size_t tf = tx_first_tone(), tl = tx_last_tone();
     const bool narrow = narrow_profile();
+    const bool skip_cached_tones = (!cfg_.echo_cancel_enabled || external_echo_ref_) && narrow;
+    if (!skip_cached_tones) std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
     auto emit_sync = [&](bool invert) {
-        g992_us_sync_symbol(tx_tones, invert, true, tf, tl);
+        if (!skip_cached_tones) g992_us_sync_symbol(tx_tones, invert, true, tf, tl);
+        tx_sync_sign_ = invert ? -1 : 1;
     };
     auto emit_block_byte = [&](uint8_t byte) {
         modulate_qpsk_byte_us(byte, tx_tones);
@@ -2337,9 +2484,20 @@ void G992Modem::step_atu_r_tx(ComplexF* tx_tones) {
 
         case RPhase::Ect:
             tx_state_ = InitState::Ect;
-            // Vendor-defined R-ECT: repeat the upstream sync pattern so the ATU-R
-            // can train its echo canceller while the ATU-C sends only C-PILOT3.
-            emit_sync(false);
+            // Vendor-defined R-ECT: broadband PRBS across tones 1..31 (4.3-133.7 kHz)
+            // so the 8-tap echo canceller learns the full analog RC impulse response.
+            if (narrow && cfg_.rx_414k && cfg_.echo_cancel_enabled) {
+                if (!(skip_cached_tones && tx_cache_kind_ == 3 && tx_cp_ == tx_cache_cp_)) {
+                    std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
+                    g992_us_medley_symbol(tx_tones, 0, true, 1, 31);
+                    for (size_t k = 1; k <= 31; ++k) {
+                        tx_tones[k].re *= 0.6f;
+                        tx_tones[k].im *= 0.6f;
+                    }
+                }
+            } else {
+                emit_sync(false);
+            }
             if (++r_phase_syms_ >= 512) { r_phase_ = RPhase::Reverb2; r_phase_syms_ = 0; }
             break;
 
@@ -2418,7 +2576,10 @@ void G992Modem::step_atu_r_tx(ComplexF* tx_tones) {
 
         case RPhase::Medley:
             tx_state_ = InitState::Medley;
-            g992_us_medley_symbol(tx_tones, r_phase_syms_, true, tf, tl);
+            if (!(skip_cached_tones && r_phase_syms_ > 0 && cfg_.medley_cache && cfg_.medley_capacity >= 511u * kUsFftN)) {
+                if (skip_cached_tones) std::memset(tx_tones, 0, kDsNumTones * sizeof(ComplexF));
+                g992_us_medley_symbol(tx_tones, r_phase_syms_, true, tf, tl);
+            }
             if (++r_phase_syms_ >= kMedleySymbols) {
                 r_phase_ = RPhase::Reverb4;
                 r_phase_syms_ = 0;
@@ -2653,6 +2814,28 @@ size_t G992Modem::step_g994_block(const int16_t* rx_samples, size_t rx_count,
         bool was_atu_c = cfg_.is_atu_c;
         // Rebuild the active narrow/full profile now that peer_is_spldsl() is known.
         build_reverb_patterns();
+    // Precompute the 511 MEDLEY TX waveforms into the caller-supplied SRAM cache
+    // so MEDLEY runs in ~1.5 us/symbol instead of running an IFFT on every symbol.
+    if (cfg_.medley_cache && narrow_profile()) {
+        const size_t n_fft = cfg_.is_atu_c ? kDsFftN : kUsFftN;
+        if (cfg_.medley_capacity >= 511u * n_fft) {
+            const bool saved_cp = tx_cp_;
+            tx_cp_ = false;
+            const size_t tf = tx_first_tone(), tl = tx_last_tone();
+            ComplexF mt[kDsNumTones];
+            for (uint32_t m = 0; m < 511u; ++m) {
+                if (cfg_.is_atu_c) {
+                    std::memset(mt, 0, sizeof(mt));
+                    g992_ds_medley_symbol(mt, m, true, tf, tl);
+                } else {
+                    std::memset(mt, 0, sizeof(mt));
+                    g992_us_medley_symbol(mt, m, true, tf, tl);
+                }
+                synthesize_dmt_tx(mt, cfg_.medley_cache + static_cast<size_t>(m) * n_fft);
+            }
+            tx_cp_ = saved_cp;
+        }
+    }
         build_rate_options();
         init_rx_frontend();
         tx_cp_ = false;
@@ -2678,12 +2861,27 @@ size_t G992Modem::step_g994_block(const int16_t* rx_samples, size_t rx_count,
         msg_stage_ = 0;
         msg_symbol_index_ = 0;
         msg_error_ = false;
+    init_crc_pass_ = 0;
+    init_crc_fail_ = 0;
+    diag_corr_ = 0.0f;
+    diag_preamble_ok_ = 0;
         update_overall_state();
     }
     return written;
 }
 
-size_t G992Modem::step_dmt_symbol(const int16_t* rx_samples, size_t rx_count,
+void SPLDSL_RAM_FUNC(G992Modem::set_echo_reference)(const int16_t* tx_414, size_t count) {
+    if (!tx_414 || count == 0) {
+        external_echo_ref_ = false;
+        return;
+    }
+    const size_t n = std::min(count, static_cast<size_t>(kRx414SymLen));
+    std::memcpy(last_tx_414_, tx_414, n * sizeof(int16_t));
+    last_tx_414_len_ = n;
+    external_echo_ref_ = true;
+}
+
+size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, size_t rx_count,
                                   int16_t* out_tx_q15, size_t max_tx) {
     if (!out_tx_q15) return 0;
     if (state_ == InitState::Offline || state_ == InitState::G994_Handshake) {
@@ -2694,16 +2892,96 @@ size_t G992Modem::step_dmt_symbol(const int16_t* rx_samples, size_t rx_count,
     }
     ++rx_syms_;
     ComplexF rx_tones[kDsNumTones] = {};
+    uint64_t p0 = prof_now_us_ ? prof_now_us_() : 0;
     analyze_rx(rx_samples, rx_count, rx_tones);
+    uint64_t p1 = prof_now_us_ ? prof_now_us_() : 0;
     if (cfg_.is_atu_c) process_atu_c_rx(rx_tones);
     else process_atu_r_rx(rx_tones);
+    uint64_t p2 = prof_now_us_ ? prof_now_us_() : 0;
 
+    const InitState prev_tx_state = tx_state_;
+    const uint32_t prev_medley_idx = cfg_.is_atu_c ? tx_syms_ : r_phase_syms_;
+    tx_sync_sign_ = 0;
     ComplexF tx_tones[kDsNumTones] = {};
     if (cfg_.is_atu_c) step_atu_c_tx(tx_tones);
     else step_atu_r_tx(tx_tones);
+    uint64_t p3 = prof_now_us_ ? prof_now_us_() : 0;
     const size_t out_len = tx_symbol_samples();
     if (max_tx < out_len) return 0;
-    synthesize_dmt_tx(tx_tones, out_tx_q15);
+    const size_t n_fft = cfg_.is_atu_c ? kDsFftN : kUsFftN;
+    const size_t n_cp = cfg_.is_atu_c ? kDsCp : kUsCp;
+    const bool use_tx_cache = !cfg_.echo_cancel_enabled || external_echo_ref_;
+    if (use_tx_cache && tx_state_ == InitState::Quiet2) {
+        std::memset(out_tx_q15, 0, out_len * sizeof(int16_t));
+    } else if (use_tx_cache && tx_sync_sign_ != 0 && narrow_profile()) {
+        const size_t c_idx = tx_cp_ ? 1u : 0u;
+        if (!reverb_cache_valid_[c_idx] && out_len <= kDsSymLen) {
+            ComplexF ref_t[kDsNumTones] = {};
+            if (cfg_.is_atu_c) g992_ds_sync_symbol(ref_t, false, true, tx_first_tone(), tx_last_tone());
+            else g992_us_sync_symbol(ref_t, false, true, tx_first_tone(), tx_last_tone());
+            synthesize_dmt_tx(ref_t, reverb_cache_[c_idx]);
+            reverb_cache_valid_[c_idx] = true;
+        }
+        if (reverb_cache_valid_[c_idx]) {
+            const int16_t* src = reverb_cache_[c_idx];
+            if (tx_sync_sign_ > 0) {
+                std::memcpy(out_tx_q15, src, out_len * sizeof(int16_t));
+            } else {
+                for (size_t i = 0; i < out_len; ++i) out_tx_q15[i] = static_cast<int16_t>(-src[i]);
+            }
+        } else {
+            synthesize_dmt_tx(tx_tones, out_tx_q15);
+        }
+    } else if (use_tx_cache && tx_state_ == InitState::Medley &&
+        prev_tx_state == InitState::Medley && cfg_.medley_cache &&
+        cfg_.medley_capacity >= 511u * n_fft && narrow_profile()) {
+        const int16_t* body = cfg_.medley_cache + static_cast<size_t>(prev_medley_idx % 511u) * n_fft;
+        if (tx_cp_) {
+            std::memcpy(out_tx_q15, body + (n_fft - n_cp), n_cp * sizeof(int16_t));
+            std::memcpy(out_tx_q15 + n_cp, body, n_fft * sizeof(int16_t));
+        } else {
+            std::memcpy(out_tx_q15, body, n_fft * sizeof(int16_t));
+        }
+    } else {
+        uint8_t cache_kind = 0;
+        if (use_tx_cache && tx_state_ == prev_tx_state) {
+            switch (tx_state_) {
+                case InitState::Pilot1:
+                case InitState::Pilot2:
+                case InitState::Pilot3:  cache_kind = 1; break;
+                case InitState::Reverb1:
+                case InitState::Reverb2:
+                case InitState::Reverb3:
+                case InitState::Reverb4:
+                case InitState::Reverb5:
+                case InitState::Reverb6: cache_kind = 2; break;
+                case InitState::Ect:     cache_kind = 3; break;
+                default: break;
+            }
+        }
+        if (cache_kind != 0 && cache_kind == tx_cache_kind_ && tx_cp_ == tx_cache_cp_) {
+            if (cache_kind == 3 && g992_ds_prbs_bit(rx_syms_)) {
+                for (size_t i = 0; i < out_len; ++i)
+                    out_tx_q15[i] = static_cast<int16_t>(-tx_cache_[i]);
+            } else {
+                std::memcpy(out_tx_q15, tx_cache_, out_len * sizeof(int16_t));
+            }
+        } else {
+            synthesize_dmt_tx(tx_tones, out_tx_q15);
+            if (cache_kind != 0 && out_len <= kDsSymLen) {
+                std::memcpy(tx_cache_, out_tx_q15, out_len * sizeof(int16_t));
+                tx_cache_kind_ = cache_kind;
+                tx_cache_cp_ = tx_cp_;
+            }
+        }
+    }
+    uint64_t p4 = prof_now_us_ ? prof_now_us_() : 0;
+    if (prof_now_us_) {
+        prof_us_[0] = static_cast<uint32_t>(p1 - p0);
+        prof_us_[1] = static_cast<uint32_t>(p2 - p1);
+        prof_us_[2] = static_cast<uint32_t>(p3 - p2);
+        prof_us_[3] = static_cast<uint32_t>(p4 - p3);
+    }
 
     if (state_ != InitState::Showtime && tx_syms_ > 400000u && rx_syms_ > 400000u)
         retrain();
@@ -2718,7 +2996,7 @@ size_t G992Modem::step_dmt_symbol(const int16_t* rx_samples, size_t rx_count,
     return out_len;
 }
 
-void G992Modem::handle_rx_atm_cell(const uint8_t cell[kAtmCellBytes]) {
+void SPLDSL_RAM_FUNC(G992Modem::handle_rx_atm_cell)(const uint8_t cell[kAtmCellBytes]) {
     if (atm_is_idle_cell(cell)) return;
 
     uint8_t vpi = 0, pti = 0;
@@ -3043,7 +3321,7 @@ void G992Modem::tick(uint64_t now_us) {
 }
 
 
-G992Telemetry G992Modem::telemetry() const {
+G992Telemetry SPLDSL_RAM_FUNC(G992Modem::telemetry)() const {
     G992Telemetry t{};
     t.init_state = state_;
     t.g994_state = g994_session_.state();
@@ -3106,7 +3384,7 @@ float G992Modem::clock_drift_ppm() const {
     return std::fabs(ppm) <= 500.0f ? ppm : 0.0f;
 }
 
-StatsSnapshot G992Modem::to_stats_snapshot() const {
+StatsSnapshot SPLDSL_RAM_FUNC(G992Modem::to_stats_snapshot)() const {
     G992Telemetry t = telemetry();
     StatsSnapshot s{};
     s.link_state = t.link_state;

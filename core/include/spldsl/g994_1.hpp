@@ -167,6 +167,11 @@ public:
     // Correlate one block and deliver one differential decision per eight blocks.
     bool process_block(const int16_t* samples, size_t count, BaudResult& result);
 
+    uint32_t last_power() const { return last_power_; }
+    int32_t last_dot() const { return last_dot_; }
+    uint32_t last_carrier_power(size_t c) const { return c < 3 ? last_carrier_power_[c] : 0; }
+    uint8_t active_phase() const { return static_cast<uint8_t>(active_phase_); }
+
 private:
     int16_t cos_q15_[3][kRxBlock] = {};
     int16_t sin_q15_[3][kRxBlock] = {};
@@ -176,6 +181,10 @@ private:
     int32_t dot_[kBlocksPerSymbol] = {};
     int32_t power_[kBlocksPerSymbol] = {};
     int32_t score_[kBlocksPerSymbol] = {};
+    int32_t carrier_power_[kBlocksPerSymbol][3] = {};
+    uint32_t last_power_ = 0;
+    int32_t last_dot_ = 0;
+    uint32_t last_carrier_power_[3] = {};
     size_t phase_ = 0;
     size_t active_phase_ = 0;
 };

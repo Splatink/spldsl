@@ -139,6 +139,7 @@ SpscPacketRing<8, 256> g_c1_to_c0_rx;
 StatsMailbox g_c1_to_c0_stats;
 volatile uint8_t g_live_link_state = 0; // LinkState::Idle
 volatile uint32_t g_fail_stages[7] = {};
+volatile uint32_t g_g994_pwr[4] = {};
 volatile uint32_t g_adc_overs = 0;
 volatile uint32_t g_tx_stalls = 0;
 volatile uint32_t g_tx_dur_us = 0;
@@ -213,6 +214,7 @@ void core1_entry() {
 
     static spldsl::g992::G992Modem modem;
     modem.init(gcfg, core1_host_rx_cb, nullptr);
+    modem.set_profile_clock([]() -> uint64_t { return g_clock_hal.now_us(); });
 
     bool hal_active = false;
     bool hal_in_g994 = true;
@@ -255,12 +257,15 @@ void core1_entry() {
                 std::memset(tx_q15, 0, next_tx_len * sizeof(int16_t));
             }
 
+            int16_t echo_ref_q15[128];
             uint64_t t0 = g_clock_hal.now_us();
-            size_t n_rx = g_fdd_hal.exchange_block(tx_q15, next_tx_len, rx_q15, sizeof(rx_q15) / sizeof(rx_q15[0]));
+            size_t n_rx = g_fdd_hal.exchange_block(tx_q15, next_tx_len, rx_q15, sizeof(rx_q15) / sizeof(rx_q15[0]),
+                                                   want_g994 ? nullptr : echo_ref_q15);
             uint64_t t1 = g_clock_hal.now_us();
             if (want_g994) {
                 next_tx_len = modem.step_g994_block(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
             } else {
+                modem.set_echo_reference(echo_ref_q15, n_rx);
                 next_tx_len = modem.step_dmt_symbol(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
                 g_fdd_hal.set_block_sizes(modem.tx_symbol_samples(), modem.rx_symbol_samples());
             }
@@ -280,19 +285,30 @@ void core1_entry() {
             auto snap = modem.to_stats_snapshot();
             g_c1_to_c0_stats.publish(snap);
             g_live_link_state = static_cast<uint8_t>(snap.link_state);
-            auto tel = modem.telemetry();
-            g_fail_stages[1] = static_cast<uint32_t>(tel.init_state);
-            g_fail_stages[2] = static_cast<uint32_t>(tel.g994_state);
+            g_fail_stages[1] = static_cast<uint32_t>(modem.state());
+            g_fail_stages[2] = static_cast<uint32_t>(modem.g994_session().state());
             if (modem.in_g994_phase()) {
                 g_fail_stages[3] = modem.g994_session().rx_flag_count();
                 g_fail_stages[4] = modem.g994_session().rx_galf_count();
                 g_fail_stages[5] = modem.g994_session().rx_valid_frames();
                 g_fail_stages[6] = modem.g994_session().rx_crc_errors();
+                g_g994_pwr[0] = modem.g994_demod().last_power();
+                g_g994_pwr[1] = modem.g994_demod().last_carrier_power(0);
+                g_g994_pwr[2] = modem.g994_demod().last_carrier_power(1);
+                g_g994_pwr[3] = modem.g994_demod().last_carrier_power(2);
             } else {
-                g_fail_stages[3] = tel.atm_rx_cells;
-                g_fail_stages[4] = tel.atm_hec_errors;
-                g_fail_stages[5] = tel.rs_corrected_bytes;
-                g_fail_stages[6] = tel.rs_uncorrectable;
+                auto packw = [](int32_t a, int32_t b) -> uint32_t {
+                    return (static_cast<uint32_t>(static_cast<uint16_t>(a)) << 16) |
+                           static_cast<uint32_t>(static_cast<uint16_t>(b));
+                };
+                g_fail_stages[3] = packw(modem.tdec().weight_q15(0), modem.tdec().weight_q15(1));
+                g_fail_stages[4] = packw(modem.tdec().weight_q15(2), modem.tdec().weight_q15(3));
+                g_fail_stages[5] = packw(modem.tdec().weight_q15(4), modem.tdec().weight_q15(5));
+                g_fail_stages[6] = packw(modem.tdec().weight_q15(6), modem.tdec().weight_q15(7));
+                g_g994_pwr[0] = (modem.diag_rms_pre() << 16) | (modem.diag_rms_post() & 0xFFFFu);
+                g_g994_pwr[1] = modem.diag_cp_offset;
+                g_g994_pwr[2] = modem.diag_preamble_ok(); // corr42 * 1000
+                g_g994_pwr[3] = (static_cast<uint32_t>(modem.init_crc_pass()) << 8) | modem.init_crc_fail();
             }
             g_adc_overs = g_fdd_hal.adc_over_count();
             g_tx_stalls = g_fdd_hal.tx_stall_count();
@@ -357,6 +373,7 @@ void hardware_reboot_cb(void* /*user*/) {
 spldsl::PhyCounters snapshot_phy_counters() {
     spldsl::PhyCounters phy;
     for (size_t i = 1; i < 7; ++i) phy.fail_stages[i] = g_fail_stages[i];
+    for (size_t i = 0; i < 4; ++i) phy.g994_pwr[i] = g_g994_pwr[i];
     phy.adc_overs = g_adc_overs;
     phy.tx_stalls = g_tx_stalls;
     phy.tx_dur_us = g_tx_dur_us;

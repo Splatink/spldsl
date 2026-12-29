@@ -1352,11 +1352,17 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                           static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
                           static_cast<unsigned long>(phy_.fail_stages[4] - counter_base_phy_.fail_stages[4]));
             } else {
-                write_fmt("  G.994.1 RX     : flags=%lu galf=%lu valid=%lu crc_err=%lu\r\n",
+                write_fmt("  G.994.1 RX     : state=%lu init=%lu flags=%lu galf=%lu valid=%lu crc_err=%lu pwr=%lu (c=%lu,%lu,%lu)\r\n",
+                          static_cast<unsigned long>(phy_.fail_stages[2]),
+                          static_cast<unsigned long>(phy_.fail_stages[1]),
                           static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
                           static_cast<unsigned long>(phy_.fail_stages[4] - counter_base_phy_.fail_stages[4]),
                           static_cast<unsigned long>(phy_.fail_stages[5] - counter_base_phy_.fail_stages[5]),
-                          static_cast<unsigned long>(phy_.fail_stages[6] - counter_base_phy_.fail_stages[6]));
+                          static_cast<unsigned long>(phy_.fail_stages[6] - counter_base_phy_.fail_stages[6]),
+                          static_cast<unsigned long>(phy_.g994_pwr[0]),
+                          static_cast<unsigned long>(phy_.g994_pwr[1]),
+                          static_cast<unsigned long>(phy_.g994_pwr[2]),
+                          static_cast<unsigned long>(phy_.g994_pwr[3]));
             }
             return;
         }
