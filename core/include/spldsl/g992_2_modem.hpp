@@ -300,6 +300,7 @@ private:
     ComplexF reverb_rx_[kDsNumTones] = {};
     ComplexF showtime_sync_rx_[kDsNumTones] = {};
     int16_t sync_ref_414_[kRx414FftN] = {};
+    int16_t sync_ref_414_q_[kRx414FftN] = {};
     int16_t last_tx_276k_[kUsSymLen] = {};
     int16_t last_tx_full_[kDsSymLen] = {};
     int16_t last_tx_414_[kRx414SymLen] = {};

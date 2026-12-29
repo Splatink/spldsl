@@ -190,21 +190,25 @@ void G992Modem::build_reverb_patterns() {
             float angle = kTwoPi * static_cast<float>(k) / static_cast<float>(kRx414FftN);
             sample_phase_[k] = {std::cos(angle), std::sin(angle)};
         }
-        // Time-domain reference for the repeated sync/REVERB pattern at 414 kHz.
+        // Time-domain I/Q analytic reference for the repeated sync/REVERB pattern at 414 kHz
+        // so CP acquisition is phase-invariant even at 160-203 kHz where fractional delay shifts phase.
         const size_t rf = rx_first_tone(), rl = rx_last_tone();
         for (size_t n = 0; n < kRx414FftN; ++n) {
-            double acc = 0.0;
+            double acc_i = 0.0, acc_q = 0.0;
             for (size_t k = rf; k <= rl; ++k) {
                 if (k == rx_pilot_tone()) continue;
                 ComplexF e = reverb_rx_[k];
                 double ang = 6.283185307179586 * static_cast<double>(k * n) / kRx414FftN;
-                acc += 2.0 * (static_cast<double>(e.re) * std::cos(ang) -
-                              static_cast<double>(e.im) * std::sin(ang));
+                double cs = std::cos(ang), sn = std::sin(ang);
+                acc_i += 2.0 * (static_cast<double>(e.re) * cs - static_cast<double>(e.im) * sn);
+                acc_q += 2.0 * (static_cast<double>(e.re) * sn + static_cast<double>(e.im) * cs);
             }
-            long v = std::lround(acc * 256.0);
-            if (v > 32767) v = 32767;
-            else if (v < -32767) v = -32767;
-            sync_ref_414_[n] = static_cast<int16_t>(v);
+            long vi = std::lround(acc_i * 256.0);
+            long vq = std::lround(acc_q * 256.0);
+            if (vi > 32767) vi = 32767; else if (vi < -32767) vi = -32767;
+            if (vq > 32767) vq = 32767; else if (vq < -32767) vq = -32767;
+            sync_ref_414_[n] = static_cast<int16_t>(vi);
+            sync_ref_414_q_[n] = static_cast<int16_t>(vq);
         }
     }
 }
@@ -686,31 +690,41 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
             };
             if (!cp_locked_) {
                 // Wait 2 symbols for the 4-symbol raw_hist_ window to fill with CP-framed
-                // symbols, then run full 96-sample correlation across 102 lags over 7 symbols
-                // (16 lags/symbol). Finishes at symbol 9 (well inside the 32-symbol 0x55
-                // preamble) and avoids stride-2 aliasing of the 160-203 kHz downstream band.
+                // symbols, then run full 96-sample phase-invariant I/Q correlation across
+                // 102 lags over 13 symbols (8 lags/symbol). Finishes at symbol 15 (leaving
+                // 17 symbols of the 32-symbol 0x55 preamble for FEQ training).
                 if (cp_acquire_syms_ < 2u) {
                     ++cp_acquire_syms_;
                     rx_sym_offset_ = 0;
                 } else {
                     const size_t step = cp_acquire_syms_ - 2u;
-                    const size_t r_start = (step & 0x0Fu) * 16u;
-                    for (size_t k = 0; k < 16u; ++k) {
+                    const size_t r_start = step * 8u;
+                    for (size_t k = 0; k < 8u; ++k) {
                         const size_t r = r_start + k;
                         if (r >= sym_len) break;
                         const size_t st = sym_len + r + kRx414Cp;
-                        int32_t dot = 0;
-                        for (size_t n = 0; n < kRx414FftN; ++n)
-                            dot += (static_cast<int32_t>(raw_hist_[st + n]) >> 4) *
-                                   (static_cast<int32_t>(sync_ref_414_[n]) >> 4);
-                        cp_corr_acc_[r] = static_cast<int64_t>(dot) * static_cast<int64_t>(dot);
+                        int32_t di = 0, dq = 0;
+                        for (size_t n = 0; n < kRx414FftN; ++n) {
+                            const int32_t x = static_cast<int32_t>(raw_hist_[st + n]) >> 4;
+                            di += x * (static_cast<int32_t>(sync_ref_414_[n]) >> 4);
+                            dq += x * (static_cast<int32_t>(sync_ref_414_q_[n]) >> 4);
+                        }
+                        cp_corr_acc_[r] = static_cast<int64_t>(di) * static_cast<int64_t>(di) +
+                                          static_cast<int64_t>(dq) * static_cast<int64_t>(dq);
                     }
                     ++cp_acquire_syms_;
-                    if ((step + 1u) * 16u >= sym_len) {
+                    if ((step + 1u) * 8u >= sym_len) {
+                        // Maximize a 5-lag boxcar sum across the 6-sample CP plateau so
+                        // best_r lands dead-center in the cyclic prefix with ±3 samples margin.
                         size_t best_r = 0;
-                        int64_t best = cp_corr_acc_[0];
-                        for (size_t r = 1; r < sym_len; ++r) {
-                            if (cp_corr_acc_[r] > best) { best = cp_corr_acc_[r]; best_r = r; }
+                        int64_t best = -1;
+                        for (size_t r = 0; r < sym_len; ++r) {
+                            int64_t s = 0;
+                            for (int d = -2; d <= 2; ++d) {
+                                size_t idx = (r + sym_len + static_cast<size_t>(d)) % sym_len;
+                                s += cp_corr_acc_[idx];
+                            }
+                            if (s > best) { best = s; best_r = r; }
                         }
                         rx_sym_offset_ = best_r;
                         diag_cp_offset = static_cast<uint32_t>(best_r);
@@ -753,7 +767,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                     }
                 }
             }
-            const bool in_data_phase = (rx_state_ == InitState::Medley) && ((rx_syms_ & 7u) == 0);
+            const bool in_data_phase = false && (rx_state_ == InitState::Medley) && ((rx_syms_ & 7u) == 0);
             if (cp_locked_ && in_data_phase) {
                 const size_t r0 = rx_sym_offset_;
                 size_t rp = (r0 + 1) % sym_len;
@@ -1600,13 +1614,28 @@ void SPLDSL_RAM_FUNC(G992Modem::process_atu_c_rx)(const ComplexF* rx_tones) {
     switch (c_phase_) {
         case CPhase::None:
         case CPhase::WaitReverb1:
-            if (energy > kEnergyOn) {
-                c_reverb1_seen_ = true;
-                c_sync_timer_ = 0;
-                c_phase_ = CPhase::Reverb1;
-                rx_state_ = InitState::Reverb1;
-                rx_syms_ = 0;
-                train_reverb(rx_tones, 1.0f);
+            // Only accept R-REVERB1 once ATU-C is actually transmitting C-PILOT1 and
+            // we see 16 consecutive coherent symbols (rejects G.994.1 tail / ADC noise).
+            if (tx_state_ == InitState::Pilot1 && energy > kEnergyOn) {
+                if (c_state_syms_ == 0) {
+                    train_reverb(rx_tones, 1.0f);
+                    c_state_syms_ = 1;
+                } else if (sync_correlation(rx_tones, true) > 0.65f) {
+                    train_reverb(rx_tones, 0.25f);
+                    if (++c_state_syms_ >= 16u) {
+                        c_reverb1_seen_ = true;
+                        c_sync_timer_ = 16; // Compensate for 16-symbol WaitReverb1 detection latency
+                        c_state_syms_ = 0;
+                        c_phase_ = CPhase::Reverb1;
+                        rx_state_ = InitState::Reverb1;
+                        rx_syms_ = 0;
+                    }
+                } else {
+                    train_reverb(rx_tones, 1.0f);
+                    c_state_syms_ = 1;
+                }
+            } else {
+                c_state_syms_ = 0;
             }
             break;
 
@@ -2184,12 +2213,20 @@ void SPLDSL_RAM_FUNC(G992Modem::process_atu_r_rx)(const ComplexF* rx_tones) {
                 pilot_mag2 = rx_tones[kDsPilotTone].re * rx_tones[kDsPilotTone].re +
                              rx_tones[kDsPilotTone].im * rx_tones[kDsPilotTone].im;
             }
-            if (pilot_mag2 > 5.0e6f) {
-                r_pilot1_seen_ = true;
-                r_phase_ = RPhase::Quiet2;
-                r_phase_syms_ = 0;
-                r_rx_phase_ = RPhase::Quiet2;
-                rx_state_ = InitState::Quiet2;
+            // Require a sustained C-PILOT1 tone (16 consecutive symbols above floor)
+            // so G.994.1 tail / ADC noise cannot false-trigger R-REVERB1 while ATU-C
+            // is still finishing G.994.1.
+            if (pilot_mag2 > 5.0e7f) {
+                if (++r_rx_syms_ >= 16u) {
+                    r_pilot1_seen_ = true;
+                    r_phase_ = RPhase::Quiet2;
+                    r_phase_syms_ = 0;
+                    r_rx_phase_ = RPhase::Quiet2;
+                    r_rx_syms_ = 0;
+                    rx_state_ = InitState::Quiet2;
+                }
+            } else {
+                r_rx_syms_ = 0;
             }
             break;
         }
@@ -2208,13 +2245,21 @@ void SPLDSL_RAM_FUNC(G992Modem::process_atu_r_rx)(const ComplexF* rx_tones) {
         case RPhase::Ect:
             if (r_phase_ == RPhase::Quiet3 && r_phase_syms_ == 1500) diag_corr_ = corr;
             if (energy > kEnergyOn) train_reverb(rx_tones, 0.125f);
-            if (r_phase_ == RPhase::Reverb2) r_rx_phase_ = RPhase::Reverb2;
+            if (r_phase_ == RPhase::Reverb2) { r_rx_phase_ = RPhase::Reverb2; r_rx_syms_ = 0; }
             else if (r_phase_ == RPhase::Reverb3) r_rx_phase_ = RPhase::Reverb3;
             break;
 
         case RPhase::Reverb2:
-            // C-SEGUE1 coincides with the end of R-REVERB2 / R-SEGUE1, before R-REVERB3 starts.
-            if (energy > kEnergyOn && corr < -0.45f) {
+            // C-REVERB3 starts after the 512-symbol C-PILOT3 silence gap during which
+            // 160-203 kHz carrier phase can rotate ~180 deg from crystal ppm offset.
+            // Re-lock FEQ on 64 symbols of actual C-REVERB3 energy before arming C-SEGUE1
+            // detection so stale FEQ cannot false-trigger Segue1 on the start of C-REVERB3.
+            if (r_rx_syms_ < 64u) {
+                if (energy > kEnergyOn) {
+                    train_reverb(rx_tones, r_rx_syms_ < 8u ? 0.5f : 0.25f);
+                    ++r_rx_syms_;
+                }
+            } else if (energy > kEnergyOn && corr < -0.45f) {
                 r_rx_phase_ = RPhase::Segue1;
                 r_rx_syms_ = 1;
             } else if (energy > kEnergyOn) {
@@ -2241,6 +2286,11 @@ void SPLDSL_RAM_FUNC(G992Modem::process_atu_r_rx)(const ComplexF* rx_tones) {
             break;
 
         case RPhase::Segue1:
+            if (r_rx_syms_ < 4u && !(energy > kEnergyOn && corr < -0.35f)) {
+                r_rx_phase_ = (r_phase_ == RPhase::Reverb3) ? RPhase::Reverb3 : RPhase::Reverb2;
+                r_rx_syms_ = 64u;
+                break;
+            }
             if (++r_rx_syms_ >= 10) {
                 rx_cp_ = true;
                 rx_sym_offset_ = 6;
