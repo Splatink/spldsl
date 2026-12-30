@@ -11,11 +11,26 @@ namespace spldsl {
 
 struct PhyCounters {
     uint32_t fail_stages[7] = {};
+    uint32_t g994_pwr[4] = {}; // [0]=total power, [1..3]=per-carrier power
     uint32_t adc_overs = 0;
     uint32_t tx_stalls = 0;
     uint32_t tx_dur_us = 0;
     uint32_t demod_us = 0;
+    // Worst-case per-symbol processing time observed on Core 1 (G.992.2 DMT symbol budget
+    // is 246.377 us) and the number of RX ring resyncs caused by missing that budget.
+    uint32_t demod_max_us = 0;
+    uint32_t rx_slips = 0;
     ModemConfig live_cfg = {};
+
+    // Receive band behind StatsSnapshot::snr_per_tone / bits_per_tone, which are packed
+    // into slots 0..rx_num_tones-1 so that slot i is G.992.2 tone (rx_first_tone + i).
+    // Tone spacing is rx_sample_rate_hz / rx_fft_n. Firmware-internal only: this struct
+    // is never serialized, so the telemetry wire format is unchanged.
+    uint32_t rx_sample_rate_hz = 0;
+    uint32_t rx_fft_n = 0;
+    uint16_t rx_first_tone = 0;
+    uint16_t rx_num_tones = 0;
+    uint16_t rx_pilot_tone = 0;
 };
 
 struct SpeedTestSample {
@@ -292,13 +307,15 @@ private:
     size_t cli_hist_head_ = 0;
     int cli_hist_pos_ = -1;
 
-    // Active blocking Cisco-style `ping` state
+    // Active blocking Cisco-style `ping` state. Probes use the transceiver's dedicated
+    // G.992.2 ATM echo path (BleMsgType::Ping / PingReq / PingReply), so they never appear
+    // as chat messages on the peer and never consume ARQ message sequence numbers.
     bool ping_active_ = false;
     bool ping_waiting_ack_ = false;
     uint8_t ping_total_ = 0;
     uint8_t ping_sent_ = 0;
     uint8_t ping_ok_ = 0;
-    uint16_t ping_seq_ = 0;
+    uint8_t ping_id_ = 0;
     uint64_t ping_sent_us_ = 0;
     uint64_t ping_next_send_us_ = 0;
     uint32_t ping_rtt_min_ms_ = 0;

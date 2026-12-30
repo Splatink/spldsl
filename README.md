@@ -1,5 +1,74 @@
 # SPLDSL (Splat-DSL) Copper Wireline Modem
 
+The goal is [ITU-T G.992.2 Annex A](https://www.itu.int/ITU-T/recommendations/rec.aspx?lang=en&rec=4719) full-duplex DMT over twisted-pair copper on two Pico 2 W (RP2350) boards, while keeping the G.994.1 (A43) handshake and G.992.2 initialization/Showtime path standards-compliant enough for a commercial ADSL router (such as a TP-Link TD-W8961N) to sync to the Master (ATU-C), alongside SPLDSL's custom TDD-DMT and CSS operating modes.
+
+**Live Pico-to-Pico Showtime verified.** Both RP2350 boards sync reliably into full-duplex ITU-T G.992.2 Showtime with ATM cell delineation, bidirectional `test dsl ping`, ARQ text messaging, and 12 s full-duplex wire bandwidth tests (`~27.8 kbps` downstream / `~55.6 kbps` upstream goodput, zero TX DMA stalls, zero RX ring slips) using a two-stage **330 Ω / 470 pF** passive RC low-pass filter on `GPIO20/21` with `GPIO26 (ADC0)` tapped at **`Line+`** (and `GPIO27` at `Line-`). Commercial router interoperability remains to be bench-verified against physical router hardware.
+
+## Signal path
+
+- **Analog front end (both boards)**: `GPIO20 (TX+) → 330 Ω → X+ (470 pF to GND) → 330 Ω → Line+ (470 pF to GND, GPIO26 / ADC0 tapped here)` and symmetrically `GPIO21 (TX-) → 330 Ω → X- (470 pF to GND) → 330 Ω → Line- (470 pF to GND)`. Tapping `ADC0` at `Line+` (after both RC poles) suppresses the 35.328 MHz PDM carrier and delivers ~21 dB upstream SNR (Master) and ~13 dB downstream SNR (Slave) over twisted-pair copper.
+- The [G.994.1 A43 handshake](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.994.1-199907-S%21%21PDF-E&lang=e&type=items) uses differential phase modulation at 539.0625 symbols/s. Upstream carriers are 9, 17 and 25. Downstream carriers are 40, 56 and 64. Each symbol spans eight DMA blocks. The ADC target of 444.1875 kHz places the three downstream signals in distinct bins after sampling.
+- During DMT, both ADCs target 414 kHz. Each block contains 96 samples plus a six-sample cyclic prefix. The receiver cancels local TX echo with an 8-tap time-domain NLMS filter driven by a crystal-locked hardware TX reference, locates the repeated REVERB waveform, and tracks crystal clock drift through MEDLEY and Showtime.
+- Both Picos run at an exact **138.000 MHz** system clock (0 ppm relative to 1.104 MHz) and 48 MHz USB/ADC clock. The central unit synthesizes 272 samples per DMT symbol at 1.104 MHz; the remote synthesizes 68 samples at 276 kHz. PIO1 emits complementary 1-bit sigma-delta PDM at **35.328 MHz** (`138 MHz / 3.90625`) from endless hardware-wrapped DMA rings.
+- When the G.994.1 non-standard capability field identifies another SPLDSL Pico, the 414 kHz narrow-band profile limits upstream tones to 7–17 and downstream tones to 37–47 (strictly gated on SPLDSL peer detection so a standards-compliant router gets full-band G.992.2 Annex A). The full-rate remote receiver model remains covered in native tests.
+- At initialization the Pico pair precomputes periodic MEDLEY waveforms (511 symbols on ATU-C, 63 symbols on ATU-R) and pre-initializes all FFT/IFFT/QAM SRAM lookup tables at boot. Both retain a dedicated 24 KiB Core 1 stack.
+- A zero-byte allocation in either direction forces retraining. The USB link state requires ATM synchronization. After 60 consecutive superframes without ATM synchronization the receiver restarts the handshake.
+
+## Verification
+
+Run the native suite below. `test_g992_2` checks A43 timing, FFT output, ATM synchronization, exact bidirectional payloads and acknowledgements. The 414 kHz cases include 75% local echo, added noise, delayed arrivals and a 30 ppm relative clock offset. It also regression-tests the host-facing services end to end over a simulated full-duplex wire: 64-byte CLI messages fragmented across two ATM cells, ARQ retransmission of a message in flight across a retrain, bounded retries with a `TextFail` report when the peer's ACK path is saturated, duplicate/out-of-order cell deduplication, the full-duplex bandwidth test (both consoles report `Complete` with nonzero bytes in both directions, and `stop` propagates to the peer), and automatic retrain on line-profile changes. `test_serial_console` covers the CLI surface: ping over the dedicated echo path, `TextFail` handling, the 64-byte send limit, the retrain notice on profile changes and the relabeled counters. These are simulated channels. On the bench, check both consoles for nonzero reciprocal rates and verify bidirectional probes and received messages before claiming a live link.
+
+```bash
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+## Configuration and diagnostics on this branch
+
+The CLI keeps the Cisco-like surface but only offers what the G.992.2 transceiver actually applies, because accepting a command and discarding it would report success for a no-op. Under `interface dsl 0` these are the accepted settings:
+
+- `shutdown` / `no shutdown` — takes the transceiver Offline (TX High-Z) and back to the G.994.1 handshake.
+- `dsl target-snr-margin <0-12>` — target margin used by per-tone bit loading. G.992.2 only applies the margin and bits-per-tone cap during initialization (MSG1 / RATES / B&G), so a change triggers an automatic retrain; the console announces it (`%DSL-5-PROFILE`) and the line returns to Showtime on its own.
+- `dsl max-modulation <qpsk|16qam|64qam>` — per-tone bits cap. G.992.2 loads a minimum of 2 bits/tone, so `bpsk` is not offered. Same automatic-retrain behavior as the margin.
+- `dsl stats-interval <100-2000>` — telemetry publish interval; applied without a retrain.
+
+The legacy TDD-DMT commands `dsl phy`, `dsl role`, `dsl sra`, `dsl tone`, `dsl tone-range` and `dsl tdd-timeout` are not in the grammar and are rejected with the `^` marker. The transceiver is full-duplex with a training-negotiated band, the node role is fixed per board by `SPLDSL_NODE_ROLE`, and there is no rate adaptation or tone masking. `show running-config` therefore prints only the settings above, so pasting the configuration body back under `configure terminal` is accepted.
+
+The target margin and modulation cap are **per board**. MSG1 advertises both, but the receiver does not apply the remote value, so set them on each board when you want a symmetric profile. A configuration saved by the older TDD-DMT firmware is normalized on load: PHY, SRA, tone mask and TDD slot are reset, and a stored BPSK cap is raised to the G.992.2 minimum.
+
+Diagnostics report the negotiated G.992.2 band rather than the legacy 250 kHz plan:
+
+- `show dsl tones [brief]` and `show dsl spectrum [brief]` label the active receive band by its real tone numbers and frequencies (4312.5 Hz spacing), mark the band pilot, and print the negotiated payload rate. Before training completes they say the band is not negotiated yet.
+- `show dsl scope` plots the echo-cancelled RX capture as a normalized waveform with relative full-scale rows; the firmware does not calibrate it to volts, so no voltage axis is claimed.
+- `test tones` reports the same band plus per-tone SNR extremes.
+- `test line` and `show interfaces` report link state, SNR, estimated attenuation and length, the MEDLEY clock-drift estimate, RX error rate and the DMA/ADC counters. `clock drift` reads `not yet estimated` until MEDLEY produces one.
+- `show interfaces dsl 0 counters` reports superframe counts, CRC/RS/HEC errors, RS-corrected bytes, ADC overruns, TX DMA stalls, RX ring slips, the last and worst-case per-symbol processing time against the 246 µs DMT symbol budget, and the ATM/G.994.1 diagnostic slots for the current phase. `test line` additionally checks RX ring slips and the worst-case symbol time.
+- Signal peak-to-peak, DC bias, edge rise time, preamble noise and the quiet floor are **not measured** by this firmware and are listed as not measured instead of being printed as readings.
+
+## User-plane services on the private ATM PVC
+
+CLI text, echo probes and the bandwidth test ride the user-plane ATM PVC (VPI=0, VCI=35) inside the 48-byte cell payloads:
+
+- **`send <text>` (1–64 bytes)** — messages up to 64 bytes are fragmented across two ATM text cells (42 payload bytes per cell) and reassembled on the peer; longer input is rejected by the CLI grammar. Delivery is reliable with **bounded retransmissions**: the sender keeps one message in flight, retransmits every 150 ms up to four times when the peer's ACK is missing, then reports the message as failed (`%ARQ-5-FAIL`) instead of retrying forever. The receiver delivers each message once, drops duplicate/out-of-order cells and re-ACKs duplicates so a lost ACK cannot stall the sender. A message in flight when the wire drops is requeued and retransmitted after the retrain; because the peer's reassembly state also restarts, delivery is **at-least-once** across retrains (a message may appear twice if its ACK was lost). 65-byte input is rejected before any side effect.
+- **`test dsl ping [1-20]`** — uses the transceiver's dedicated G.992.2 echo path (ATM `PingReq`/`PingReply` cells), not ARQ text. The peer's transceiver answers directly, so probes never appear as chat messages on the peer and never consume message sequence numbers. The console matches replies by ping id and ignores stale ids.
+- **`test bandwidth [start|stop]`** — a 12-second full-duplex wire test: both directions run for the whole duration. The initiator sends a `SpeedCtl(start)` cell so the peer runs its side; both modems report progress and a terminal `Complete`/`NoAcks`/`Stopped`/`LinkLost` status to their consoles (`show bandwidth`, `%SPEEDTEST-6-DONE`). A terminal report is re-sent a bounded number of times so a dropped inter-core packet cannot leave the console stuck on "Testing wire". `stop` (or Ctrl-C) propagates to the peer. TX goodput counts bytes this node put on the wire; RX goodput counts bytes this node received.
+- **SPLDSL extensions (not ITU-T)** — `dial` (Slave only) sends an ARQ `/dial` message that rings the Master's piezo buzzer with the Greek OTE 425 Hz cadence, and the Master plays ETSI/OTE handshake audio during Dialing/Training. These are SPLDSL bench conveniences; G.992.2/G.994.1 defines no such user-plane ring or audio.
+
+## Core 1 real-time budget
+
+The G.992.2 DMT symbol period is 246.377 µs (102 samples at 414 kHz, or 68 at 276 kHz — both profiles). Core 1 paces one block exchange per symbol: `exchange_block` tops up the hardware TX ring and busy-waits for 102 new ADC samples, then `step_dmt_symbol` runs the RX FFT/FEQ/QAM demap, RS decode, CRC-8 and ATM delineation plus the TX encode/IFFT. The heaviest single-symbol work (256-pt FFT, RS decode, tone mapping) is tens of microseconds on the RP2350 at 110.4 MHz, comfortably inside the budget; the 250 ms telemetry publish is a one-shot spike of similar size. If a symbol ever overruns, the 256-sample RX ring (≈2.5 symbols of slack) resyncs and discards the backlog, which corrupts the affected cells and triggers a retrain. Two counters make this observable: **RX ring slips** counts those resyncs and **worst-case symbol time** is the boot high-water mark of per-symbol processing. Both are shown in `show interfaces dsl 0 counters`, and `test line` grades the worst-case time against the 246 µs budget (PASS ≤ 246 µs, WARN ≤ 492 µs, FAIL above). ADC FIFO overruns and TX DMA stalls remain visible as before.
+
+## Region
+
+The build targets G.992.2 **Annex A** with the G.994.1 A43 handshake, which is the correct variant for Greek/EU POTS lines: the downstream band is tones 32–127 (138.0–547.7 kHz) and the upstream band starts at tone 7 (30.1875 kHz), above the voice band, so no splitter is required. There is no region or annex switch in the firmware; Annex A is compiled in. Note that both Pico endpoints run the experimental narrow-band 414 kHz profile (upstream tones 7–17, downstream 37–47), which is a subset of Annex A shared only between two SPLDSL units and will not interoperate with an OTE DSLAM.
+
+---
+
+# Legacy TDD-DMT / CSS reference
+
+The following TDD modem description and measurements apply to the SPLDSL TDD-DMT / CSS implementation. The board wiring, native build and firmware build instructions remain useful.
+
 SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`) for **Raspberry Pi Pico 2 W (RP2350, Master, `SPLDSL-RP2350-A`)** and **Pico 2 W (RP2350, Slave, `SPLDSL-RP2350-B`)** (`firmware/pico-sdk/`), with a **Cisco IOS-like USB serial CLI** and desktop channel simulator and unit tests (`sim/`).
 
 ## Hardware Wiring (Both Boards — Differential TDD)

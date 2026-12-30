@@ -8,6 +8,9 @@ set(SPLDSL_CORE_SOURCES
     src/ble_protocol.cpp
     src/mac_tdd.cpp
     src/modem.cpp
+    src/g994_1.cpp
+    src/g992_2_phy.cpp
+    src/g992_2_modem.cpp
 )
 
 if(DEFINED ESP_PLATFORM)

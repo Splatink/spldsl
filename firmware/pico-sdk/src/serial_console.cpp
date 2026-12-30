@@ -59,6 +59,18 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
         std::snprintf(hostname_, sizeof(hostname_), "%s", cfg.hostname);
     }
     dsl_cfg_ = cfg.to_modem_config();
+    // The ITU-T G.992.2 (G.lite) build is full-duplex with a training-negotiated tone band,
+    // no PHY selection and no rate adaptation, and the node role is fixed per board at build
+    // time. Normalize settings an older firmware may have persisted so that
+    // `show running-config` and the banner cannot report values this transceiver never uses.
+    dsl_cfg_.role = default_role_;
+    dsl_cfg_.phy_mode = PhyMode::Dmt;
+    const ModemConfig defaults{};
+    dsl_cfg_.sra_enabled = defaults.sra_enabled;
+    dsl_cfg_.tone_mask = defaults.tone_mask;
+    dsl_cfg_.tdd_slot_us = defaults.tdd_slot_us;
+    // G.992.2 loads at least 2 bits/tone; an older build may have stored the BPSK value.
+    if (dsl_cfg_.max_mod_bits < 2) dsl_cfg_.max_mod_bits = 2;
     phy_.live_cfg = dsl_cfg_;
     saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_).crc32;
 }
@@ -221,24 +233,25 @@ bool SerialConsole::action_retrain(uint64_t now_us) {
 bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason) {
     uint16_t tdd_ms = static_cast<uint16_t>(std::clamp<uint32_t>(dsl_cfg_.tdd_slot_us / 1000u, 50u, 500u));
     uint16_t st_ms = static_cast<uint16_t>(std::clamp<uint32_t>(dsl_cfg_.stats_interval_us / 1000u, 100u, 2000u));
-    uint8_t pkt[17];
+    uint8_t pkt[cfgpkt::kTotalBytes];
+    std::memset(pkt, 0, sizeof(pkt));
     pkt[0] = static_cast<uint8_t>(BleMsgType::Config);
     pkt[1] = 2; // Extended full DSL config update
-    pkt[2] = static_cast<uint8_t>(dsl_cfg_.role);
-    pkt[3] = dsl_cfg_.admin_up ? 1 : 0;
-    pkt[4] = dsl_cfg_.snr_margin_db;
-    pkt[5] = dsl_cfg_.max_mod_bits;
-    pkt[6] = dsl_cfg_.sra_enabled ? 1 : 0;
-    pkt[7] = static_cast<uint8_t>(dsl_cfg_.tone_mask & 0xFFu);
-    pkt[8] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 8) & 0xFFu);
-    pkt[9] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 16) & 0xFFu);
-    pkt[10] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 24) & 0xFFu);
-    pkt[11] = static_cast<uint8_t>(tdd_ms & 0xFFu);
-    pkt[12] = static_cast<uint8_t>((tdd_ms >> 8) & 0xFFu);
-    pkt[13] = static_cast<uint8_t>(st_ms & 0xFFu);
-    pkt[14] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
-    pkt[15] = static_cast<uint8_t>(dsl_cfg_.phy_mode);
-    pkt[16] = 0;
+    pkt[cfgpkt::kRole] = static_cast<uint8_t>(dsl_cfg_.role);
+    pkt[cfgpkt::kAdminUp] = dsl_cfg_.admin_up ? 1 : 0;
+    pkt[cfgpkt::kSnrMarginDb] = dsl_cfg_.snr_margin_db;
+    pkt[cfgpkt::kMaxModBits] = dsl_cfg_.max_mod_bits;
+    pkt[cfgpkt::kSraEnabled] = dsl_cfg_.sra_enabled ? 1 : 0;
+    pkt[cfgpkt::kToneMask + 0] = static_cast<uint8_t>(dsl_cfg_.tone_mask & 0xFFu);
+    pkt[cfgpkt::kToneMask + 1] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 8) & 0xFFu);
+    pkt[cfgpkt::kToneMask + 2] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 16) & 0xFFu);
+    pkt[cfgpkt::kToneMask + 3] = static_cast<uint8_t>((dsl_cfg_.tone_mask >> 24) & 0xFFu);
+    pkt[cfgpkt::kTddSlotMs] = static_cast<uint8_t>(tdd_ms & 0xFFu);
+    pkt[cfgpkt::kTddSlotMs + 1] = static_cast<uint8_t>((tdd_ms >> 8) & 0xFFu);
+    pkt[cfgpkt::kStatsIntervalMs] = static_cast<uint8_t>(st_ms & 0xFFu);
+    pkt[cfgpkt::kStatsIntervalMs + 1] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
+    pkt[cfgpkt::kPhyMode] = static_cast<uint8_t>(dsl_cfg_.phy_mode);
+    pkt[cfgpkt::kVoicePolicy] = static_cast<uint8_t>(dsl_cfg_.voice_codec_policy);
     bool ok = tx_fn_ ? tx_fn_(pkt, sizeof(pkt), user_) : false;
     if (ok && log_reason) {
         add_log(now_us, "%s", log_reason);
@@ -510,6 +523,29 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         return;
     }
 
+    // Dedicated G.992.2 ATM echo-probe reply (2 bytes). The peer's transceiver answers
+    // PingReq directly, so a probe never becomes a chat message on the peer and this is
+    // the only place the initiator sees it. Stale/unsolicited ids are ignored.
+    if (type == BleMsgType::Ping && len >= 2) {
+        if (ping_active_ && ping_waiting_ack_ && data[1] == ping_id_) {
+            ping_waiting_ack_ = false;
+            uint32_t rtt_ms = static_cast<uint32_t>((now_us - ping_sent_us_) / 1000ULL);
+            if (ping_ok_ == 0 || rtt_ms < ping_rtt_min_ms_) ping_rtt_min_ms_ = rtt_ms;
+            if (rtt_ms > ping_rtt_max_ms_) ping_rtt_max_ms_ = rtt_ms;
+            ping_rtt_sum_ms_ += rtt_ms;
+            ++ping_ok_;
+            if (session_active_ && monitor_view_ == MonitorView::None) {
+                write_str("!");
+            }
+            if (ping_sent_ >= ping_total_) {
+                cli_finish_ping(now_us, false);
+            } else {
+                ping_next_send_us_ = now_us + 350000ULL;
+            }
+        }
+        return;
+    }
+
     if (len < 3) return;
 
     if (type == BleMsgType::Text) {
@@ -545,23 +581,6 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
         }
     } else if (type == BleMsgType::TextAck) {
         uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
-        if (ping_active_ && ping_waiting_ack_ && seq == ping_seq_) {
-            ping_waiting_ack_ = false;
-            uint32_t rtt_ms = static_cast<uint32_t>((now_us - ping_sent_us_) / 1000ULL);
-            if (ping_ok_ == 0 || rtt_ms < ping_rtt_min_ms_) ping_rtt_min_ms_ = rtt_ms;
-            if (rtt_ms > ping_rtt_max_ms_) ping_rtt_max_ms_ = rtt_ms;
-            ping_rtt_sum_ms_ += rtt_ms;
-            ++ping_ok_;
-            if (session_active_ && monitor_view_ == MonitorView::None) {
-                write_str("!");
-            }
-            if (ping_sent_ >= ping_total_) {
-                cli_finish_ping(now_us, false);
-            } else {
-                ping_next_send_us_ = now_us + 350000ULL;
-            }
-            return;
-        }
         if (dial_active_ && !dial_acked_ && seq == dial_seq_) {
             dial_acked_ = true;
             dial_ack_us_ = now_us;
@@ -581,6 +600,24 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
                 add_log(now_us, "Message acknowledged #%u", static_cast<unsigned>(seq));
                 if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
                     cli_async_notify("%%ARQ-6-ACK: Message #%u delivered", static_cast<unsigned>(seq));
+                }
+                break;
+            }
+        }
+    } else if (type == BleMsgType::TextFail) {
+        // The modem's ARQ exhausted its bounded retransmissions for this message.
+        uint16_t seq = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+        for (size_t i = 0; i < msg_count_; ++i) {
+            size_t idx = (msg_head_ + kMaxChatEntries - 1 - i) % kMaxChatEntries;
+            ChatEntry& e = msgs_[idx];
+            if (e.mine && e.seq == seq && e.status == MsgStatus::Sending) {
+                e.status = MsgStatus::Failed;
+                std::snprintf(chat_status_, sizeof(chat_status_), "Failed #%u", static_cast<unsigned>(seq));
+                add_log(now_us, "Message #%u not acknowledged (ARQ retries exhausted)",
+                        static_cast<unsigned>(seq));
+                if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None) {
+                    cli_async_notify("%%ARQ-5-FAIL: Message #%u not acknowledged after retries",
+                                     static_cast<unsigned>(seq));
                 }
                 break;
             }
