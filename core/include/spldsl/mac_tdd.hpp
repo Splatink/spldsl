@@ -121,6 +121,18 @@ public:
 
     LinkState link_state() const { return link_state_; }
     PhyMode phy_mode() const { return phy_mode_; }
+
+    // Status LED inputs: last link failure and Showtime/data timing.
+    // failure_seq increments on every new failure so a display can detect replacements
+    // even when the same code repeats. failure_code: 0 = none,
+    // 1 = handshake gave up, 2 = training failed, 3 = Showtime dropped within 2 s,
+    // 4 = stable Showtime lost.
+    uint8_t last_failure_code() const { return last_failure_code_; }
+    uint32_t last_failure_seq() const { return failure_seq_; }
+    uint64_t last_failure_us() const { return last_failure_us_; }
+    uint64_t showtime_since_us() const { return showtime_since_us_; }
+    uint64_t last_data_activity_us() const { return last_data_activity_us_; }
+
     void set_phy_mode(PhyMode mode);
     uint8_t session_id() const { return session_id_; }
     uint8_t train_step() const { return train_step_; }
@@ -151,7 +163,20 @@ public:
     }
 
 private:
-    void reset_to_dialing();
+    // Why the session dropped. Only Timeout drops (and a peer starting a brand-new
+    // session while we are in Showtime) are reported as failures; deliberate local
+    // resets (retrain, admin/config changes) are not.
+    enum class ResetReason : uint8_t {
+        Initial,
+        Timeout,
+        UserRequest,
+        NewPeerSession,
+    };
+
+    void reset_to_dialing(ResetReason reason, uint64_t now_us);
+    void emit_failure(uint8_t code, uint64_t now_us);
+    void classify_drop(LinkState prev, ResetReason reason, uint64_t now_us);
+    bool showtime_dropped_young(uint64_t now_us) const;
     void accumulate_sounding(const float snr_per_tone_db[kDmtNumTones]);
     void finalize_rx_bit_loading();
     bool propose_bit_swap_rx(uint8_t out_bits[kDmtNumTones], bool emergency);
@@ -170,6 +195,14 @@ private:
     PhyMode phy_mode_ = PhyMode::Dmt;
     uint8_t session_id_ = 1;
     uint8_t train_step_ = 0;
+
+    // Status LED failure tracking (see last_failure_code()).
+    bool peer_contact_ = false;          // True once any valid peer frame was received.
+    uint8_t last_failure_code_ = 0;
+    uint32_t failure_seq_ = 0;
+    uint64_t last_failure_us_ = 0;
+    uint64_t showtime_since_us_ = 0;     // Showtime entry time (0 when not in Showtime)
+    uint64_t last_data_activity_us_ = 0; // Last Showtime payload TX/RX (0 = never)
 
     // Per-tone bit-loading tables negotiated during Training & updated via Showtime Bit-Swap (SRA).
     uint8_t tx_bits_[kDmtNumTones] = {};

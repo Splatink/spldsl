@@ -26,6 +26,10 @@ constexpr uint8_t kMaxVerifyAttempts = 2;    // Failed bit-loaded verify attempt
 constexpr uint8_t kMaxMarginBackoffDb = 12;  // Maximum automatic SNR margin backoff during Training
 constexpr uint64_t kLinkTimeoutUs = 2500000; // 2.5 s without valid RX -> drop back to Offline
 constexpr uint64_t kArqRetryUs = 65000;      // 65 ms ARQ retry interval
+constexpr uint64_t kShowtimeStableUs = 2000000; // Showtime held this long is "stable" (LED codes 3 vs 4)
+// Showtime frame flags marking real payload (text ACK / voice / ARQ text / speedtest),
+// used for the status LED's brief data dips. (0x40 more-frags always accompanies 0x20.)
+constexpr uint8_t kDataPayloadFlags = 0x08u | 0x10u | 0x20u | 0x80u;
 
 size_t count_data_tones_in_mask(uint32_t mask) {
     size_t c = 0;
@@ -49,13 +53,46 @@ uint8_t verify_pattern_byte(uint8_t step, size_t idx) {
 } // namespace
 
 MacTdd::MacTdd(const ModemConfig& cfg) : cfg_(cfg) {
-    reset_to_dialing();
+    reset_to_dialing(ResetReason::Initial, 0);
 }
 
-void MacTdd::reset_to_dialing() {
+void MacTdd::emit_failure(uint8_t code, uint64_t now_us) {
+    last_failure_code_ = code;
+    last_failure_us_ = now_us;
+    ++failure_seq_;
+}
+
+bool MacTdd::showtime_dropped_young(uint64_t now_us) const {
+    return showtime_since_us_ != 0 && now_us >= showtime_since_us_ &&
+           (now_us - showtime_since_us_) < kShowtimeStableUs;
+}
+
+void MacTdd::classify_drop(LinkState prev, ResetReason reason, uint64_t now_us) {
+    if (prev == LinkState::Idle) return;
+    uint8_t code = 0;
+    if (reason == ResetReason::Timeout) {
+        if (prev == LinkState::Dialing) {
+            // Only a handshake that actually engaged a peer counts as a failure;
+            // a board that has never heard a peer just heartbeats "no link".
+            code = peer_contact_ ? 1 : 0;
+        } else if (prev == LinkState::Training) {
+            code = 2;
+        } else { // Showtime
+            code = showtime_dropped_young(now_us) ? 3 : 4;
+        }
+    } else if (reason == ResetReason::NewPeerSession && prev == LinkState::Showtime) {
+        // The peer started a brand-new session, ending our Showtime.
+        code = showtime_dropped_young(now_us) ? 3 : 4;
+    }
+    if (code != 0) emit_failure(code, now_us);
+}
+
+void MacTdd::reset_to_dialing(ResetReason reason, uint64_t now_us) {
+    classify_drop(link_state_, reason, now_us);
     link_state_ = LinkState::Idle; // Displays "Offline" until a peer responds
     train_step_ = 0;
     unanswered_dials_ = 0;
+    showtime_since_us_ = 0;
     if (cfg_.role != NodeRole::Slave) {
         phy_mode_ = cfg_.phy_mode;
     } else {
@@ -118,7 +155,7 @@ void MacTdd::reset_to_dialing() {
 }
 
 void MacTdd::retrain() {
-    reset_to_dialing();
+    reset_to_dialing(ResetReason::UserRequest, 0);
 }
 
 void MacTdd::set_phy_mode(PhyMode mode) {
@@ -139,7 +176,7 @@ bool MacTdd::set_config(const ModemConfig& cfg) {
     bool voice_changed = (cfg.voice_codec_policy != cfg_.voice_codec_policy);
     cfg_ = cfg;
     if (needs_retrain) {
-        reset_to_dialing();
+        reset_to_dialing(ResetReason::UserRequest, 0);
     } else if (voice_changed && cfg_.role != NodeRole::Slave && link_state_ == LinkState::Showtime) {
         bool changed = update_active_voice_codec(last_rx_valid_us_, false);
         if (changed && phy_mode_ == PhyMode::Dmt && !bit_swap_pending_) {
@@ -431,7 +468,7 @@ void MacTdd::check_timeout(uint64_t now_us) {
             st_state_ = SpeedTestState::LinkLost;
             st_end_us_ = now_us;
         }
-        reset_to_dialing();
+        reset_to_dialing(ResetReason::Timeout, now_us);
     }
 }
 
@@ -499,6 +536,10 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
                 ++unanswered_dials_;
             } else {
                 // No peer responding -> report Offline while still probing quietly.
+                if (link_state_ == LinkState::Dialing && peer_contact_) {
+                    // The handshake engaged a peer earlier but this attempt gave up.
+                    emit_failure(1, now_us);
+                }
                 link_state_ = LinkState::Idle;
             }
         } else {
@@ -769,6 +810,9 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
         }
     }
 
+    if (link_state_ == LinkState::Showtime && (flags & kDataPayloadFlags) != 0) {
+        last_data_activity_us_ = now_us;
+    }
     out_buf[0] = flags;
     ++tx_frames_total_;
     return frame_len;
@@ -882,7 +926,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
     if (!is_master && ftype == MacFrameType::Dial) {
         if (rx_session != session_id_ || link_state_ != LinkState::Dialing) {
             PhyMode detected = phy_mode_;
-            reset_to_dialing();
+            reset_to_dialing(ResetReason::NewPeerSession, now_us);
             phy_mode_ = detected;
         }
         session_id_ = rx_session;
@@ -998,6 +1042,7 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
                 (!is_master && link_state_ == LinkState::Training &&
                  train_step_ == (max_train_steps - 1)))) {
         link_state_ = LinkState::Showtime;
+        if ((flags & kDataPayloadFlags) != 0) last_data_activity_us_ = now_us;
         if (!is_master) update_active_voice_codec(now_us, false);
         if (is_dmt && is_master && !(flags & 0x08u) && PhyDmt::is_data_tone(frame[4]) &&
             frame[5] != tx_bits_[frame[4]]) peer_requests_swap_ = true;
@@ -1015,6 +1060,10 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
 
     last_rx_valid_us_ = now_us;
     ++rx_frames_total_;
+    peer_contact_ = true;
+    if (link_state_ == LinkState::Showtime && showtime_since_us_ == 0) {
+        showtime_since_us_ = now_us;
+    }
 
     missed_replies_ = 0;
 

@@ -16,6 +16,7 @@
 #include "serial_console.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/modem.hpp"
+#include "spldsl/status_led.hpp"
 
 namespace {
 
@@ -134,6 +135,10 @@ SpscPacketRing<8, 256> g_c1_to_c0_rx;
 
 StatsMailbox g_c1_to_c0_stats;
 volatile uint8_t g_live_link_state = 0; // LinkState::Idle
+volatile uint32_t g_showtime_since_ms = 0;   // Showtime entry time in ms (0 when not in Showtime)
+volatile uint8_t g_failure_code = 0;         // Last link failure code for the status LED (0 = none)
+volatile uint32_t g_failure_seq = 0;         // Incremented by Core 1 on every new failure
+volatile uint32_t g_data_activity_ms = 0;    // Last Showtime payload TX/RX in ms (0 = never)
 volatile uint32_t g_fail_stages[7] = {};
 volatile uint32_t g_adc_overs = 0;
 volatile uint32_t g_tx_stalls = 0;
@@ -175,7 +180,14 @@ void core1_entry() {
         }
 
         modem.tick();
-        g_live_link_state = static_cast<uint8_t>(modem.stats().link_state);
+        const auto live_state = modem.stats().link_state;
+        g_live_link_state = static_cast<uint8_t>(live_state);
+        g_showtime_since_ms = (live_state == spldsl::LinkState::Showtime)
+                                  ? static_cast<uint32_t>(modem.showtime_since_us() / 1000)
+                                  : 0;
+        g_failure_code = modem.last_failure_code();
+        g_failure_seq = modem.last_failure_seq();
+        g_data_activity_ms = static_cast<uint32_t>(modem.last_data_activity_us() / 1000);
         for (size_t i = 1; i < 7; ++i) g_fail_stages[i] = modem.fail_stage_count(i);
         g_adc_overs = g_line_hal.adc_over_count();
         g_tx_stalls = g_line_hal.tx_stall_count();
@@ -188,16 +200,18 @@ void core1_entry() {
     }
 }
 
-void update_status_led(spldsl::LinkState state, uint64_t now_us) {
-    uint64_t now_ms = now_us / 1000;
-    bool on = false;
-    switch (state) {
-        case spldsl::LinkState::Idle:     on = false; break;
-        case spldsl::LinkState::Dialing:  on = ((now_ms / 500) & 1u) != 0; break;
-        case spldsl::LinkState::Training: on = ((now_ms / 100) & 1u) != 0; break;
-        case spldsl::LinkState::Showtime: on = true; break;
-    }
-    gpio_put(kStatusLedGpio, on ? 1 : 0);
+// Status LED display engine (Core 0). Core 1 keeps retrying the link independently,
+// so showing the live state or a failure code never delays a sync attempt.
+spldsl::StatusLed g_status_led;
+
+void update_status_led(uint64_t now_us) {
+    spldsl::StatusLed::Inputs in;
+    in.state = static_cast<spldsl::LinkState>(g_live_link_state);
+    in.showtime_since_us = static_cast<uint64_t>(g_showtime_since_ms) * 1000;
+    in.failure_code = g_failure_code;
+    in.failure_seq = g_failure_seq;
+    in.data_activity_us = static_cast<uint64_t>(g_data_activity_ms) * 1000;
+    gpio_put(kStatusLedGpio, g_status_led.update(in, now_us) ? 1 : 0);
 }
 
 void usb_output_cb(const uint8_t* data, size_t len, void* /*user*/) {
@@ -338,7 +352,7 @@ int main() {
 
         // 4. Update GPIO15 status LED and periodic console tick.
         now = g_clock_hal.now_us();
-        update_status_led(static_cast<spldsl::LinkState>(g_live_link_state), now);
+        update_status_led(now);
         console.tick(now, tud_cdc_n_connected(0));
 
         if (!did_work) {

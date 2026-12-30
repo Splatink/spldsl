@@ -13,11 +13,18 @@ SPLDSL is a custom dual-core **TDD-DMT / OFDM** wireline modem (`core/libspldsl`
   - `GPIO27` (Pin 32, `ADC1`) connected to the local **`X-`** mid node.
   - Sampled in hardware round-robin ADC DMA at **500.000 kS/s** (`48 MHz / 96`, 250.000 kS/s per wire, 0 ppm) and combined differentially (`2048 + (ADC0 - ADC1) / 2`) with early silence stop.
 - **Twisted pair**: Connect Pico A `Line+` to Pico B `Line+` and Pico A `Line−` to Pico B `Line−`. Hardware testing confirmed operation over the pair without a shared ground. For bench testing, try 30 cm twisted leads with optional matched inline series resistors to simulate cable loss.
-- **Status LED (`GPIO15`, Pin 20)**:
-  - **Offline** (`Idle`): off
-  - **Dialing**: slow blink (1 Hz)
-  - **Training**: fast blink (5 Hz)
-  - **Showtime**: solid on
+- **Status LED (`GPIO15`, Pin 20)**: shows the live link state most of the time and interrupts it with the code of the last failure. The modem keeps retrying underneath, so displaying a code never delays a sync attempt.
+  - Live patterns:
+    - **Offline** (`Idle`, powered, no link): one short flash every 2 s
+    - **Dialing** (handshake): even blink, 1 Hz
+    - **Training**, or Showtime younger than 2 s: fast blink, 5 Hz
+    - **Stable Showtime** (held ≥ 2 s): solid on, with brief dips for data
+  - Failure code: dark 1 s, then slow flashes, then dark 1 s again. The code repeats after ~5 s of live status and clears once Showtime has held for 2 s; a new failure replaces the old code.
+    - 1 flash: the handshake started and gave up
+    - 2 flashes: training failed
+    - 3 flashes: reached Showtime but dropped within 2 s
+    - 4 flashes: a stable link was lost later
+  - A board that has never heard a peer does not report a handshake failure — it only heartbeats. Deliberate local resets (`clear dsl`, `shutdown`, config changes) are not failures either.
 - **Passive Piezo Buzzer (`GPIO14`, Pin 19, Master board)**:
   - Driven as a 50% duty-cycle PWM square wave (slice 7A, 1 MHz tick) on Core 0 — a square wave is louder on the passive piezo than a shaped sine. Automatically plays real DSL handshake audio during `Dialing` (ETSI/OTE 425 Hz) and `Training` (V.25 2100 Hz + DMT training warble), then goes silent in `Showtime`/`Idle` (and replays automatically on any retrain). When phoned by the Slave via `dial`, rings with the Greek OTE 425 Hz cadence (`1.0 s ON / 4.0 s OFF`).
 
@@ -93,7 +100,7 @@ The original 214-byte telemetry packet is still readable. New firmware appends 1
 
 ## Tests
 
-From the repository root, run the native C++ test suites (`test_phy_tiers`, `test_e2e_modem`, `test_mac`, `test_sigma_delta`, `test_serial_console`):
+From the repository root, run the native C++ test suites (`test_phy_tiers`, `test_e2e_modem`, `test_mac`, `test_status_led`, `test_sigma_delta`, `test_serial_console`):
 
 ```bash
 cmake -S . -B build

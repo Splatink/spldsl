@@ -33,6 +33,12 @@ public:
     uint32_t fail_stage_count(size_t stage) const { return (stage < 7) ? fail_stages_[stage] : 0; }
     uint32_t last_tx_dur_us() const { return last_tx_dur_us_; }
     uint32_t last_demod_us() const { return last_demod_us_; }
+
+    // Status LED inputs (see StatusLed): last failure code/seq, Showtime entry and data activity.
+    uint8_t last_failure_code() const { return mac_.last_failure_code(); }
+    uint32_t last_failure_seq() const { return mac_.last_failure_seq(); }
+    uint64_t showtime_since_us() const { return mac_.showtime_since_us(); }
+    uint64_t last_data_activity_us() const { return mac_.last_data_activity_us(); }
     const ModemConfig& config() const { return mac_.config(); }
     uint8_t active_snr_margin_db() const { return mac_.active_snr_margin_db(); }
     uint8_t active_max_mod_bits() const { return mac_.active_max_mod_bits(); }

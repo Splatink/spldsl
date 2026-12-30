@@ -16,6 +16,10 @@ add_executable(test_mac tests/test_mac.cpp)
 target_link_libraries(test_mac PRIVATE spldsl_core)
 add_test(NAME test_mac COMMAND test_mac)
 
+add_executable(test_status_led tests/test_status_led.cpp)
+target_link_libraries(test_status_led PRIVATE spldsl_core)
+add_test(NAME test_status_led COMMAND test_status_led)
+
 add_executable(test_sigma_delta ../firmware/pico-sdk/tests/test_sigma_delta.cpp)
 target_include_directories(test_sigma_delta PRIVATE ../firmware/pico-sdk/src)
 target_link_libraries(test_sigma_delta PRIVATE spldsl_core)
@@ -37,7 +41,7 @@ target_include_directories(pdm_sweep PRIVATE ../firmware/pico-sdk/src)
 target_link_libraries(pdm_sweep PRIVATE spldsl_core)
 
 # These tests use assert for both checks and calls that exercise the code.
-foreach(test_target test_phy_tiers test_e2e_modem test_mac test_sigma_delta test_serial_console)
+foreach(test_target test_phy_tiers test_e2e_modem test_mac test_status_led test_sigma_delta test_serial_console)
     if(MSVC)
         target_compile_options(${test_target} PRIVATE /UNDEBUG)
     else()
