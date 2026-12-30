@@ -979,8 +979,9 @@ int main() {
     run_e2e_fdd_test(true,  "RP2350 ATU-C <-> Full-Rate simulated ATU-R (echo+AWGN)");
     run_e2e_414k_test(0, 0.0, "missing allocation", true);
     run_e2e_414k_test(0,  0.0,  "aligned+0ppm");
-    // NOTE: the 414 kHz narrowband simulation path is aligned-loopback only;
-    // arbitrary sample delay/clock-offset acquisition is covered on the full-rate path.
+    run_e2e_414k_test(37, 0.0,  "delayed37+0ppm");
+    run_e2e_414k_test(37, 30.0, "delayed37+30ppm");
+    run_e2e_414k_test(71, -30.0, "delayed71-30ppm");
     test_arq_text_fragmentation();
     test_arq_survives_retrain();
     test_arq_bounded_retry_textfail();

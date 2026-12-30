@@ -49,6 +49,7 @@ public:
     // RX ring resync had to discard samples. Nonzero means symbol processing overran.
     uint32_t rx_slip_count() const { return rx_slips_; }
     int32_t echo_drift_words() const { return echo_drift_words_; }
+    uint32_t hal_work_us() const { return hal_work_us_; }
 
 private:
     void expand_pdm_16bit_ring(const int16_t* samples_q15, size_t count);
@@ -75,12 +76,13 @@ private:
     // First-order error-feedback Sigma-Delta state (B = 16 pairs/word, midscale = 8192)
     int32_t prev_xs_ = 8192;
     int32_t prev_s_ = 0;
+    int32_t prev2_s_ = 0;
     int32_t sd_e1_ = 0;
 
     // Hardware-wrapped ring buffers (size & alignment MUST be powers of 2!).
-    static constexpr size_t kTxRingWords   = 4096; // 16384 bytes (2^14) -> ~3.76 DMT symbols @ 70.656 MHz
+    static constexpr size_t kTxRingWords   = 4096; // 16384 bytes (2^14) -> ~3.76 DMT symbols @ 70.656 MHz PDM
     static constexpr uint   kTxRingBits    = 14;
-    static constexpr size_t kTxRefSamples  = 1024; // 1.104 MHz linear TX reference (1 entry per 4 TX words)
+    static constexpr size_t kTxRefSamples  = 2048; // 1.104 MHz linear TX reference (~7.53 DMT symbols, decoupled from TX ring wrap)
     static constexpr size_t kRxRingSamples = 512;  // 1024 bytes (2^10) -> ~5 symbols of slack
     static constexpr uint   kRxRingBits    = 10;
 
@@ -88,6 +90,7 @@ private:
     int16_t tx_ref_ring_[kTxRefSamples] = {};
     alignas(1024) uint16_t rx_ring_[kRxRingSamples] = {};
     size_t tx_wr_idx_ = 0;
+    size_t tx_ref_wr_idx_ = 0;
     size_t rx_rd_idx_ = 0;
     bool echo_pos_locked_ = false;
     uint32_t echo_ref_idx_ = 0;
@@ -97,6 +100,7 @@ private:
     uint32_t tx_stalls_ = 0;
     uint32_t adc_overs_ = 0;
     uint32_t rx_slips_ = 0;
+    uint32_t hal_work_us_ = 0;
 };
 
 } // namespace spldsl::pico

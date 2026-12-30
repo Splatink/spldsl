@@ -34,6 +34,7 @@ set(SPLDSL_NODE_NAME "SPLDSL-${SPLDSL_CPU_NAME}-${SPLDSL_NODE_SUFFIX}")
 
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../core" spldsl_core_build)
 target_link_libraries(spldsl_core PRIVATE pico_platform)
+target_compile_options(spldsl_core PRIVATE -fno-math-errno $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions> $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
 
 add_executable(spldsl_pico
     src/main.cpp

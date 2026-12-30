@@ -195,13 +195,13 @@ void apply_extended_config(spldsl::g992::G992Modem& modem, const uint8_t* pkt, s
 }
 
 // Core 1: Dedicated real-time ITU-T G.994.1 + G.992.2 (G.lite Annex A) full-duplex modem.
-void core1_entry() {
+void SPLDSL_RAM_FUNC(core1_entry)() {
     multicore_lockout_victim_init();
     g_fdd_hal.init();
 
     spldsl::g992::G992Config gcfg{};
     gcfg.is_atu_c = (SPLDSL_IS_MASTER != 0);
-    static int16_t training[511 * (SPLDSL_IS_MASTER ? spldsl::g992::kDsFftN : spldsl::g992::kUsFftN)];
+    static int16_t training[SPLDSL_IS_MASTER ? (511 * spldsl::g992::kDsFftN) : (63 * spldsl::g992::kUsFftN)];
     gcfg.medley_cache = training;
     gcfg.medley_capacity = sizeof(training) / sizeof(training[0]);
     gcfg.rx_414k = true;
@@ -214,7 +214,7 @@ void core1_entry() {
 
     static spldsl::g992::G992Modem modem;
     modem.init(gcfg, core1_host_rx_cb, nullptr);
-    modem.set_profile_clock([]() -> uint64_t { return g_clock_hal.now_us(); });
+    modem.set_profile_clock(time_us_64);
 
     bool hal_active = false;
     bool hal_in_g994 = true;
@@ -226,7 +226,7 @@ void core1_entry() {
     size_t next_tx_len = gcfg.is_atu_c ? spldsl::g994::kDsBlock : spldsl::g994::kUsBlock;
 
     while (true) {
-        uint64_t now_us = g_clock_hal.now_us();
+        uint64_t now_us = time_us_64();
 
         // Drain Core 0 -> Core 1 CLI/host commands.
         size_t len = 0;
@@ -258,10 +258,10 @@ void core1_entry() {
             }
 
             int16_t echo_ref_q15[128];
-            uint64_t t0 = g_clock_hal.now_us();
+            uint32_t t0 = time_us_32();
             size_t n_rx = g_fdd_hal.exchange_block(tx_q15, next_tx_len, rx_q15, sizeof(rx_q15) / sizeof(rx_q15[0]),
                                                    want_g994 ? nullptr : echo_ref_q15);
-            uint64_t t1 = g_clock_hal.now_us();
+            uint32_t t1 = time_us_32();
             if (want_g994) {
                 next_tx_len = modem.step_g994_block(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
             } else {
@@ -269,11 +269,11 @@ void core1_entry() {
                 next_tx_len = modem.step_dmt_symbol(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
                 g_fdd_hal.set_block_sizes(modem.tx_symbol_samples(), modem.rx_symbol_samples());
             }
-            uint64_t t2 = g_clock_hal.now_us();
-            g_tx_dur_us = static_cast<uint32_t>(t1 - t0);
-            g_demod_us = static_cast<uint32_t>(t2 - t1);
-            // Worst-case per-symbol processing against the 246.377 us DMT symbol budget.
-            if (t2 - t1 > g_demod_max_us) g_demod_max_us = static_cast<uint32_t>(t2 - t1);
+            uint32_t t2 = time_us_32();
+            g_tx_dur_us = want_g994 ? (t1 - t0) : g_fdd_hal.hal_work_us();
+            g_demod_us = t2 - t1;
+            // Worst-case per-symbol DMT processing against the 246.377 us DMT symbol budget.
+            if (!want_g994 && !modem.in_g994_phase() && (t2 - t1) > g_demod_max_us) g_demod_max_us = t2 - t1;
         }
 
         // Host-facing services (ARQ text retransmissions, bandwidth-test duration & reports).
@@ -296,6 +296,19 @@ void core1_entry() {
                 g_g994_pwr[1] = modem.g994_demod().last_carrier_power(0);
                 g_g994_pwr[2] = modem.g994_demod().last_carrier_power(1);
                 g_g994_pwr[3] = modem.g994_demod().last_carrier_power(2);
+            } else if (modem.is_showtime()) {
+                auto tel = modem.telemetry();
+                g_fail_stages[3] = tel.atm_rx_cells;
+                g_fail_stages[4] = tel.atm_hec_errors;
+                g_fail_stages[5] = tel.rs_corrected_bytes;
+                g_fail_stages[6] = tel.rs_uncorrectable;
+                g_g994_pwr[0] = (modem.diag_rms_pre() << 16) | (modem.diag_rms_post() & 0xFFFFu);
+                g_g994_pwr[1] = (static_cast<uint32_t>(static_cast<uint16_t>(g_fdd_hal.echo_drift_words())) << 16) |
+                                (modem.diag_cp_offset & 0xFFFFu);
+                float qc = modem.diag_corr(); if (qc < 0.0f) qc = -qc;
+                uint32_t qcorr = static_cast<uint32_t>(qc * 1000.0f);
+                g_g994_pwr[2] = ((qcorr & 0xFFFFu) << 16) | (modem.diag_preamble_ok() & 0xFFFFu);
+                g_g994_pwr[3] = (static_cast<uint32_t>(modem.init_crc_pass()) << 8) | modem.init_crc_fail();
             } else {
                 auto packw = [](int32_t a, int32_t b) -> uint32_t {
                     return (static_cast<uint32_t>(static_cast<uint16_t>(a)) << 16) |
@@ -303,11 +316,14 @@ void core1_entry() {
                 };
                 g_fail_stages[3] = packw(modem.tdec().weight_q15(0), modem.tdec().weight_q15(1));
                 g_fail_stages[4] = packw(modem.tdec().weight_q15(2), modem.tdec().weight_q15(3));
-                g_fail_stages[5] = packw(modem.tdec().weight_q15(4), modem.tdec().weight_q15(5));
-                g_fail_stages[6] = packw(modem.tdec().weight_q15(6), modem.tdec().weight_q15(7));
+                g_fail_stages[5] = packw(modem.prof_us(0), modem.prof_us(2));
+                g_fail_stages[6] = packw(modem.prof_us(3), g_fdd_hal.hal_work_us());
                 g_g994_pwr[0] = (modem.diag_rms_pre() << 16) | (modem.diag_rms_post() & 0xFFFFu);
-                g_g994_pwr[1] = modem.diag_cp_offset;
-                g_g994_pwr[2] = modem.diag_preamble_ok(); // corr42 * 1000
+                g_g994_pwr[1] = (static_cast<uint32_t>(static_cast<uint16_t>(g_fdd_hal.echo_drift_words())) << 16) |
+                                (modem.diag_cp_offset & 0xFFFFu);
+                float qc = modem.diag_corr(); if (qc < 0.0f) qc = -qc;
+                uint32_t qcorr = static_cast<uint32_t>(qc * 1000.0f);
+                g_g994_pwr[2] = ((qcorr & 0xFFFFu) << 16) | (modem.diag_preamble_ok() & 0xFFFFu);
                 g_g994_pwr[3] = (static_cast<uint32_t>(modem.init_crc_pass()) << 8) | modem.init_crc_fail();
             }
             g_adc_overs = g_fdd_hal.adc_over_count();
@@ -394,10 +410,13 @@ spldsl::PhyCounters snapshot_phy_counters() {
 
 } // namespace
 
+volatile bool g_want_bootsel = false;
+
 // Standard 1200-baud CDC touch enters USB BOOTSEL for iterative firmware flashing.
+// Defer the actual reboot until after tud_task() completes the SET_LINE_CODING ACK.
 extern "C" void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const* p_line_coding) {
     if (itf == 0 && p_line_coding && p_line_coding->bit_rate == 1200) {
-        reset_usb_boot(0, 0);
+        g_want_bootsel = true;
     }
 }
 
@@ -466,6 +485,12 @@ int main() {
 
     while (true) {
         tud_task();
+        if (g_want_bootsel) {
+            tud_disconnect();
+            sleep_ms(50);
+            multicore_reset_core1();
+            reset_usb_boot(0, 0);
+        }
         bool did_work = false;
         uint64_t now = g_clock_hal.now_us();
 

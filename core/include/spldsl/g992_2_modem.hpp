@@ -146,6 +146,8 @@ public:
     uint32_t diag_preamble_ok() const { return diag_preamble_ok_; }
     uint32_t diag_rms_pre() const { return diag_rms_pre_; }
     uint32_t diag_rms_post() const { return diag_rms_post_; }
+    int8_t diag_echo_lag() const { return diag_echo_lag_; }
+    uint16_t diag_echo_rms() const { return diag_echo_rms_; }
 
     void on_host_tx_write(const uint8_t* data, size_t len, uint64_t now_us = 0);
     void tick(uint64_t now_us);
@@ -205,16 +207,20 @@ private:
     void reset_showtime_state();
     void init_rx_frontend();
     void analyze_rx(const int16_t* rx_samples, size_t rx_count, ComplexF* out_tones);
+    void process_rx_414_cp_window(ComplexF* out_tones);
     void synthesize_dmt_tx(const ComplexF* tones, int16_t* out_tx);
     void train_reverb(const ComplexF* rx_tones, float alpha, bool invert = false);
     float sync_correlation(const ComplexF* rx_tones, bool use_feq) const;
     uint8_t demod_sync_bit(const ComplexF* rx_tones) const;
-    uint8_t demod_qpsk_byte_ds(const ComplexF* rx_tones) const;
-    uint8_t demod_qpsk_byte_us(const ComplexF* rx_tones) const;
+    uint8_t demod_qpsk_byte_ds(const ComplexF* rx_tones);
+    uint8_t demod_qpsk_byte_us(const ComplexF* rx_tones);
     void modulate_qpsk_byte_ds(uint8_t byte, ComplexF* tones) const;
     void modulate_qpsk_byte_us(uint8_t byte, ComplexF* tones) const;
     void compute_snr_block(const ComplexF* rx_tones, uint32_t medley_index, bool downstream);
     void finish_medley_snr(bool downstream);
+    void reset_timing_corrector();
+    void update_drift_step();
+    void update_medley_drift(uint32_t span, bool refine);
     void allocate_bits(const float* snr_db, size_t first, size_t last,
                        size_t pilot, uint8_t max_bits, size_t target_bits,
                        uint8_t* bits_out, uint16_t* gain_out, size_t* active_tones,
@@ -293,6 +299,8 @@ private:
     uint32_t diag_preamble_ok_ = 0;
     uint32_t diag_rms_pre_ = 0;
     uint32_t diag_rms_post_ = 0;
+    int8_t diag_echo_lag_ = 0;
+    uint16_t diag_echo_rms_ = 0;
     bool handshake_silent_ = true;
 
     // DMT front-end buffers
@@ -303,14 +311,19 @@ private:
     int16_t sync_ref_414_q_[kRx414FftN] = {};
     int16_t last_tx_276k_[kUsSymLen] = {};
     int16_t last_tx_full_[kDsSymLen] = {};
-    int16_t last_tx_414_[kRx414SymLen] = {};
+    int16_t last_tx_414_[kRx414SymLen + 8] = {};
     size_t last_tx_414_len_ = 0;
     bool external_echo_ref_ = false;
+    int16_t rx_414_fifo_[256] = {};
+    int16_t echo_414_fifo_[256] = {};
+    size_t rx_414_fifo_len_ = 0;
+    bool rx_414_skip_symbol_ = false;
+    bool rx_414_extra_symbol_ = false;
     float dc_est_ = 0.0f;
     int16_t fir_hist_[10] = {};
     int16_t raw_hist_[4 * kRx414SymLen] = {};
     int16_t rx_hist_[4 * kRx414SymLen] = {};
-    size_t rx_sym_offset_ = 0;
+    int32_t rx_sym_offset_ = 0;
     int64_t cp_corr_acc_[kRx414SymLen + 1] = {};
     uint8_t cp_acquire_syms_ = 0;
     uint8_t cp_train_syms_ = 0;
@@ -331,6 +344,14 @@ private:
     float timing_error_ = 0;
     ComplexF sample_phase_[kRx414NumTones] = {};
     ComplexF timing_ref_[kDsNumTones] = {};
+    ComplexF timing_corr_[kRx414NumTones] = {};
+    ComplexF drift_step_[kRx414NumTones] = {};
+    bool medley_drift_ref_valid_ = false;
+    uint32_t medley_drift_next_ = 0;
+    uint32_t c_reverb3_drift_syms_ = 0;
+    bool r_rates_preamble_locked_ = false;
+    int8_t r_preamble_last_bit_ = -1;
+    uint8_t r_preamble_run_ = 0;
     TimeEchoCanceller tdec_;
 
     // Initialization training / messaging state
@@ -345,6 +366,7 @@ private:
     uint32_t rx_syms_ = 0;
     RPhase r_rx_phase_ = RPhase::None;
     uint32_t r_rx_syms_ = 0;
+    uint8_t c_segue_confirm_ = 0;
     uint8_t r_tx_msg_[512] = {};
     size_t r_tx_msg_len_ = 0;
     size_t r_tx_msg_pos_ = 0;
@@ -403,6 +425,7 @@ private:
     uint8_t bits_rx_[kDsNumTones] = {};
     uint16_t gain_tx_[kDsNumTones] = {};
     uint16_t gain_rx_[kDsNumTones] = {};
+    float inv_gain_rx_[kDsNumTones] = {};
     uint16_t gsync_tx_ = kNominalGainQ11;
     uint16_t gsync_rx_ = kNominalGainQ11;
     uint8_t k_tx_ = 1, k_rx_ = 1;

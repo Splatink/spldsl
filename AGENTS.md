@@ -8,6 +8,13 @@ Include all changes made for the task and leave unrelated changes untouched. If 
 
 No fake commands or fake arguments in the CLI, ever. Every CLI command, subcommand, and argument must correspond to real hardware, transport-layer, or protocol behavior — never invent meaningless parameters (such as phone numbers on a direct point-to-point copper link) or simulate fake link state.
 
+## G.994.1 / G.992.2 standards compliance (router interoperability)
+
+Keep the ITU-T G.994.1 (A43) handshake and ITU-T G.992.2 (G.lite Annex A) initialization, framing, modulation, and Showtime behavior standards-compliant enough that a real commercial ADSL router (specifically a TP-Link TD-W8961N) can also sync to the Master (ATU-C) later.
+
+- Do not break standard G.994.1 A43 signaling, CL/CLR/MS/ACK message framing, standard G.992.2 ATU-C/ATU-R state transitions, REVERB/SEGUE/MEDLEY/RATES/MSG/B&G wire formats, or Showtime DMT/RS/ATM framing to work around Pico-to-Pico issues.
+- Any SPLDSL-specific narrow-band (414 kHz) accommodation for the Pico 2 W remote must be strictly gated on the G.994.1 SPLDSL non-standard capability negotiation so a standards-compliant router talking to the Master gets standard G.992.2 Annex A behavior.
+
 ## Console compatibility
 
 Use Cisco IOS / IOS XE router console behavior as the reference for shared commands. Verify uncertain syntax, prompts and side effects against Cisco documentation or a real device. Keep the SPLDSL identity and describe hardware-specific differences in README.md.

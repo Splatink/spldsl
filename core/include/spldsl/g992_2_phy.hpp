@@ -57,14 +57,19 @@ struct ComplexF {
     float im;
 };
 
+// Pre-initializes all SRAM twiddle, narrowband FFT/IFFT, GF(256), and odd-QAM tables at boot.
+void init_phy_tables();
+
 // ======================== Real-Valued FFT / IFFT (64-pt & 256-pt) ========================
 // Real IFFT: takes Hermitian-symmetric half-spectrum `tones[0..N/2-1]` (tones[0].re = DC,
 // tones[0].im = Nyquist) and produces `N` real time-domain samples in `out_q15` (with optional CP).
 void real_ifft_256(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale = 1.0f);
+void real_ifft_256_narrow_ds(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale = 1.0f);
 void real_ifft_128(const ComplexF tones[64], int16_t out_time[128], float scale = 1.0f);
 void real_fft_256(const int16_t in_time[kDsFftN], ComplexF tones[kDsNumTones]);
 
 void real_ifft_64(const ComplexF tones[kUsNumTones], int16_t out_time[kUsFftN], float scale = 1.0f);
+void real_ifft_64_narrow_us(const ComplexF tones[kUsNumTones], int16_t out_time[kUsFftN], float scale = 1.0f);
 void real_fft_64(const int16_t in_time[kUsFftN], ComplexF tones[kUsNumTones]);
 void real_fft_96(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones],
                  size_t first = 0, size_t last = kRx414NumTones - 1,

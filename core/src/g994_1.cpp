@@ -801,11 +801,24 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 break;
 
             case State::R_Flags2:
+                if (cleardown_bauds_ > 0) {
+                    // Hold brief R-SILENT2 cleardown silence (~74 ms) after seeing C-GALF2
+                    // so ATU-C finishes C-GALF2 and is inside C-SILENT2 before we enter
+                    // G.992.2 WaitPilot (prevents C-GALF2 tone 64 false-triggering C-PILOT1).
+                    out_tx_silent = true;
+                    if (++cleardown_bauds_ >= 40) {
+                        negotiated_g992_2_a_ = true;
+                        enter_state(State::Complete);
+                    }
+                    break;
+                }
                 out_tx_silent = false;
                 out_tx_phase_flip = next_tx_bit();
                 // Detecting Galfs or silence from ATU-C ends our flags after a bounded time.
-                if ((hdlc_.galf_count() - galf_start_count_) >= 2 || silent_detect_bauds_ >= 8 ||
-                    state_bauds_ >= 220) {
+                if ((hdlc_.galf_count() - galf_start_count_) >= 2) {
+                    out_tx_silent = true;
+                    cleardown_bauds_ = 1;
+                } else if (silent_detect_bauds_ >= 8 || state_bauds_ >= 220) {
                     negotiated_g992_2_a_ = true;
                     enter_state(State::Complete);
                 }
