@@ -109,8 +109,28 @@ void SerialConsole::on_net_log(const char* msg, uint64_t now_us) {
 }
 
 void SerialConsole::on_icmp_reply(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t /*ttl*/, uint64_t now_us) {
-    if (!ip_ping_active_ || !ip_ping_waiting_) return;
+    if (!ip_ping_active_ || !ip_ping_waiting_ || ip_ping_is_v6_) return;
     if (src_ip != ip_ping_dst_ || id != ip_ping_id_ || seq != ip_ping_seq_) return;
+    ip_ping_waiting_ = false;
+    ++ip_ping_ok_;
+    uint32_t rtt_ms = (now_us >= ip_ping_sent_us_)
+                          ? static_cast<uint32_t>((now_us - ip_ping_sent_us_) / 1000ULL)
+                          : 0;
+    if (ip_ping_ok_ == 1 || rtt_ms < ip_ping_rtt_min_ms_) ip_ping_rtt_min_ms_ = rtt_ms;
+    if (rtt_ms > ip_ping_rtt_max_ms_) ip_ping_rtt_max_ms_ = rtt_ms;
+    ip_ping_rtt_sum_ms_ += rtt_ms;
+    if (monitor_view_ == MonitorView::None) write_str("!");
+    if (ip_ping_sent_ >= ip_ping_total_) {
+        cli_finish_ip_ping(now_us, false);
+        if (session_active_ && monitor_view_ == MonitorView::None) cli_print_prompt();
+    } else {
+        ip_ping_next_send_us_ = now_us + 250000ULL;
+    }
+}
+
+void SerialConsole::on_icmp6_reply(const ipv6::Ipv6Addr& src_ip, uint16_t id, uint16_t seq, uint8_t /*hop_limit*/, uint64_t now_us) {
+    if (!ip_ping_active_ || !ip_ping_waiting_ || !ip_ping_is_v6_) return;
+    if (src_ip != ip_ping_dst6_ || id != ip_ping_id_ || seq != ip_ping_seq_) return;
     ip_ping_waiting_ = false;
     ++ip_ping_ok_;
     uint32_t rtt_ms = (now_us >= ip_ping_sent_us_)

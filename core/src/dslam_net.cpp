@@ -331,7 +331,10 @@ void DslamNet::init(const DslamConfig& cfg,
     aal5_rx_overflow_ = false;
     stats_ = {};
     active_encap_ = (cfg_.encap == AtmEncap::VcMux) ? AtmEncap::VcMux : AtmEncap::LlcSnap;
+    ipv6::make_eui64_iid(cfg_.ac_mac, our_iid_);
     for (auto& e : napt_) e = NaptEntry{};
+    for (auto& e : ndp_proxy_) e = NdpProxyEntry{};
+    for (auto& e : nat66_) e = Nat66Entry{};
     reset_ppp_session(false);
 }
 
@@ -339,7 +342,10 @@ void DslamNet::set_config(const DslamConfig& cfg) {
     const bool pvc_changed = (cfg.vpi != cfg_.vpi || cfg.vci != cfg_.vci ||
                               cfg.enabled != cfg_.enabled ||
                               cfg.local_ip != cfg_.local_ip || cfg.peer_ip != cfg_.peer_ip);
+    const bool ipv6_changed = (cfg.ipv6_mode != cfg_.ipv6_mode ||
+                               cfg.ipv6_ula_prefix != cfg_.ipv6_ula_prefix);
     cfg_ = cfg;
+    ipv6::make_eui64_iid(cfg_.ac_mac, our_iid_);
     if (cfg_.encap != AtmEncap::Auto) {
         active_encap_ = cfg_.encap;
     }
@@ -351,15 +357,50 @@ void DslamNet::set_config(const DslamConfig& cfg) {
         }
         reset_ppp_session(false);
         for (auto& e : napt_) e = NaptEntry{};
+        flush_ndp_proxy();
+        for (auto& e : nat66_) e = Nat66Entry{};
+    } else if (ipv6_changed) {
+        flush_ndp_proxy();
+        for (auto& e : nat66_) e = Nat66Entry{};
+        if (cfg_.ipv6_mode == ipv6::Ipv6Mode::Disabled) {
+            if (session_id_ != 0 && (ipv6cp_our_acked_ || ipv6cp_peer_acked_)) {
+                uint8_t term[4] = {kPppTermReq, ppp_next_id_++, 0, 4};
+                send_ppp_packet(kPppProtoIpv6cp, term, sizeof(term));
+            }
+            ipv6cp_our_acked_ = false;
+            ipv6cp_peer_acked_ = false;
+            ipv6cp_rejected_ = false;
+            ra_timer_us_ = 0;
+        } else if (session_id_ != 0 && ppp_state_ >= PppState::IpcpNegotiating) {
+            if (!ipv6cp_our_acked_ && !ipv6cp_peer_acked_) {
+                ipv6cp_rejected_ = false;
+                ipv6cp_retries_ = 0;
+                ipv6cp_timer_us_ = 1; // trigger send on next tick
+            } else {
+                ra_timer_us_ = 1; // trigger fresh RA on next tick
+            }
+        }
     }
 }
 
 void DslamNet::set_wan_state(const WanState& wan) {
-    const bool ip_changed = (wan.ip != wan_.ip || !wan.up);
+    const bool ip4_changed = (wan.ip != wan_.ip || !wan.up);
+    const bool ip6_changed = (wan.ipv6_up != wan_.ipv6_up ||
+                              wan.ipv6_addr != wan_.ipv6_addr ||
+                              wan.ipv6_prefix != wan_.ipv6_prefix ||
+                              wan.ipv6_dns1 != wan_.ipv6_dns1 ||
+                              wan.ipv6_dns2 != wan_.ipv6_dns2);
     wan_ = wan;
-    if (ip_changed) {
+    if (ip4_changed) {
         // Flush NAPT translations bound to an old WAN IP.
         for (auto& e : napt_) e = NaptEntry{};
+    }
+    if (ip6_changed) {
+        flush_ndp_proxy();
+        for (auto& e : nat66_) e = Nat66Entry{};
+        if (ipv6cp_our_acked_ && ipv6cp_peer_acked_) {
+            ra_timer_us_ = 1; // re-advertise RA with updated DNS/prefix state on next tick
+        }
     }
 }
 
@@ -375,6 +416,8 @@ void DslamNet::on_dsl_link_state(bool showtime, uint64_t now_us) {
         }
         reset_ppp_session(false);
         for (auto& e : napt_) e = NaptEntry{};
+        flush_ndp_proxy();
+        for (auto& e : nat66_) e = Nat66Entry{};
     }
     (void)now_us;
 }
@@ -676,8 +719,17 @@ void DslamNet::reset_ppp_session(bool keep_discovery) {
     auth_timer_us_ = 0;
     ipcp_our_acked_ = false;
     ipcp_peer_acked_ = false;
+    ipcp_logged_up_ = false;
     ipcp_retries_ = 0;
     ipcp_timer_us_ = 0;
+    std::memset(peer_iid_, 0, sizeof(peer_iid_));
+    ipv6cp_our_acked_ = false;
+    ipv6cp_peer_acked_ = false;
+    ipv6cp_rejected_ = false;
+    ipv6cp_retries_ = 0;
+    ipv6cp_timer_us_ = 0;
+    ra_timer_us_ = 0;
+    last_delegated_prefix_ = {};
     session_up_us_ = 0;
     if (!keep_discovery) {
         std::memset(peer_mac_, 0, sizeof(peer_mac_));
@@ -705,6 +757,8 @@ void DslamNet::clear_pppoe_session(uint64_t now_us) {
     }
     reset_ppp_session(false);
     for (auto& e : napt_) e = NaptEntry{};
+    flush_ndp_proxy();
+    for (auto& e : nat66_) e = Nat66Entry{};
 }
 
 void DslamNet::clear_counters() {
@@ -792,6 +846,8 @@ void DslamNet::handle_pppoe_discovery(const uint8_t src_mac[6], const uint8_t* p
         // Tear down any previous session cleanly before allocating a new one.
         if (session_id_ != 0) {
             for (auto& e : napt_) e = NaptEntry{};
+            flush_ndp_proxy();
+            for (auto& e : nat66_) e = Nat66Entry{};
         }
         reset_ppp_session(true);
         std::memcpy(peer_mac_, src_mac, 6);
@@ -819,6 +875,8 @@ void DslamNet::handle_pppoe_discovery(const uint8_t src_mac[6], const uint8_t* p
                       static_cast<unsigned>(session_id_));
             reset_ppp_session(false);
             for (auto& e : napt_) e = NaptEntry{};
+            flush_ndp_proxy();
+            for (auto& e : nat66_) e = Nat66Entry{};
         }
     }
 }
@@ -858,12 +916,28 @@ void DslamNet::handle_pppoe_session(const uint8_t src_mac[6], const uint8_t* pkt
         if (ppp_state_ == PppState::IpcpNegotiating || ppp_state_ == PppState::Up) {
             handle_ipcp(data, data_len, now_us);
         }
+    } else if (proto == kPppProtoIpv6cp) {
+        if (cfg_.ipv6_mode == ipv6::Ipv6Mode::Disabled) {
+            if (ppp_state_ >= PppState::IpcpNegotiating) {
+                send_lcp_proto_reject(proto, data, data_len);
+            }
+        } else if (ppp_state_ == PppState::IpcpNegotiating || ppp_state_ == PppState::Up) {
+            handle_ipv6cp(data, data_len, now_us);
+        }
     } else if (proto == kPppProtoIp) {
-        if (ppp_state_ == PppState::Up) {
+        if (ipcp_our_acked_ && ipcp_peer_acked_) {
             handle_ppp_ipv4(data, data_len, now_us);
         }
+    } else if (proto == kPppProtoIpv6) {
+        if (cfg_.ipv6_mode == ipv6::Ipv6Mode::Disabled) {
+            if (ppp_state_ >= PppState::IpcpNegotiating) {
+                send_lcp_proto_reject(proto, data, data_len);
+            }
+        } else if (ipv6cp_our_acked_ && ipv6cp_peer_acked_) {
+            handle_ppp_ipv6(data, data_len, now_us);
+        }
     } else if (ppp_state_ >= PppState::IpcpNegotiating) {
-        // Politely reject IPv6CP (0x8057), CCP (0x80FD), etc. so the router does not stall.
+        // Politely reject unsupported NCPs (CCP 0x80FD, etc.) so the router does not stall.
         send_lcp_proto_reject(proto, data, data_len);
     }
 }
@@ -973,8 +1047,30 @@ void DslamNet::enter_ipcp_phase(uint64_t now_us) {
     ppp_state_ = PppState::IpcpNegotiating;
     ipcp_our_acked_ = false;
     ipcp_peer_acked_ = false;
+    ipcp_logged_up_ = false;
     ipcp_retries_ = 0;
     send_ipcp_conf_req(now_us);
+
+    ipv6cp_our_acked_ = false;
+    ipv6cp_peer_acked_ = false;
+    ipv6cp_rejected_ = false;
+    ipv6cp_retries_ = 0;
+    if (cfg_.ipv6_mode != ipv6::Ipv6Mode::Disabled) {
+        send_ipv6cp_conf_req(now_us);
+    }
+}
+
+void DslamNet::send_ipv6cp_conf_req(uint64_t now_us, bool retransmit) {
+    uint8_t pkt[16];
+    if (!retransmit) ipv6cp_req_id_ = ppp_next_id_++;
+    pkt[0] = kPppConfReq;
+    pkt[1] = ipv6cp_req_id_;
+    write_be16(pkt + 2, 14);
+    pkt[4] = 1;  // Interface-Identifier (RFC 5072)
+    pkt[5] = 10; // option length
+    std::memcpy(pkt + 6, our_iid_, 8);
+    send_ppp_packet(kPppProtoIpv6cp, pkt, 14);
+    ipv6cp_timer_us_ = now_us + kPppRetryUs;
 }
 
 void DslamNet::send_ipcp_conf_req(uint64_t now_us, bool retransmit) {
@@ -1009,6 +1105,9 @@ void DslamNet::handle_lcp(const uint8_t* data, size_t len, uint64_t now_us) {
             lcp_peer_acked_ = false;
             ipcp_our_acked_ = false;
             ipcp_peer_acked_ = false;
+            ipv6cp_our_acked_ = false;
+            ipv6cp_peer_acked_ = false;
+            ipv6cp_rejected_ = false;
             lcp_retries_ = 0;
             send_lcp_conf_req(now_us);
         }
@@ -1138,6 +1237,16 @@ void DslamNet::handle_lcp(const uint8_t* data, size_t len, uint64_t now_us) {
                 reset_ppp_session(false);
             }
         }
+    } else if (code == kPppProtoRej) {
+        if (plen >= 6) {
+            const uint16_t rej_proto = read_be16(data + 4);
+            if (rej_proto == kPppProtoIpv6cp || rej_proto == kPppProtoIpv6) {
+                // IPv4-only peer politely rejected IPv6CP; stop retrying without harming IPv4.
+                ipv6cp_rejected_ = true;
+                ipv6cp_our_acked_ = false;
+                ipv6cp_peer_acked_ = false;
+            }
+        }
     } else if (code == kPppTermReq) {
         uint8_t ack[4] = {kPppTermAck, id, 0, 4};
         send_ppp_packet(kPppProtoLcp, ack, sizeof(ack));
@@ -1146,6 +1255,8 @@ void DslamNet::handle_lcp(const uint8_t* data, size_t len, uint64_t now_us) {
         send_padt();
         reset_ppp_session(false);
         for (auto& e : napt_) e = NaptEntry{};
+        flush_ndp_proxy();
+        for (auto& e : nat66_) e = Nat66Entry{};
     } else if (code == kPppEchoReq) {
         if (plen >= 8) {
             uint8_t reply[64];
@@ -1321,9 +1432,13 @@ void DslamNet::handle_chap(const uint8_t* data, size_t len, uint64_t now_us) {
 }
 
 void DslamNet::check_ipcp_open(uint64_t now_us) {
-    if (ipcp_our_acked_ && ipcp_peer_acked_ && ppp_state_ != PppState::Up) {
+    if (!ipcp_our_acked_ || !ipcp_peer_acked_) return;
+    if (ppp_state_ != PppState::Up) {
         ppp_state_ = PppState::Up;
         session_up_us_ = now_us;
+    }
+    if (!ipcp_logged_up_) {
+        ipcp_logged_up_ = true;
         char peer_str[16];
         format_ipv4(cfg_.peer_ip, peer_str, sizeof(peer_str));
         log_event("%%PPPOE-5-SESSION_UP: Session %u user '%s' IP %s",
@@ -1438,9 +1553,157 @@ void DslamNet::handle_ipcp(const uint8_t* data, size_t len, uint64_t now_us) {
     } else if (code == kPppTermReq) {
         uint8_t ack[4] = {kPppTermAck, id, 0, 4};
         send_ppp_packet(kPppProtoIpcp, ack, sizeof(ack));
-        ppp_state_ = PppState::IpcpNegotiating;
         ipcp_our_acked_ = false;
         ipcp_peer_acked_ = false;
+        if (!ipv6cp_our_acked_ || !ipv6cp_peer_acked_) {
+            ppp_state_ = PppState::IpcpNegotiating;
+        }
+    }
+}
+
+void DslamNet::check_ipv6cp_open(uint64_t now_us) {
+    if (!ipv6cp_our_acked_ || !ipv6cp_peer_acked_) return;
+    if (ppp_state_ != PppState::Up) {
+        ppp_state_ = PppState::Up;
+        session_up_us_ = now_us;
+    }
+    if (ra_timer_us_ == 0) {
+        bool is_glob = false;
+        const ipv6::Ipv6Addr pfx = active_delegated_prefix(&is_glob);
+        char pfx_s[48];
+        ipv6::format_ipv6(pfx, pfx_s, sizeof(pfx_s));
+        log_event("%%PPPOE-5-IPV6CP_UP: Session %u IPv6CP up (prefix %s/64 %s)",
+                  static_cast<unsigned>(session_id_), pfx_s,
+                  ipv6::ipv6_mode_name(cfg_.ipv6_mode));
+        send_ppp_ra(ipv6::kAllNodesLinkLocal, now_us);
+    }
+}
+
+void DslamNet::handle_ipv6cp(const uint8_t* data, size_t len, uint64_t now_us) {
+    if (len < 4) return;
+    const uint8_t code = data[0];
+    const uint8_t id = data[1];
+    const uint16_t plen = read_be16(data + 2);
+    if (plen < 4 || plen > len) return;
+    ++stats_.ipv6cp_rx;
+
+    const uint8_t* opts = data + 4;
+    const size_t opts_len = static_cast<size_t>(plen) - 4;
+
+    if (code == kPppConfReq) {
+        uint8_t rej_buf[64];
+        size_t rej_len = 0;
+        uint8_t nak_buf[32];
+        size_t nak_len = 0;
+        uint8_t proposed_iid[8] = {};
+        bool saw_iid = false;
+
+        size_t pos = 0;
+        while (pos + 2 <= opts_len) {
+            const uint8_t otype = opts[pos];
+            const uint8_t olen = opts[pos + 1];
+            if (olen < 2 || pos + olen > opts_len) return;
+            if (otype == 1 && olen == 10) {
+                saw_iid = true;
+                std::memcpy(proposed_iid, opts + pos + 2, 8);
+                bool all_zero = true;
+                for (int i = 0; i < 8; ++i) {
+                    if (proposed_iid[i] != 0) all_zero = false;
+                }
+                if (all_zero || std::memcmp(proposed_iid, our_iid_, 8) == 0) {
+                    uint8_t sug[8];
+                    std::memcpy(sug, our_iid_, 8);
+                    sug[7] ^= 0x01u;
+                    if (sug[7] == 0 && sug[6] == 0) sug[7] = 2;
+                    if (nak_len + 10 <= sizeof(nak_buf)) {
+                        nak_buf[nak_len++] = 1;
+                        nak_buf[nak_len++] = 10;
+                        std::memcpy(nak_buf + nak_len, sug, 8);
+                        nak_len += 8;
+                    }
+                }
+            } else {
+                if (rej_len + olen <= sizeof(rej_buf)) {
+                    std::memcpy(rej_buf + rej_len, opts + pos, olen);
+                    rej_len += olen;
+                }
+            }
+            pos += olen;
+        }
+
+        uint8_t reply[96];
+        if (rej_len > 0) {
+            reply[0] = kPppConfRej;
+            reply[1] = id;
+            write_be16(reply + 2, static_cast<uint16_t>(4 + rej_len));
+            std::memcpy(reply + 4, rej_buf, rej_len);
+            send_ppp_packet(kPppProtoIpv6cp, reply, 4 + rej_len);
+        } else if (nak_len > 0) {
+            reply[0] = kPppConfNak;
+            reply[1] = id;
+            write_be16(reply + 2, static_cast<uint16_t>(4 + nak_len));
+            std::memcpy(reply + 4, nak_buf, nak_len);
+            send_ppp_packet(kPppProtoIpv6cp, reply, 4 + nak_len);
+        } else {
+            if (saw_iid) {
+                std::memcpy(peer_iid_, proposed_iid, 8);
+            } else {
+                std::memcpy(peer_iid_, our_iid_, 8);
+                peer_iid_[7] ^= 0x01u;
+            }
+            reply[0] = kPppConfAck;
+            reply[1] = id;
+            write_be16(reply + 2, plen);
+            if (opts_len > 0 && 4 + opts_len <= sizeof(reply)) {
+                std::memcpy(reply + 4, opts, opts_len);
+                send_ppp_packet(kPppProtoIpv6cp, reply, plen);
+            } else if (opts_len == 0) {
+                send_ppp_packet(kPppProtoIpv6cp, reply, 4);
+            }
+            ipv6cp_peer_acked_ = true;
+            ipv6cp_rejected_ = false;
+            check_ipv6cp_open(now_us);
+        }
+    } else if (code == kPppConfAck) {
+        if (id == ipv6cp_req_id_) {
+            ipv6cp_our_acked_ = true;
+            check_ipv6cp_open(now_us);
+        }
+    } else if (code == kPppConfNak) {
+        if (id == ipv6cp_req_id_) {
+            size_t pos = 0;
+            while (pos + 2 <= opts_len) {
+                const uint8_t otype = opts[pos];
+                const uint8_t olen = opts[pos + 1];
+                if (olen < 2 || pos + olen > opts_len) break;
+                if (otype == 1 && olen == 10) {
+                    bool all_zero = true;
+                    for (int i = 0; i < 8; ++i) {
+                        if (opts[pos + 2 + i] != 0) all_zero = false;
+                    }
+                    if (!all_zero) {
+                        std::memcpy(our_iid_, opts + pos + 2, 8);
+                    }
+                }
+                pos += olen;
+            }
+            send_ipv6cp_conf_req(now_us);
+        }
+    } else if (code == kPppConfRej) {
+        if (id == ipv6cp_req_id_) {
+            ipv6cp_rejected_ = true;
+        }
+    } else if (code == kPppTermReq) {
+        uint8_t ack[4] = {kPppTermAck, id, 0, 4};
+        send_ppp_packet(kPppProtoIpv6cp, ack, sizeof(ack));
+        ipv6cp_our_acked_ = false;
+        ipv6cp_peer_acked_ = false;
+        ra_timer_us_ = 0;
+        flush_ndp_proxy();
+        for (auto& e : nat66_) e = Nat66Entry{};
+        if (!ipcp_our_acked_ || !ipcp_peer_acked_) {
+            ppp_state_ = PppState::IpcpNegotiating;
+        }
     }
 }
 
@@ -1449,6 +1712,21 @@ void DslamNet::tick(uint64_t now_us) {
     for (size_t i = 0; i < kMaxNaptEntries; ++i) {
         if (napt_[i].used && is_napt_expired(napt_[i], now_us)) {
             napt_[i].used = false;
+        }
+    }
+    // Expire idle NAT66 entries.
+    for (size_t i = 0; i < kMaxNat66Entries; ++i) {
+        if (nat66_[i].used && is_nat66_expired(nat66_[i], now_us)) {
+            nat66_[i].used = false;
+        }
+    }
+    // Expire idle NDP Proxy entries (and remove CYW43 hardware multicast filters).
+    for (size_t i = 0; i < kMaxNdpProxyEntries; ++i) {
+        if (ndp_proxy_[i].used && now_us >= ndp_proxy_[i].last_seen_us &&
+            (now_us - ndp_proxy_[i].last_seen_us) > kNdpProxyTimeoutUs) {
+            const ipv6::Ipv6Addr old_addr = ndp_proxy_[i].addr;
+            ndp_proxy_[i].used = false;
+            update_ndp_mcast_filter(old_addr, false);
         }
     }
 
@@ -1475,15 +1753,33 @@ void DslamNet::tick(uint64_t now_us) {
                 reset_ppp_session(false);
             }
         }
-    } else if (ppp_state_ == PppState::IpcpNegotiating) {
+    } else if (ppp_state_ == PppState::IpcpNegotiating || ppp_state_ == PppState::Up) {
         if (!ipcp_our_acked_ && now_us >= ipcp_timer_us_) {
             if (++ipcp_retries_ > kPppMaxRetries) {
-                send_lcp_term_req();
-                send_padt();
-                reset_ppp_session(false);
+                if (!ipv6cp_our_acked_ || !ipv6cp_peer_acked_) {
+                    send_lcp_term_req();
+                    send_padt();
+                    reset_ppp_session(false);
+                    return;
+                }
             } else {
                 send_ipcp_conf_req(now_us, true);
             }
+        }
+        if (cfg_.ipv6_mode != ipv6::Ipv6Mode::Disabled &&
+            !ipv6cp_our_acked_ && !ipv6cp_rejected_ &&
+            ipv6cp_timer_us_ != 0 && now_us >= ipv6cp_timer_us_) {
+            if (++ipv6cp_retries_ > kPppMaxRetries) {
+                // Peer didn't answer IPv6CP; leave IPv4 running cleanly.
+                ipv6cp_rejected_ = true;
+            } else {
+                send_ipv6cp_conf_req(now_us, ipv6cp_retries_ > 1);
+            }
+        }
+        if (cfg_.ipv6_mode != ipv6::Ipv6Mode::Disabled &&
+            ipv6cp_our_acked_ && ipv6cp_peer_acked_ &&
+            ra_timer_us_ != 0 && now_us >= ra_timer_us_) {
+            send_ppp_ra(ipv6::kAllNodesLinkLocal, now_us);
         }
     }
 
@@ -1495,6 +1791,8 @@ void DslamNet::tick(uint64_t now_us) {
             send_padt();
             reset_ppp_session(false);
             for (auto& e : napt_) e = NaptEntry{};
+            flush_ndp_proxy();
+            for (auto& e : nat66_) e = Nat66Entry{};
             return;
         }
         ++echo_missed_;
@@ -2100,9 +2398,1004 @@ bool DslamNet::on_wan_rx_ipv4(const uint8_t* ip_pkt, size_t len, uint64_t now_us
     return true;
 }
 
+// =============================================================================
+// IPv6: RA, DHCPv6-PD Server, NDP Proxy, NAT66, Forwarding
+// =============================================================================
+
+ipv6::Ipv6Addr DslamNet::active_delegated_prefix(bool* out_is_global) const {
+    if (cfg_.ipv6_mode == ipv6::Ipv6Mode::NdpProxy &&
+        wan_.ipv6_up && !wan_.ipv6_prefix.is_zero()) {
+        if (out_is_global) *out_is_global = true;
+        return wan_.ipv6_prefix;
+    }
+    if (out_is_global) *out_is_global = false;
+    return cfg_.ipv6_ula_prefix.is_zero() ? ipv6::kDefaultUlaPrefix : cfg_.ipv6_ula_prefix;
+}
+
+void DslamNet::effective_ipv6_dns(ipv6::Ipv6Addr& dns1, ipv6::Ipv6Addr& dns2) const {
+    auto is_routable = [](const ipv6::Ipv6Addr& a) {
+        return !a.is_zero() && !a.is_link_local() && !a.is_multicast() && !a.is_loopback();
+    };
+    dns1 = {};
+    dns2 = {};
+    if (is_routable(wan_.ipv6_dns1)) {
+        dns1 = wan_.ipv6_dns1;
+        if (is_routable(wan_.ipv6_dns2)) dns2 = wan_.ipv6_dns2;
+        return;
+    }
+    if (is_routable(wan_.ipv6_dns2)) {
+        dns1 = wan_.ipv6_dns2;
+        return;
+    }
+    // Upstream RDNSS was missing or link-local (unroutable behind Master); advertise
+    // globally routable public IPv6 resolvers when WAN IPv6 forwarding is active.
+    if (cfg_.ipv6_mode != ipv6::Ipv6Mode::UlaOnly && wan_.ipv6_up) {
+        dns1 = ipv6::kFallbackDns6Primary;
+        dns2 = ipv6::kFallbackDns6Secondary;
+    }
+}
+
+bool DslamNet::is_peer_ipv6_dest(const ipv6::Ipv6Addr& dst) const {
+    if (!ipv6cp_our_acked_ || !ipv6cp_peer_acked_ || cfg_.ipv6_mode == ipv6::Ipv6Mode::Disabled) {
+        return false;
+    }
+    const ipv6::Ipv6Addr peer_ll = ipv6::make_link_local(peer_iid_);
+    if (dst == peer_ll) return true;
+    if (find_ndp_proxy_const(dst) != nullptr) return true;
+
+    bool is_glob = false;
+    const ipv6::Ipv6Addr pfx = active_delegated_prefix(&is_glob);
+    if (!pfx.is_zero() && dst.same_prefix64(pfx)) {
+        if (is_glob && dst == wan_.ipv6_addr) return false;
+        if (!is_glob && dst == ipv6::make_prefix64_host1(pfx)) return false;
+        return true;
+    }
+    return false;
+}
+
+bool DslamNet::send_ipv6_to_pppoe(const uint8_t* pkt, size_t len) {
+    if (!ipv6cp_our_acked_ || !ipv6cp_peer_acked_ || len < ipv6::kIpv6HdrLen || len > peer_mru_) {
+        return false;
+    }
+    const size_t reserve = (len <= 160) ? kCtrlReserveCells : kBulkReserveCells;
+    if (send_ppp_packet(kPppProtoIpv6, pkt, len, reserve)) {
+        ++stats_.ppp_ipv6_tx;
+        return true;
+    }
+    return false;
+}
+
+bool DslamNet::send_local_ipv6_to_peer(const uint8_t* ipv6_pkt, size_t len, uint64_t now_us) {
+    (void)now_us;
+    return send_ipv6_to_pppoe(ipv6_pkt, len);
+}
+
+void DslamNet::send_ppp_ra(const ipv6::Ipv6Addr& dst, uint64_t now_us) {
+    if (!ipv6cp_our_acked_ || !ipv6cp_peer_acked_ || cfg_.ipv6_mode == ipv6::Ipv6Mode::Disabled) {
+        return;
+    }
+
+    const ipv6::Ipv6Addr our_ll = ipv6::make_link_local(our_iid_);
+    ipv6::Ipv6Addr dns1{}, dns2{};
+    effective_ipv6_dns(dns1, dns2);
+
+    // ICMPv6 RA (16 B) + MTU option (8 B) + optional RDNSS option (8 + 16*n B).
+    uint8_t* pkt = tx_ip_buf_;
+    std::memset(pkt, 0, ipv6::kIpv6HdrLen + 64);
+
+    uint8_t* ra = pkt + ipv6::kIpv6HdrLen;
+    size_t ra_len = 16;
+    ra[0] = ipv6::kIcmp6RouterAdvert;
+    ra[1] = 0;
+    ra[4] = 64;   // Cur Hop Limit
+    ra[5] = 0x40; // Flags: M=0, O=1 (DHCPv6-PD / Other stateful config available)
+    write_be16(ra + 6, 1800); // Router Lifetime (1800 s)
+    // Reachable Time = 0, Retrans Timer = 0
+
+    // Option 5: MTU (8 bytes)
+    ra[ra_len + 0] = 5;
+    ra[ra_len + 1] = 1;
+    write_be32(ra + ra_len + 4, peer_mru_);
+    ra_len += 8;
+
+    // Option 25: RDNSS (RFC 8106)
+    const int ndns = (!dns1.is_zero() ? 1 : 0) + (!dns2.is_zero() ? 1 : 0);
+    if (ndns > 0) {
+        ra[ra_len + 0] = 25;
+        ra[ra_len + 1] = static_cast<uint8_t>(1 + 2 * ndns);
+        write_be32(ra + ra_len + 4, 1800); // lifetime
+        std::memcpy(ra + ra_len + 8, dns1.b, 16);
+        if (ndns == 2) {
+            std::memcpy(ra + ra_len + 24, dns2.b, 16);
+        }
+        ra_len += static_cast<size_t>(8 + 16 * ndns);
+    }
+
+    // IPv6 header
+    pkt[0] = 0x60;
+    write_be16(pkt + 4, static_cast<uint16_t>(ra_len));
+    pkt[6] = ipv6::kNextHdrIcmp6;
+    pkt[7] = 255; // Hop Limit MUST be 255 for NDP/RA
+    std::memcpy(pkt + 8, our_ll.b, 16);
+    std::memcpy(pkt + 24, dst.b, 16);
+
+    const uint16_t csum = ipv6::ipv6_upper_checksum(our_ll.b, dst.b, ipv6::kNextHdrIcmp6, ra, ra_len);
+    write_be16(ra + 2, csum);
+
+    if (send_ipv6_to_pppoe(pkt, ipv6::kIpv6HdrLen + ra_len)) {
+        ++stats_.ra_tx;
+    }
+    ra_timer_us_ = now_us + kRaIntervalUs;
+}
+
+void DslamNet::handle_ppp_dhcp6(const uint8_t* ipv6_pkt, size_t len, uint64_t now_us) {
+    (void)now_us;
+    if (len < ipv6::kIpv6HdrLen + 8 + 4) return;
+    const uint8_t* udp = ipv6_pkt + ipv6::kIpv6HdrLen;
+    const uint16_t sport = read_be16(udp);
+    const uint16_t udp_len = read_be16(udp + 4);
+    if (udp_len < 12 || ipv6::kIpv6HdrLen + udp_len > len) return;
+
+    const uint8_t* msg = udp + 8;
+    const size_t msg_len = static_cast<size_t>(udp_len) - 8;
+    const uint8_t msg_type = msg[0];
+    if (msg_type != ipv6::kDhcp6Solicit &&
+        msg_type != ipv6::kDhcp6Request &&
+        msg_type != ipv6::kDhcp6Renew &&
+        msg_type != ipv6::kDhcp6Rebind &&
+        msg_type != ipv6::kDhcp6Release &&
+        msg_type != ipv6::kDhcp6InfoReq) {
+        return;
+    }
+    ++stats_.dhcp6_rx;
+
+    const uint8_t* client_id = nullptr;
+    uint16_t client_id_len = 0;
+    bool has_ia_pd = false;
+    uint32_t ia_pd_id = 0;
+    bool rapid_commit = false;
+
+    size_t pos = 4;
+    while (pos + 4 <= msg_len) {
+        const uint16_t ocode = read_be16(msg + pos);
+        const uint16_t olen = read_be16(msg + pos + 2);
+        pos += 4;
+        if (pos + olen > msg_len) break;
+        if (ocode == ipv6::kDhcp6OptClientId && olen > 0 && olen <= 64) {
+            client_id = msg + pos;
+            client_id_len = olen;
+        } else if (ocode == ipv6::kDhcp6OptIaPd && olen >= 12) {
+            has_ia_pd = true;
+            ia_pd_id = read_be32(msg + pos);
+        } else if (ocode == ipv6::kDhcp6OptRapidCommit) {
+            rapid_commit = true;
+        }
+        pos += olen;
+    }
+
+    if (!client_id && msg_type != ipv6::kDhcp6InfoReq) return;
+
+    uint8_t reply_type = ipv6::kDhcp6Reply;
+    if (msg_type == ipv6::kDhcp6Solicit && !rapid_commit) {
+        reply_type = ipv6::kDhcp6Advertise;
+    }
+
+    const ipv6::Ipv6Addr our_ll = ipv6::make_link_local(our_iid_);
+    ipv6::Ipv6Addr dst_ip{};
+    std::memcpy(dst_ip.b, ipv6_pkt + 8, 16);
+
+    bool is_glob = false;
+    const ipv6::Ipv6Addr pfx = active_delegated_prefix(&is_glob);
+    ipv6::Ipv6Addr dns1{}, dns2{};
+    effective_ipv6_dns(dns1, dns2);
+
+    uint8_t* out = tx_ip_buf_;
+    std::memset(out, 0, ipv6::kIpv6HdrLen + 8);
+    uint8_t* d6 = out + ipv6::kIpv6HdrLen + 8;
+    const size_t d6_cap = sizeof(tx_ip_buf_) - ipv6::kIpv6HdrLen - 8;
+    size_t off = 0;
+
+    d6[0] = reply_type;
+    d6[1] = msg[1];
+    d6[2] = msg[2];
+    d6[3] = msg[3];
+    off = 4;
+
+    auto add_opt = [&](uint16_t code, const uint8_t* val, uint16_t vlen) {
+        if (off + 4 + vlen > d6_cap) return;
+        write_be16(d6 + off, code);
+        write_be16(d6 + off + 2, vlen);
+        if (vlen > 0 && val) std::memcpy(d6 + off + 4, val, vlen);
+        off += 4 + vlen;
+    };
+
+    // Option 1: Client ID
+    if (client_id && client_id_len > 0) {
+        add_opt(ipv6::kDhcp6OptClientId, client_id, client_id_len);
+    }
+
+    // Option 2: Server ID (DUID-LL: type=3, hwtype=1, ac_mac)
+    uint8_t server_duid[10];
+    write_be16(server_duid + 0, 3);
+    write_be16(server_duid + 2, 1);
+    std::memcpy(server_duid + 4, cfg_.ac_mac, 6);
+    add_opt(ipv6::kDhcp6OptServerId, server_duid, sizeof(server_duid));
+
+    if (msg_type == ipv6::kDhcp6Solicit && rapid_commit) {
+        add_opt(ipv6::kDhcp6OptRapidCommit, nullptr, 0);
+    }
+
+    // Option 25: IA_PD + nested Option 26: IAPREFIX
+    if (has_ia_pd && msg_type != ipv6::kDhcp6InfoReq) {
+        // In NdpProxy mode before Wlan0 acquires a global /64, issue a short-lived ULA
+        // delegation (T1=10s) so the CPE quickly upgrades to the global /64 once Wi-Fi is up.
+        const bool short_fallback = (cfg_.ipv6_mode == ipv6::Ipv6Mode::NdpProxy && !is_glob);
+        const uint32_t t1 = (msg_type == ipv6::kDhcp6Release) ? 0u : (short_fallback ? 10u : 1800u);
+        const uint32_t t2 = (msg_type == ipv6::kDhcp6Release) ? 0u : (short_fallback ? 20u : 2880u);
+        const uint32_t pref_lft = (msg_type == ipv6::kDhcp6Release) ? 0u : (short_fallback ? 30u : 3600u);
+        const uint32_t valid_lft = (msg_type == ipv6::kDhcp6Release) ? 0u : (short_fallback ? 60u : 7200u);
+
+        uint8_t iapd[12 + 4 + 25];
+        write_be32(iapd + 0, ia_pd_id);
+        write_be32(iapd + 4, t1);
+        write_be32(iapd + 8, t2);
+        // Nested Option 26: IAPREFIX (25 bytes payload)
+        write_be16(iapd + 12, ipv6::kDhcp6OptIaPrefix);
+        write_be16(iapd + 14, 25);
+        write_be32(iapd + 16, pref_lft);
+        write_be32(iapd + 20, valid_lft);
+        iapd[24] = 64; // prefix-length
+        std::memcpy(iapd + 25, pfx.b, 16);
+        add_opt(ipv6::kDhcp6OptIaPd, iapd, sizeof(iapd));
+
+        if (msg_type == ipv6::kDhcp6Request || msg_type == ipv6::kDhcp6Renew ||
+            msg_type == ipv6::kDhcp6Rebind || (msg_type == ipv6::kDhcp6Solicit && rapid_commit)) {
+            if (last_delegated_prefix_ != pfx) {
+                last_delegated_prefix_ = pfx;
+                char pfx_s[48];
+                ipv6::format_ipv6(pfx, pfx_s, sizeof(pfx_s));
+                log_event("%%DHCP6-5-PD_GRANT: Delegated %s/64 (%s) to session %u",
+                          pfx_s, is_glob ? "global" : "ULA", static_cast<unsigned>(session_id_));
+            }
+        }
+    }
+
+    // Option 23: DNS Recursive Name Servers
+    if (!dns1.is_zero()) {
+        uint8_t dns_buf[32];
+        std::memcpy(dns_buf, dns1.b, 16);
+        uint16_t dlen = 16;
+        if (!dns2.is_zero()) {
+            std::memcpy(dns_buf + 16, dns2.b, 16);
+            dlen = 32;
+        }
+        add_opt(ipv6::kDhcp6OptDnsServers, dns_buf, dlen);
+    }
+
+    const size_t out_udp_len = 8 + off;
+    const size_t out_total_len = ipv6::kIpv6HdrLen + out_udp_len;
+
+    // IPv6 header
+    out[0] = 0x60;
+    write_be16(out + 4, static_cast<uint16_t>(out_udp_len));
+    out[6] = ipv6::kNextHdrUdp;
+    out[7] = 64;
+    std::memcpy(out + 8, our_ll.b, 16);
+    std::memcpy(out + 24, dst_ip.b, 16);
+
+    // UDP header
+    uint8_t* oudp = out + ipv6::kIpv6HdrLen;
+    write_be16(oudp + 0, ipv6::kDhcp6ServerPort);
+    write_be16(oudp + 2, sport ? sport : ipv6::kDhcp6ClientPort);
+    write_be16(oudp + 4, static_cast<uint16_t>(out_udp_len));
+    write_be16(oudp + 6, 0);
+    uint16_t ucsum = ipv6::ipv6_upper_checksum(our_ll.b, dst_ip.b, ipv6::kNextHdrUdp, oudp, out_udp_len);
+    if (ucsum == 0) ucsum = 0xFFFFu;
+    write_be16(oudp + 6, ucsum);
+
+    if (send_ipv6_to_pppoe(out, out_total_len)) {
+        ++stats_.dhcp6_tx;
+    }
+}
+
+void DslamNet::handle_local_ipv6_icmp(const uint8_t* pkt, size_t len, uint64_t now_us) {
+    if (len < ipv6::kIpv6HdrLen + 8) return;
+    const uint8_t* icmp = pkt + ipv6::kIpv6HdrLen;
+    const size_t icmp_len = len - ipv6::kIpv6HdrLen;
+    if (icmp[0] == ipv6::kIcmp6EchoReply && icmp[1] == 0) {
+        if (icmp6_reply_fn_) {
+            ipv6::Ipv6Addr src{};
+            std::memcpy(src.b, pkt + 8, 16);
+            icmp6_reply_fn_(src, read_be16(icmp + 4), read_be16(icmp + 6), pkt[7], now_us, wan_ipv6_user_);
+        }
+        return;
+    }
+    if (icmp[0] != ipv6::kIcmp6EchoRequest || icmp[1] != 0) return;
+
+    const size_t reply_len = std::min<size_t>(len, sizeof(tx_ip_buf_));
+    if (reply_len > peer_mru_) return;
+    std::memcpy(tx_ip_buf_, pkt, reply_len);
+
+    // Swap src and dst, set Hop Limit = 64.
+    std::memcpy(tx_ip_buf_ + 8, pkt + 24, 16);
+    std::memcpy(tx_ip_buf_ + 24, pkt + 8, 16);
+    tx_ip_buf_[7] = 64;
+    write_be16(tx_ip_buf_ + 4, static_cast<uint16_t>(reply_len - ipv6::kIpv6HdrLen));
+
+    uint8_t* ricmp = tx_ip_buf_ + ipv6::kIpv6HdrLen;
+    ricmp[0] = ipv6::kIcmp6EchoReply;
+    ricmp[1] = 0;
+    write_be16(ricmp + 2, 0);
+    const uint16_t csum = ipv6::ipv6_upper_checksum(tx_ip_buf_ + 8, tx_ip_buf_ + 24,
+                                                    ipv6::kNextHdrIcmp6, ricmp, icmp_len);
+    write_be16(ricmp + 2, csum);
+
+    ++stats_.ipv6_local_icmp;
+    send_ipv6_to_pppoe(tx_ip_buf_, reply_len);
+}
+
+void DslamNet::send_icmp6_time_exceeded_ppp(const uint8_t* orig_pkt, size_t orig_len) {
+    const size_t max_quote = std::min<size_t>(orig_len, 1280u - ipv6::kIpv6HdrLen - 8u);
+    const size_t quote_len = std::min<size_t>(max_quote, sizeof(tx_ip_buf_) - ipv6::kIpv6HdrLen - 8u);
+    const size_t icmp_len = 8 + quote_len;
+    const size_t total_len = ipv6::kIpv6HdrLen + icmp_len;
+    if (total_len > peer_mru_) return;
+
+    const ipv6::Ipv6Addr src = ipv6::make_link_local(our_iid_);
+    uint8_t* out = tx_ip_buf_;
+    std::memset(out, 0, ipv6::kIpv6HdrLen + 8);
+    out[0] = 0x60;
+    write_be16(out + 4, static_cast<uint16_t>(icmp_len));
+    out[6] = ipv6::kNextHdrIcmp6;
+    out[7] = 64;
+    std::memcpy(out + 8, src.b, 16);
+    std::memcpy(out + 24, orig_pkt + 8, 16);
+
+    uint8_t* icmp = out + ipv6::kIpv6HdrLen;
+    icmp[0] = ipv6::kIcmp6TimeExceeded;
+    icmp[1] = 0; // Hop limit exceeded in transit
+    std::memcpy(icmp + 8, orig_pkt, quote_len);
+    write_be16(icmp + 2, ipv6::ipv6_upper_checksum(out + 8, out + 24, ipv6::kNextHdrIcmp6, icmp, icmp_len));
+    send_ipv6_to_pppoe(out, total_len);
+}
+
+void DslamNet::send_icmp6_pkt_too_big_ppp(const uint8_t* orig_pkt, size_t orig_len, uint32_t mtu) {
+    const size_t max_quote = std::min<size_t>(orig_len, 1280u - ipv6::kIpv6HdrLen - 8u);
+    const size_t quote_len = std::min<size_t>(max_quote, sizeof(tx_ip_buf_) - ipv6::kIpv6HdrLen - 8u);
+    const size_t icmp_len = 8 + quote_len;
+    const size_t total_len = ipv6::kIpv6HdrLen + icmp_len;
+    if (total_len > peer_mru_) return;
+
+    const ipv6::Ipv6Addr src = ipv6::make_link_local(our_iid_);
+    uint8_t* out = tx_ip_buf_;
+    std::memset(out, 0, ipv6::kIpv6HdrLen + 8);
+    out[0] = 0x60;
+    write_be16(out + 4, static_cast<uint16_t>(icmp_len));
+    out[6] = ipv6::kNextHdrIcmp6;
+    out[7] = 64;
+    std::memcpy(out + 8, src.b, 16);
+    std::memcpy(out + 24, orig_pkt + 8, 16);
+
+    uint8_t* icmp = out + ipv6::kIpv6HdrLen;
+    icmp[0] = ipv6::kIcmp6PacketTooBig;
+    icmp[1] = 0;
+    write_be32(icmp + 4, mtu);
+    std::memcpy(icmp + 8, orig_pkt, quote_len);
+    write_be16(icmp + 2, ipv6::ipv6_upper_checksum(out + 8, out + 24, ipv6::kNextHdrIcmp6, icmp, icmp_len));
+    send_ipv6_to_pppoe(out, total_len);
+}
+
+void DslamNet::send_icmp6_pkt_too_big_wan(const uint8_t* orig_pkt, size_t orig_len, uint32_t mtu) {
+    if (!wan_tx_ipv6_fn_ || !wan_.ipv6_up || wan_.ipv6_addr.is_zero()) return;
+    const size_t max_quote = std::min<size_t>(orig_len, 1280u - ipv6::kIpv6HdrLen - 8u);
+    const size_t quote_len = std::min<size_t>(max_quote, sizeof(tx_ip_buf_) - ipv6::kIpv6HdrLen - 8u);
+    const size_t icmp_len = 8 + quote_len;
+    const size_t total_len = ipv6::kIpv6HdrLen + icmp_len;
+
+    ipv6::Ipv6Addr orig_src{};
+    std::memcpy(orig_src.b, orig_pkt + 8, 16);
+
+    uint8_t* out = tx_ip_buf_;
+    std::memset(out, 0, ipv6::kIpv6HdrLen + 8);
+    out[0] = 0x60;
+    write_be16(out + 4, static_cast<uint16_t>(icmp_len));
+    out[6] = ipv6::kNextHdrIcmp6;
+    out[7] = 64;
+    std::memcpy(out + 8, wan_.ipv6_addr.b, 16);
+    std::memcpy(out + 24, orig_src.b, 16);
+
+    uint8_t* icmp = out + ipv6::kIpv6HdrLen;
+    icmp[0] = ipv6::kIcmp6PacketTooBig;
+    icmp[1] = 0;
+    write_be32(icmp + 4, mtu);
+    std::memcpy(icmp + 8, orig_pkt, quote_len);
+    write_be16(icmp + 2, ipv6::ipv6_upper_checksum(out + 8, out + 24, ipv6::kNextHdrIcmp6, icmp, icmp_len));
+
+    const ipv6::Ipv6Addr next_hop =
+        (!wan_.ipv6_prefix.is_zero() && orig_src.same_prefix64(wan_.ipv6_prefix)) ? orig_src : wan_.ipv6_gateway;
+    wan_tx_ipv6_fn_(out, total_len, next_hop, wan_ipv6_user_);
+}
+
+void DslamNet::update_ndp_mcast_filter(const ipv6::Ipv6Addr& addr, bool add) {
+    if (!wan_mcast_fn_) return;
+    if (!add) {
+        // Keep multicast filter active if another NDP proxy entry or Master's own Wlan0 address
+        // shares the same low 24 bits.
+        auto same_low24 = [&](const ipv6::Ipv6Addr& o) {
+            return o.b[13] == addr.b[13] && o.b[14] == addr.b[14] && o.b[15] == addr.b[15];
+        };
+        if (!wan_.ipv6_addr.is_zero() && same_low24(wan_.ipv6_addr)) return;
+        if (!wan_.ipv6_ll.is_zero() && same_low24(wan_.ipv6_ll)) return;
+        for (const auto& e : ndp_proxy_) {
+            if (e.used && same_low24(e.addr)) return;
+        }
+    }
+    const ipv6::Ipv6Addr sn = ipv6::make_solicited_node_mcast(addr);
+    uint8_t mac[6];
+    ipv6::make_mcast_mac(sn, mac);
+    wan_mcast_fn_(mac, add, wan_ipv6_user_);
+}
+
+void DslamNet::flush_ndp_proxy() {
+    for (auto& e : ndp_proxy_) {
+        if (e.used) {
+            const ipv6::Ipv6Addr old = e.addr;
+            e = NdpProxyEntry{};
+            update_ndp_mcast_filter(old, false);
+        }
+    }
+}
+
+NdpProxyEntry* DslamNet::register_ndp_proxy(const ipv6::Ipv6Addr& addr, uint64_t now_us) {
+    if (addr.is_zero() || addr.is_multicast() || addr.is_link_local()) return nullptr;
+    if (wan_.ipv6_prefix.is_zero() || !addr.same_prefix64(wan_.ipv6_prefix)) return nullptr;
+    if (addr == wan_.ipv6_addr || addr == wan_.ipv6_ll) return nullptr;
+
+    NdpProxyEntry* free_slot = nullptr;
+    NdpProxyEntry* oldest = &ndp_proxy_[0];
+    for (size_t i = 0; i < kMaxNdpProxyEntries; ++i) {
+        NdpProxyEntry& e = ndp_proxy_[i];
+        if (e.used) {
+            if (e.addr == addr) {
+                e.last_seen_us = now_us;
+                return &e;
+            }
+            if (e.last_seen_us < oldest->last_seen_us) oldest = &e;
+        } else if (!free_slot) {
+            free_slot = &e;
+        }
+    }
+
+    NdpProxyEntry* slot = free_slot ? free_slot : oldest;
+    if (slot->used) {
+        const ipv6::Ipv6Addr evicted = slot->addr;
+        *slot = NdpProxyEntry{};
+        update_ndp_mcast_filter(evicted, false);
+    }
+    slot->used = true;
+    slot->addr = addr;
+    slot->last_seen_us = now_us;
+    update_ndp_mcast_filter(addr, true);
+    return slot;
+}
+
+NdpProxyEntry* DslamNet::find_ndp_proxy(const ipv6::Ipv6Addr& addr, uint64_t now_us) {
+    for (size_t i = 0; i < kMaxNdpProxyEntries; ++i) {
+        NdpProxyEntry& e = ndp_proxy_[i];
+        if (!e.used) continue;
+        if (now_us >= e.last_seen_us && (now_us - e.last_seen_us) > kNdpProxyTimeoutUs) {
+            const ipv6::Ipv6Addr old = e.addr;
+            e.used = false;
+            update_ndp_mcast_filter(old, false);
+            continue;
+        }
+        if (e.addr == addr) return &e;
+    }
+    return nullptr;
+}
+
+const NdpProxyEntry* DslamNet::find_ndp_proxy_const(const ipv6::Ipv6Addr& addr) const {
+    for (size_t i = 0; i < kMaxNdpProxyEntries; ++i) {
+        if (ndp_proxy_[i].used && ndp_proxy_[i].addr == addr) return &ndp_proxy_[i];
+    }
+    return nullptr;
+}
+
+void DslamNet::send_proxy_na_wan(const ipv6::Ipv6Addr& target, const ipv6::Ipv6Addr& ns_src) {
+    if (!wan_tx_ipv6_fn_) return;
+    const ipv6::Ipv6Addr src = !wan_.ipv6_ll.is_zero() ? wan_.ipv6_ll : wan_.ipv6_addr;
+    if (src.is_zero()) return;
+    const bool solicited = !ns_src.is_zero();
+    const ipv6::Ipv6Addr dst = solicited ? ns_src : ipv6::kAllNodesLinkLocal;
+
+    uint8_t na[ipv6::kIpv6HdrLen + 32];
+    std::memset(na, 0, sizeof(na));
+    na[0] = 0x60;
+    write_be16(na + 4, 32);
+    na[6] = ipv6::kNextHdrIcmp6;
+    na[7] = 255; // Hop Limit MUST be 255
+    std::memcpy(na + 8, src.b, 16);
+    std::memcpy(na + 24, dst.b, 16);
+
+    uint8_t* icmp = na + ipv6::kIpv6HdrLen;
+    icmp[0] = ipv6::kIcmp6NeighborAdvert;
+    icmp[1] = 0;
+    // Flags: Router=1 (0x80), Solicited=1 if unicast NS (0x40), Override=1 (0x20)
+    icmp[4] = solicited ? 0xE0u : 0xA0u;
+    std::memcpy(icmp + 8, target.b, 16);
+    // Option Type 2: Target Link-Layer Address (Master Wlan0 MAC)
+    icmp[24] = 2;
+    icmp[25] = 1;
+    std::memcpy(icmp + 26, wan_.wan_mac, 6);
+    write_be16(icmp + 2, ipv6::ipv6_upper_checksum(src.b, dst.b, ipv6::kNextHdrIcmp6, icmp, 32));
+
+    if (wan_tx_ipv6_fn_(na, sizeof(na), dst, wan_ipv6_user_)) {
+        ++stats_.ndp_na_tx;
+    }
+}
+
+bool DslamNet::is_nat66_expired(const Nat66Entry& e, uint64_t now_us) const {
+    if (!e.used) return true;
+    uint64_t timeout = kNaptUdpTimeoutUs;
+    if (e.next_hdr == ipv6::kNextHdrTcp) {
+        timeout = (e.tcp_state == 1) ? kNaptTcpEstTimeoutUs : kNaptTcpInitTimeoutUs;
+    } else if (e.next_hdr == ipv6::kNextHdrIcmp6) {
+        timeout = kNaptIcmpTimeoutUs;
+    }
+    return (now_us >= e.last_used_us) && ((now_us - e.last_used_us) > timeout);
+}
+
+uint16_t DslamNet::alloc_nat66_port(uint8_t next_hdr) {
+    const uint16_t span = static_cast<uint16_t>(kNaptPortMax - kNaptPortMin + 1);
+    for (uint16_t attempt = 0; attempt < span; ++attempt) {
+        const uint16_t cand = next_nat66_port_++;
+        if (next_nat66_port_ > kNaptPortMax || next_nat66_port_ < kNaptPortMin) {
+            next_nat66_port_ = kNaptPortMin;
+        }
+        bool clash = false;
+        for (size_t i = 0; i < kMaxNat66Entries; ++i) {
+            if (nat66_[i].used && nat66_[i].next_hdr == next_hdr && nat66_[i].mapped_port == cand) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) return cand;
+    }
+    return 0;
+}
+
+Nat66Entry* DslamNet::find_or_alloc_nat66_out(uint8_t next_hdr, const ipv6::Ipv6Addr& inner_ip, uint16_t inner_port,
+                                              const ipv6::Ipv6Addr& remote_ip, uint16_t remote_port, uint64_t now_us) {
+    Nat66Entry* free_slot = nullptr;
+    Nat66Entry* oldest = &nat66_[0];
+
+    for (size_t i = 0; i < kMaxNat66Entries; ++i) {
+        Nat66Entry& e = nat66_[i];
+        if (e.used && is_nat66_expired(e, now_us)) e.used = false;
+        if (e.used) {
+            if (e.next_hdr == next_hdr && e.inner_ip == inner_ip && e.inner_port == inner_port &&
+                (next_hdr == ipv6::kNextHdrUdp || (e.remote_ip == remote_ip && e.remote_port == remote_port))) {
+                e.last_used_us = now_us;
+                return &e;
+            }
+            if (e.last_used_us < oldest->last_used_us) oldest = &e;
+        } else if (!free_slot) {
+            free_slot = &e;
+        }
+    }
+
+    Nat66Entry* slot = free_slot ? free_slot : oldest;
+    const uint16_t mport = alloc_nat66_port(next_hdr);
+    if (mport == 0) return nullptr;
+
+    *slot = Nat66Entry{};
+    slot->used = true;
+    slot->next_hdr = next_hdr;
+    slot->inner_ip = inner_ip;
+    slot->inner_port = inner_port;
+    slot->remote_ip = remote_ip;
+    slot->remote_port = remote_port;
+    slot->mapped_port = mport;
+    slot->last_used_us = now_us;
+    return slot;
+}
+
+Nat66Entry* DslamNet::find_nat66_in(uint8_t next_hdr, uint16_t mapped_port,
+                                    const ipv6::Ipv6Addr& remote_ip, uint16_t remote_port, uint64_t now_us) {
+    for (size_t i = 0; i < kMaxNat66Entries; ++i) {
+        Nat66Entry& e = nat66_[i];
+        if (!e.used) continue;
+        if (is_nat66_expired(e, now_us)) {
+            e.used = false;
+            continue;
+        }
+        if (e.next_hdr != next_hdr || e.mapped_port != mapped_port) continue;
+        if (next_hdr == ipv6::kNextHdrTcp) {
+            if (e.remote_ip != remote_ip || e.remote_port != remote_port) continue;
+        } else if (next_hdr == ipv6::kNextHdrIcmp6) {
+            if (e.remote_ip != remote_ip) continue;
+        }
+        e.last_used_us = now_us;
+        return &e;
+    }
+    return nullptr;
+}
+
+void DslamNet::handle_ppp_ipv6(const uint8_t* pkt, size_t len, uint64_t now_us) {
+    if (len < ipv6::kIpv6HdrLen) return;
+    if ((pkt[0] >> 4) != 6) return;
+    const uint16_t plen = read_be16(pkt + 4);
+    const size_t total_len = ipv6::kIpv6HdrLen + plen;
+    if (total_len > len || total_len > sizeof(tx_ip_buf_)) return;
+
+    ++stats_.ppp_ipv6_rx;
+
+    const uint8_t next_hdr = pkt[6];
+    const uint8_t hop_limit = pkt[7];
+    ipv6::Ipv6Addr src{}, dst{};
+    std::memcpy(src.b, pkt + 8, 16);
+    std::memcpy(dst.b, pkt + 24, 16);
+
+    const ipv6::Ipv6Addr our_ll = ipv6::make_link_local(our_iid_);
+    const ipv6::Ipv6Addr ula_local = ipv6::make_prefix64_host1(
+        cfg_.ipv6_ula_prefix.is_zero() ? ipv6::kDefaultUlaPrefix : cfg_.ipv6_ula_prefix);
+
+    // 1. ICMPv6 Router Solicitation (Type 133) -> reply with RA on PPP.
+    if (next_hdr == ipv6::kNextHdrIcmp6 && plen >= 8) {
+        const uint8_t itype = pkt[ipv6::kIpv6HdrLen];
+        if (itype == ipv6::kIcmp6RouterSolicit) {
+            ++stats_.rs_rx;
+            const ipv6::Ipv6Addr ra_dst = src.is_zero() ? ipv6::kAllNodesLinkLocal : src;
+            send_ppp_ra(ra_dst, now_us);
+            return;
+        }
+    }
+
+    // 2. DHCPv6 Server on PPP (UDP dst port 547, to ff02::1:2 or our link-local).
+    if (next_hdr == ipv6::kNextHdrUdp && plen >= 12) {
+        const uint16_t dport = read_be16(pkt + ipv6::kIpv6HdrLen + 2);
+        if (dport == ipv6::kDhcp6ServerPort &&
+            (dst == ipv6::kAllDhcpRelayServers || dst == our_ll)) {
+            handle_ppp_dhcp6(pkt, total_len, now_us);
+            return;
+        }
+    }
+
+    // 3. Local ICMPv6 delivery (to Master's PPP link-local, Master's Wlan0 IPv6, or ULA ::1).
+    const bool is_local = (dst == our_ll) ||
+                          (!wan_.ipv6_addr.is_zero() && dst == wan_.ipv6_addr) ||
+                          (cfg_.ipv6_mode != ipv6::Ipv6Mode::NdpProxy && dst == ula_local);
+    if (is_local) {
+        if (next_hdr == ipv6::kNextHdrIcmp6) {
+            handle_local_ipv6_icmp(pkt, total_len, now_us);
+        }
+        return;
+    }
+
+    // Do not forward link-local, multicast, loopback, or unspecified destinations.
+    if (dst.is_zero() || dst.is_multicast() || dst.is_link_local() || dst.is_loopback() ||
+        src.is_zero() || src.is_multicast() || src.is_link_local()) {
+        ++stats_.ipv6_drops;
+        return;
+    }
+
+    // UlaOnly mode does not forward to WAN.
+    if (cfg_.ipv6_mode == ipv6::Ipv6Mode::UlaOnly) {
+        ++stats_.ipv6_drops;
+        return;
+    }
+
+    if (!wan_.ipv6_up || wan_.ipv6_gateway.is_zero() || !wan_tx_ipv6_fn_) {
+        ++stats_.ipv6_drops;
+        return;
+    }
+
+    if (hop_limit <= 1) {
+        send_icmp6_time_exceeded_ppp(pkt, total_len);
+        return;
+    }
+
+    if (total_len > 1500) {
+        send_icmp6_pkt_too_big_ppp(pkt, total_len, 1500);
+        ++stats_.ipv6_drops;
+        return;
+    }
+
+    std::memcpy(tx_ip_buf_, pkt, total_len);
+    tx_ip_buf_[7] = static_cast<uint8_t>(hop_limit - 1);
+
+    const uint16_t mru_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
+    const uint16_t max_mss = std::min<uint16_t>(mru_mss, 1024);
+    if (next_hdr == ipv6::kNextHdrTcp) {
+        if (ipv6::ipv6_clamp_tcp_mss(tx_ip_buf_, total_len, max_mss)) {
+            ++stats_.mss_clamped;
+        }
+    }
+
+    const ipv6::Ipv6Addr next_hop =
+        (!wan_.ipv6_prefix.is_zero() && dst.same_prefix64(wan_.ipv6_prefix)) ? dst : wan_.ipv6_gateway;
+
+    // 4a. NDP Proxy mode: register downstream global source IPv6 and forward natively.
+    if (cfg_.ipv6_mode == ipv6::Ipv6Mode::NdpProxy) {
+        if (wan_.ipv6_prefix.is_zero() || !src.same_prefix64(wan_.ipv6_prefix) || src == wan_.ipv6_addr) {
+            ++stats_.ipv6_drops;
+            return;
+        }
+        NdpProxyEntry* pe = register_ndp_proxy(src, now_us);
+        if (!pe) {
+            ++stats_.ipv6_drops;
+            return;
+        }
+        if (wan_tx_ipv6_fn_(tx_ip_buf_, total_len, next_hop, wan_ipv6_user_)) {
+            ++pe->pkts_out;
+            ++stats_.ipv6_fwd_out;
+        } else {
+            ++stats_.ipv6_drops;
+        }
+        return;
+    }
+
+    // 4b. NAT66 mode: masquerade downstream ULA packet onto Master's Wlan0 global IPv6.
+    if (cfg_.ipv6_mode == ipv6::Ipv6Mode::Nat66) {
+        if (wan_.ipv6_addr.is_zero()) {
+            ++stats_.ipv6_drops;
+            return;
+        }
+        Nat66Entry* entry = nullptr;
+        if (next_hdr == ipv6::kNextHdrTcp) {
+            if (plen < 20) { ++stats_.ipv6_drops; return; }
+            uint8_t* tcp = tx_ip_buf_ + ipv6::kIpv6HdrLen;
+            const uint16_t sport = read_be16(tcp);
+            const uint16_t dport = read_be16(tcp + 2);
+            entry = find_or_alloc_nat66_out(next_hdr, src, sport, dst, dport, now_us);
+            if (!entry) { ++stats_.ipv6_drops; return; }
+            const uint8_t flags = tcp[13];
+            if (flags & 0x05u) entry->tcp_state = 2;
+            else if ((flags & 0x10u) && !(flags & 0x02u)) entry->tcp_state = 1;
+
+            std::memcpy(tx_ip_buf_ + 8, wan_.ipv6_addr.b, 16);
+            write_be16(tcp, entry->mapped_port);
+            uint16_t csum = read_be16(tcp + 16);
+            csum = ipv6::ipv6_csum_update_addr(csum, src.b, wan_.ipv6_addr.b);
+            csum = ipv6::ipv6_csum_update_u16(csum, sport, entry->mapped_port);
+            write_be16(tcp + 16, csum);
+        } else if (next_hdr == ipv6::kNextHdrUdp) {
+            if (plen < 8) { ++stats_.ipv6_drops; return; }
+            uint8_t* udp = tx_ip_buf_ + ipv6::kIpv6HdrLen;
+            const uint16_t sport = read_be16(udp);
+            const uint16_t dport = read_be16(udp + 2);
+            entry = find_or_alloc_nat66_out(next_hdr, src, sport, dst, dport, now_us);
+            if (!entry) { ++stats_.ipv6_drops; return; }
+
+            std::memcpy(tx_ip_buf_ + 8, wan_.ipv6_addr.b, 16);
+            write_be16(udp, entry->mapped_port);
+            uint16_t csum = read_be16(udp + 6);
+            csum = ipv6::ipv6_csum_update_addr(csum, src.b, wan_.ipv6_addr.b);
+            csum = ipv6::ipv6_csum_update_u16(csum, sport, entry->mapped_port);
+            if (csum == 0) csum = 0xFFFFu;
+            write_be16(udp + 6, csum);
+        } else if (next_hdr == ipv6::kNextHdrIcmp6) {
+            if (plen < 8) { ++stats_.ipv6_drops; return; }
+            uint8_t* icmp = tx_ip_buf_ + ipv6::kIpv6HdrLen;
+            if (icmp[0] != ipv6::kIcmp6EchoRequest) { ++stats_.ipv6_drops; return; }
+            const uint16_t icmp_id = read_be16(icmp + 4);
+            entry = find_or_alloc_nat66_out(next_hdr, src, icmp_id, dst, 0, now_us);
+            if (!entry) { ++stats_.ipv6_drops; return; }
+
+            std::memcpy(tx_ip_buf_ + 8, wan_.ipv6_addr.b, 16);
+            write_be16(icmp + 4, entry->mapped_port);
+            uint16_t csum = read_be16(icmp + 2);
+            csum = ipv6::ipv6_csum_update_addr(csum, src.b, wan_.ipv6_addr.b);
+            csum = ipv6::ipv6_csum_update_u16(csum, icmp_id, entry->mapped_port);
+            write_be16(icmp + 2, csum);
+        } else {
+            ++stats_.ipv6_drops;
+            return;
+        }
+
+        if (wan_tx_ipv6_fn_(tx_ip_buf_, total_len, next_hop, wan_ipv6_user_)) {
+            ++entry->pkts_out;
+            ++stats_.ipv6_fwd_out;
+        } else {
+            ++stats_.ipv6_drops;
+        }
+    }
+}
+
+bool DslamNet::on_wan_rx_ipv6(const uint8_t* ipv6_pkt, size_t len, uint64_t now_us) {
+    if (!ipv6cp_our_acked_ || !ipv6cp_peer_acked_ || cfg_.ipv6_mode == ipv6::Ipv6Mode::Disabled) {
+        return false;
+    }
+    if (!ipv6_pkt || len < ipv6::kIpv6HdrLen) return false;
+    if ((ipv6_pkt[0] >> 4) != 6) return false;
+    const uint16_t plen = read_be16(ipv6_pkt + 4);
+    const size_t total_len = ipv6::kIpv6HdrLen + plen;
+    if (total_len > len || total_len > sizeof(tx_ip_buf_)) return false;
+
+    const uint8_t next_hdr = ipv6_pkt[6];
+    const uint8_t hop_limit = ipv6_pkt[7];
+    ipv6::Ipv6Addr src{}, dst{};
+    std::memcpy(src.b, ipv6_pkt + 8, 16);
+    std::memcpy(dst.b, ipv6_pkt + 24, 16);
+
+    // 1. NDP Proxy: intercept Neighbor Solicitations for learned downstream hosts on Wlan0.
+    if (cfg_.ipv6_mode == ipv6::Ipv6Mode::NdpProxy &&
+        next_hdr == ipv6::kNextHdrIcmp6 && plen >= 24 &&
+        ipv6_pkt[ipv6::kIpv6HdrLen] == ipv6::kIcmp6NeighborSolicit) {
+        ipv6::Ipv6Addr target{};
+        std::memcpy(target.b, ipv6_pkt + ipv6::kIpv6HdrLen + 8, 16);
+        if (target != wan_.ipv6_addr && target != wan_.ipv6_ll) {
+            NdpProxyEntry* pe = find_ndp_proxy(target, now_us);
+            if (pe) {
+                ++pe->ns_proxied;
+                ++stats_.ndp_ns_proxied;
+                send_proxy_na_wan(target, src);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 2. NDP Proxy: forward unicast IPv6 packets destined to learned downstream hosts.
+    if (cfg_.ipv6_mode == ipv6::Ipv6Mode::NdpProxy) {
+        if (dst == wan_.ipv6_addr || dst.is_multicast() || dst.is_link_local()) return false;
+        NdpProxyEntry* pe = find_ndp_proxy(dst, now_us);
+        if (!pe) return false;
+
+        if (hop_limit <= 1) {
+            ++stats_.ipv6_drops;
+            return true;
+        }
+        if (total_len > peer_mru_) {
+            send_icmp6_pkt_too_big_wan(ipv6_pkt, total_len, peer_mru_);
+            ++stats_.ipv6_drops;
+            return true;
+        }
+
+        std::memcpy(tx_ip_buf_, ipv6_pkt, total_len);
+        tx_ip_buf_[7] = static_cast<uint8_t>(hop_limit - 1);
+        if (next_hdr == ipv6::kNextHdrTcp) {
+            const uint16_t mru_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
+            const uint16_t max_mss = std::min<uint16_t>(mru_mss, 1024);
+            if (ipv6::ipv6_clamp_tcp_mss(tx_ip_buf_, total_len, max_mss)) {
+                ++stats_.mss_clamped;
+            }
+        }
+        if (send_ipv6_to_pppoe(tx_ip_buf_, total_len)) {
+            ++pe->pkts_in;
+            ++stats_.ipv6_fwd_in;
+        } else {
+            ++stats_.ipv6_drops;
+        }
+        return true;
+    }
+
+    // 3. NAT66: reverse-translate return traffic addressed to Master's Wlan0 global IPv6.
+    if (cfg_.ipv6_mode == ipv6::Ipv6Mode::Nat66 && !wan_.ipv6_addr.is_zero() && dst == wan_.ipv6_addr) {
+        Nat66Entry* entry = nullptr;
+        bool is_icmp_err = false;
+        if (next_hdr == ipv6::kNextHdrTcp) {
+            if (plen < 20) return false;
+            const uint8_t* tcp = ipv6_pkt + ipv6::kIpv6HdrLen;
+            entry = find_nat66_in(next_hdr, read_be16(tcp + 2), src, read_be16(tcp), now_us);
+        } else if (next_hdr == ipv6::kNextHdrUdp) {
+            if (plen < 8) return false;
+            const uint8_t* udp = ipv6_pkt + ipv6::kIpv6HdrLen;
+            entry = find_nat66_in(next_hdr, read_be16(udp + 2), src, read_be16(udp), now_us);
+        } else if (next_hdr == ipv6::kNextHdrIcmp6) {
+            if (plen < 8) return false;
+            const uint8_t* icmp = ipv6_pkt + ipv6::kIpv6HdrLen;
+            if (icmp[0] == ipv6::kIcmp6EchoReply) {
+                entry = find_nat66_in(next_hdr, read_be16(icmp + 4), src, 0, now_us);
+            } else if (icmp[0] == ipv6::kIcmp6DestUnreach ||
+                       icmp[0] == ipv6::kIcmp6PacketTooBig ||
+                       icmp[0] == ipv6::kIcmp6TimeExceeded) {
+                if (plen >= 8 + ipv6::kIpv6HdrLen + 8) {
+                    const uint8_t* emb = icmp + 8;
+                    if ((emb[0] >> 4) == 6) {
+                        ipv6::Ipv6Addr esrc{}, edst{};
+                        std::memcpy(esrc.b, emb + 8, 16);
+                        std::memcpy(edst.b, emb + 24, 16);
+                        if (esrc == wan_.ipv6_addr) {
+                            const uint8_t enh = emb[6];
+                            const uint8_t* el4 = emb + ipv6::kIpv6HdrLen;
+                            if (enh == ipv6::kNextHdrTcp || enh == ipv6::kNextHdrUdp) {
+                                entry = find_nat66_in(enh, read_be16(el4), edst, read_be16(el4 + 2), now_us);
+                            } else if (enh == ipv6::kNextHdrIcmp6 && el4[0] == ipv6::kIcmp6EchoRequest) {
+                                entry = find_nat66_in(enh, read_be16(el4 + 4), edst, 0, now_us);
+                            }
+                            if (entry) is_icmp_err = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!entry) return false;
+
+        if (hop_limit <= 1) {
+            ++stats_.ipv6_drops;
+            return true;
+        }
+        if (total_len > peer_mru_) {
+            send_icmp6_pkt_too_big_wan(ipv6_pkt, total_len, peer_mru_);
+            ++stats_.ipv6_drops;
+            return true;
+        }
+
+        std::memcpy(tx_ip_buf_, ipv6_pkt, total_len);
+        tx_ip_buf_[7] = static_cast<uint8_t>(hop_limit - 1);
+        std::memcpy(tx_ip_buf_ + 24, entry->inner_ip.b, 16);
+
+        if (next_hdr == ipv6::kNextHdrTcp) {
+            uint8_t* tcp = tx_ip_buf_ + ipv6::kIpv6HdrLen;
+            const uint8_t flags = tcp[13];
+            if (flags & 0x05u) entry->tcp_state = 2;
+            else if ((flags & 0x12u) == 0x12u) entry->tcp_state = 1;
+
+            const uint16_t mru_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
+            const uint16_t max_mss = std::min<uint16_t>(mru_mss, 1024);
+            if (ipv6::ipv6_clamp_tcp_mss(tx_ip_buf_, total_len, max_mss)) {
+                ++stats_.mss_clamped;
+            }
+            write_be16(tcp + 2, entry->inner_port);
+            uint16_t csum = read_be16(tcp + 16);
+            csum = ipv6::ipv6_csum_update_addr(csum, wan_.ipv6_addr.b, entry->inner_ip.b);
+            csum = ipv6::ipv6_csum_update_u16(csum, entry->mapped_port, entry->inner_port);
+            write_be16(tcp + 16, csum);
+        } else if (next_hdr == ipv6::kNextHdrUdp) {
+            uint8_t* udp = tx_ip_buf_ + ipv6::kIpv6HdrLen;
+            write_be16(udp + 2, entry->inner_port);
+            uint16_t csum = read_be16(udp + 6);
+            csum = ipv6::ipv6_csum_update_addr(csum, wan_.ipv6_addr.b, entry->inner_ip.b);
+            csum = ipv6::ipv6_csum_update_u16(csum, entry->mapped_port, entry->inner_port);
+            if (csum == 0) csum = 0xFFFFu;
+            write_be16(udp + 6, csum);
+        } else if (next_hdr == ipv6::kNextHdrIcmp6 && !is_icmp_err) {
+            uint8_t* icmp = tx_ip_buf_ + ipv6::kIpv6HdrLen;
+            write_be16(icmp + 4, entry->inner_port);
+            uint16_t csum = read_be16(icmp + 2);
+            csum = ipv6::ipv6_csum_update_addr(csum, wan_.ipv6_addr.b, entry->inner_ip.b);
+            csum = ipv6::ipv6_csum_update_u16(csum, entry->mapped_port, entry->inner_port);
+            write_be16(icmp + 2, csum);
+        } else if (is_icmp_err) {
+            uint8_t* icmp = tx_ip_buf_ + ipv6::kIpv6HdrLen;
+            uint8_t* emb = icmp + 8;
+            uint8_t* el4 = emb + ipv6::kIpv6HdrLen;
+            std::memcpy(emb + 8, entry->inner_ip.b, 16);
+            if (entry->next_hdr == ipv6::kNextHdrTcp || entry->next_hdr == ipv6::kNextHdrUdp) {
+                write_be16(el4, entry->inner_port);
+            } else if (entry->next_hdr == ipv6::kNextHdrIcmp6) {
+                write_be16(el4 + 4, entry->inner_port);
+            }
+            write_be16(icmp + 2, 0);
+            write_be16(icmp + 2, ipv6::ipv6_upper_checksum(tx_ip_buf_ + 8, tx_ip_buf_ + 24,
+                                                           ipv6::kNextHdrIcmp6, icmp, plen));
+        }
+
+        if (send_ipv6_to_pppoe(tx_ip_buf_, total_len)) {
+            ++entry->pkts_in;
+            ++stats_.ipv6_fwd_in;
+        } else {
+            ++stats_.ipv6_drops;
+        }
+        return true;
+    }
+
+    return false;
+}
+
 DslamStats DslamNet::stats(uint64_t now_us) const {
     DslamStats out = stats_;
     out.ppp_state = ppp_state_;
+    out.ipcp_up = (ipcp_our_acked_ && ipcp_peer_acked_);
+    out.ipv6cp_up = (ipv6cp_our_acked_ && ipv6cp_peer_acked_);
+    out.ipv6_mode = cfg_.ipv6_mode;
+    std::memcpy(out.our_iid, our_iid_, 8);
+    std::memcpy(out.peer_iid, peer_iid_, 8);
+    bool is_glob = false;
+    out.delegated_prefix = active_delegated_prefix(&is_glob);
+    out.delegated_is_global = is_glob;
+    effective_ipv6_dns(out.ipv6_dns1, out.ipv6_dns2);
     out.active_encap = active_encap_;
     out.auth_proto = auth_proto_;
     out.session_id = session_id_;
@@ -2119,6 +3412,19 @@ DslamStats DslamNet::stats(uint64_t now_us) const {
         if (napt_[i].used && !is_napt_expired(napt_[i], now_us)) ++active;
     }
     out.napt_active = active;
+    uint32_t ndp_act = 0;
+    for (size_t i = 0; i < kMaxNdpProxyEntries; ++i) {
+        if (ndp_proxy_[i].used && (now_us < ndp_proxy_[i].last_seen_us ||
+                                   (now_us - ndp_proxy_[i].last_seen_us) <= kNdpProxyTimeoutUs)) {
+            ++ndp_act;
+        }
+    }
+    out.ndp_proxy_active = ndp_act;
+    uint32_t n66_act = 0;
+    for (size_t i = 0; i < kMaxNat66Entries; ++i) {
+        if (nat66_[i].used && !is_nat66_expired(nat66_[i], now_us)) ++n66_act;
+    }
+    out.nat66_active = n66_act;
     return out;
 }
 

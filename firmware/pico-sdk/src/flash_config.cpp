@@ -35,7 +35,9 @@ bool ops_erase(void*) {
 bool flash_config_load(PersistedConfig& out) {
     const auto* flash_ptr = reinterpret_cast<const uint8_t*>(XIP_BASE + kConfigFlashOffset);
     std::memcpy(&out, flash_ptr, sizeof(PersistedConfig));
-    return out.is_valid();
+    if (out.is_valid()) return true;
+    // Automatically migrate legacy PersistedConfig v7 (preserving saved Wi-Fi credentials & PVC).
+    return PersistedConfig::migrate_v7(flash_ptr, kConfigFlashBytes, out);
 }
 
 bool flash_config_save(const PersistedConfig& cfg) {

@@ -1463,6 +1463,168 @@ void test_master_dslam_wifi_cli() {
     std::printf("  [PASS] Master DSLAM & Slave CPE CLI, ICMP ping, config replay & role honesty\n");
 }
 
+void test_ipv6_cli_and_v7_migration() {
+    using namespace spldsl::ipv6;
+    uint64_t t = 5000000ULL;
+
+    // 1. PersistedConfig v7 -> v8 automatic migration preserves Wi-Fi creds and defaults IPv6 to NdpProxy!
+    PersistedConfigV7 v7{};
+    std::snprintf(v7.hostname, sizeof(v7.hostname), "MIGRATE-A");
+    v7.role = static_cast<uint8_t>(NodeRole::Master);
+    v7.wifi_admin_up = 1;
+    std::snprintf(v7.wifi_ssid, sizeof(v7.wifi_ssid), "HomeWiFi");
+    std::snprintf(v7.wifi_psk, sizeof(v7.wifi_psk), "supersecret123");
+    v7.dslam_vpi = 8;
+    v7.dslam_vci = 35;
+    std::snprintf(v7.ppp_accounts[0].username, sizeof(v7.ppp_accounts[0].username), "ote@ote.gr");
+    std::snprintf(v7.ppp_accounts[0].password, sizeof(v7.ppp_accounts[0].password), "pass123");
+    v7.crc32 = PersistedConfig::compute_crc32(reinterpret_cast<const uint8_t*>(&v7),
+                                              offsetof(PersistedConfigV7, crc32));
+
+    PersistedConfig migrated{};
+    assert(PersistedConfig::migrate_v7(reinterpret_cast<const uint8_t*>(&v7), sizeof(v7), migrated));
+    assert(migrated.is_valid());
+    assert(migrated.version == PersistedConfig::kVersion);
+    assert(std::strcmp(migrated.hostname, "MIGRATE-A") == 0);
+    assert(std::strcmp(migrated.wifi_ssid, "HomeWiFi") == 0);
+    assert(std::strcmp(migrated.wifi_psk, "supersecret123") == 0);
+    assert(migrated.to_dslam_config().ipv6_mode == Ipv6Mode::NdpProxy);
+    assert(migrated.to_dslam_config().ipv6_ula_prefix == kDefaultUlaPrefix);
+
+    // 2. Master IPv6 CLI: config, validation, diagnostics, ping (auto & explicit `ping ipv6`), replay
+    Harness hm;
+    SerialConsole master("DSLAM-V6", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm);
+    struct V6Mock {
+        SerialConsole* console = nullptr;
+        Ipv6Addr last_ping6{};
+        int ping6_calls = 0;
+    } mock{&master, {}, 0};
+
+    NetOps ops{};
+    ops.user = &mock;
+    ops.get_wifi_status = [](WifiStatus& out, void*) -> bool {
+        out = WifiStatus{};
+        out.state = WifiLinkState::Up;
+        out.admin_up = true;
+        out.ipv6_up = true;
+        parse_ipv6("2001:db8:1::10", out.ipv6_addr);
+        parse_ipv6("fe80::10", out.ipv6_ll);
+        parse_ipv6("2001:db8:1::", out.ipv6_prefix);
+        parse_ipv6("fe80::1", out.ipv6_gateway);
+        parse_ipv6("2606:4700:4700::1111", out.ipv6_dns1);
+        return true;
+    };
+    ops.get_dslam_stats = [](dslam::DslamStats& out, CoreAtmBridgeCounters&, uint64_t, void*) -> bool {
+        out = dslam::DslamStats{};
+        out.ppp_state = dslam::PppState::Up;
+        out.ipv6cp_up = true;
+        out.ipv6_mode = Ipv6Mode::NdpProxy;
+        out.delegated_is_global = true;
+        parse_ipv6("2001:db8:1::", out.delegated_prefix);
+        out.our_iid[7] = 1;
+        out.peer_iid[7] = 2;
+        return true;
+    };
+    ops.get_ndp_proxy_entries = [](dslam::NdpProxyEntry* out, size_t max_n, uint64_t now_us, void*) -> size_t {
+        if (max_n == 0) return 0;
+        out[0] = dslam::NdpProxyEntry{};
+        out[0].used = true;
+        parse_ipv6("2001:db8:1::cafe", out[0].addr);
+        out[0].last_seen_us = now_us;
+        out[0].ns_proxied = 3;
+        return 1;
+    };
+    ops.get_nat66_entries = [](dslam::Nat66Entry* out, size_t max_n, uint64_t now_us, void*) -> size_t {
+        if (max_n == 0) return 0;
+        out[0] = dslam::Nat66Entry{};
+        out[0].used = true;
+        out[0].next_hdr = 6;
+        parse_ipv6("fd53:504c:4453:1::9", out[0].inner_ip);
+        parse_ipv6("2606:4700:4700::1111", out[0].remote_ip);
+        out[0].mapped_port = 50001;
+        out[0].last_used_us = now_us;
+        return 1;
+    };
+    ops.send_icmp6_echo = [](const Ipv6Addr& dst, uint16_t id, uint16_t seq, uint64_t now_us, void* u) -> bool {
+        auto* m = static_cast<V6Mock*>(u);
+        m->last_ping6 = dst;
+        ++m->ping6_calls;
+        m->console->on_icmp6_reply(dst, id, seq, 64, now_us + 2000ULL);
+        return true;
+    };
+    master.set_net_ops(ops);
+
+    auto mrun = [&](const char* cmd) {
+        hm.clear_out();
+        feed_str(master, cmd, t);
+        return hm.out;
+    };
+    feed_str(master, "\renable\rterminal length 0\r", t);
+
+    assert(mrun("show ipv6 interface brief\r").find("2001:db8:1::10") != std::string::npos);
+    assert(mrun("show ipv6 interface\r").find("2001:db8:1::/64") != std::string::npos);
+    assert(mrun("show ipv6 neighbors\r").find("2001:db8:1::cafe") != std::string::npos);
+    assert(mrun("show ipv6 nat translations\r").find("fd53:504c:4453:1::9") != std::string::npos);
+    assert(mrun("show pppoe session\r").find("Delegated /64") != std::string::npos);
+
+    // Auto-detected IPv6 ping AND explicit `ping ipv6`
+    assert(mrun("ping 2606:4700:4700::1111 repeat 2\r").find("ICMPv6 Echos to 2606:4700:4700::1111") != std::string::npos);
+    t += 300000ULL;
+    master.tick(t, true);
+    assert(hm.out.find("Success rate is 100 percent (2/2)") != std::string::npos);
+
+    assert(mrun("ping ipv6 2001:db8:1::cafe repeat 2\r").find("ICMPv6 Echos to 2001:db8:1::cafe") != std::string::npos);
+    t += 300000ULL;
+    master.tick(t, true);
+    assert(hm.out.find("Success rate is 100 percent (2/2)") != std::string::npos);
+
+    // Master interface dsl 0 IPv6 config + invalid prefix rejection + replay
+    feed_str(master, "conf t\rinterface dsl 0\r", t);
+    assert(mrun("ipv6 prefix fd12::1/64\r").find("Invalid") != std::string::npos);
+    assert(mrun("ipv6 prefix fe80::/64\r").find("Invalid") != std::string::npos);
+    assert(mrun("ipv6 prefix fd12:3456:789a:1::/64\r").find("Invalid") == std::string::npos);
+    assert(mrun("ipv6 mode nat66\r").find("Invalid") == std::string::npos);
+    assert(master.dslam_config().ipv6_mode == Ipv6Mode::Nat66);
+    assert(mrun("end\r").find("DSLAM-V6#") != std::string::npos);
+
+    const std::string mcfg = mrun("show running-config\r");
+    assert(mcfg.find("ipv6 mode nat66") != std::string::npos);
+    assert(mcfg.find("ipv6 prefix fd12:3456:789a:1::/64") != std::string::npos);
+    const size_t mb = mcfg.find("!\r\n");
+    const size_t me = mcfg.find("end\r\n");
+    assert(mb != std::string::npos && me != std::string::npos);
+    Harness hm2;
+    SerialConsole master2("DSLAM-V6", NodeRole::Master, Harness::on_out, Harness::on_tx, &hm2);
+    feed_str(master2, "\renable\rterminal length 0\rconf t\r", t);
+    hm2.clear_out();
+    feed_str(master2, mcfg.substr(mb, me + 5 - mb).c_str(), t);
+    assert(hm2.out.find("Invalid") == std::string::npos);
+    assert(master2.dslam_config().ipv6_mode == Ipv6Mode::Nat66);
+    Ipv6Addr exp_pfx{};
+    assert(parse_ipv6("fd12:3456:789a:1::", exp_pfx));
+    assert(master2.dslam_config().ipv6_ula_prefix == exp_pfx);
+
+    // 3. Slave rejects Master-only `ipv6 mode`/`ipv6 prefix` and accepts `no ipv6 enable` + replay!
+    Harness hs;
+    SerialConsole slave("CPE-V6", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
+    auto srun = [&](const char* cmd) {
+        hs.clear_out();
+        feed_str(slave, cmd, t);
+        return hs.out;
+    };
+    feed_str(slave, "\renable\rterminal length 0\rconf t\rinterface dsl 0\r", t);
+    assert(srun("ipv6 mode nat66\r").find("Invalid input") != std::string::npos);
+    assert(srun("ipv6 prefix fd12::/64\r").find("Invalid input") != std::string::npos);
+    assert(srun("no ipv6 enable\r").find("Invalid") == std::string::npos);
+    assert(!slave.cpe_config().ipv6_enabled);
+    assert(srun("end\r").find("CPE-V6#") != std::string::npos);
+    assert(srun("show ipv6 nat translations\r").find("Invalid input") != std::string::npos);
+    const std::string scfg = srun("show running-config\r");
+    assert(scfg.find("no ipv6 enable") != std::string::npos);
+
+    std::printf("  [PASS] IPv6 CLI, ping ipv6, config replay & PersistedConfig v7->v8 migration\n");
+}
+
 } // namespace
 
 int main() {
@@ -1474,6 +1636,7 @@ int main() {
     test_slave_profile_honesty_and_flash_persistence();
     test_eu_greece_audio_and_dialer();
     test_master_dslam_wifi_cli();
+    test_ipv6_cli_and_v7_migration();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;
 }

@@ -131,7 +131,8 @@ constexpr CmdHelp kConfigIfCmdsSlave[] = {
     {"encapsulation", "Set ATM RFC 2684 encapsulation (auto|llc-snap|vc-mux)"},
     {"end",           "Exit configuration mode to EXEC"},
     {"exit",          "Exit interface configuration mode"},
-    {"no",            "Negate a setting (shutdown, dsl, pvc, encapsulation, pppoe)"},
+    {"ipv6",          "Configure IPv6 on DSL0 PPPoE client (ipv6 enable)"},
+    {"no",            "Negate a setting (shutdown, dsl, ipv6, pvc, encapsulation, pppoe)"},
     {"pppoe",         "Configure PPPoE client credentials (username <user> password <pass>)"},
     {"pvc",           "Set ATM PVC VPI/VCI for PPPoE (default 8/35)"},
     {"shutdown",      "Administratively shut down interface dsl 0 (High-Z)"},
@@ -147,7 +148,8 @@ constexpr CmdHelp kConfigIfDslCmdsMaster[] = {
     {"encapsulation", "Set ATM RFC 2684 encapsulation (auto|llc-snap|vc-mux)"},
     {"end",           "Exit configuration mode to EXEC"},
     {"exit",          "Exit interface configuration mode"},
-    {"no",            "Negate a setting (shutdown, dsl, pvc, encapsulation, pppoe, ...)"},
+    {"ipv6",          "Configure IPv6 on DSL0 BRAS (enable | mode | prefix)"},
+    {"no",            "Negate a setting (shutdown, dsl, ipv6, pvc, encapsulation, pppoe, ...)"},
     {"pppoe",         "Configure PPPoE BRAS IPv4 pool (local-ip | peer-ip)"},
     {"pvc",           "Set ATM PVC VPI/VCI for PPPoE (default 8/35)"},
     {"shutdown",      "Administratively shut down interface dsl 0 (High-Z)"},
@@ -157,6 +159,7 @@ constexpr CmdHelp kConfigIfNoCmdsSlave[] = {
     {"hostname",      "Restore default system network name"},
     {"dsl",           "Negate a DSL parameter (no dsl operating-mode | sra)"},
     {"encapsulation", "Restore default ATM encapsulation (auto)"},
+    {"ipv6",          "Disable IPv6 on DSL0 PPPoE client (no ipv6 enable)"},
     {"pppoe",         "Restore default PPPoE client credentials"},
     {"pvc",           "Restore default ATM PVC (8/35)"},
     {"shutdown",      "Administratively bring up interface dsl 0"},
@@ -167,9 +170,30 @@ constexpr CmdHelp kConfigIfDslNoCmdsMaster[] = {
     {"username",      "Remove a local PPPoE subscriber account"},
     {"dsl",           "Negate a DSL parameter (no dsl operating-mode | sra | tone)"},
     {"encapsulation", "Restore default ATM encapsulation (auto)"},
+    {"ipv6",          "Disable IPv6 or restore default IPv6 mode/prefix"},
     {"pppoe",         "Restore default PPPoE local-ip and peer-ip"},
     {"pvc",           "Restore default ATM PVC (8/35)"},
     {"shutdown",      "Administratively bring up interface dsl 0"},
+};
+
+constexpr CmdHelp kIpv6IfSubCmdsMaster[] = {
+    {"enable", "Enable IPv6 on DSL0 PPPoE BRAS (default ndp-proxy)"},
+    {"mode",   "Select upstream IPv6 sharing mode (ndp-proxy | nat66 | ula-only)"},
+    {"prefix", "Set ULA /64 prefix for nat66/ula-only/fallback (default fd53:504c:4453:1::/64)"},
+};
+
+constexpr CmdHelp kIpv6IfSubCmdsSlave[] = {
+    {"enable", "Enable IPv6CP, DHCPv6-PD, and Lan0 SLAAC (default enabled)"},
+};
+
+constexpr CmdHelp kIpv6ModeSubCmds[] = {
+    {"nat66",     "Delegate ULA /64 and NAT66-masquerade onto Wlan0 global IPv6"},
+    {"ndp-proxy", "Share Wlan0 global /64 via DHCPv6-PD + NDP Proxy (default)"},
+    {"ula-only",  "Delegate ULA /64 locally without WAN IPv6 forwarding"},
+};
+
+constexpr CmdHelp kIpv6PrefixArg[] = {
+    {"<X:X::/64>", "IPv6 /64 unicast prefix (e.g. fd53:504c:4453:1::/64)"},
 };
 
 constexpr CmdHelp kConfigIfWlanCmds[] = {
@@ -329,6 +353,7 @@ constexpr CmdHelp kShowSubCmdsSlave[] = {
     {"dsl",            "Show DSL physical layer (interface|tones|scope|spectrum)"},
     {"interfaces",     "Show interface status, brief summary, or counters"},
     {"ip",             "Show IPv4 interfaces, DHCP bindings and NAT translations"},
+    {"ipv6",           "Show IPv6 interfaces and neighbor cache"},
     {"logging",        "Show session syslog buffer (brief|csv)"},
     {"messages",       "Show ARQ text message history (brief)"},
     {"pppoe",          "Show active PPPoE client session and counters"},
@@ -346,6 +371,7 @@ constexpr CmdHelp kShowSubCmdsMaster[] = {
     {"dsl",            "Show DSL physical layer (interface|tones|scope|spectrum)"},
     {"interfaces",     "Show interface status, brief summary, or counters"},
     {"ip",             "Show IPv4 interface summary and NAT translations"},
+    {"ipv6",           "Show IPv6 interfaces, NDP proxy neighbors and NAT66 translations"},
     {"logging",        "Show session syslog buffer (brief|csv)"},
     {"messages",       "Show ARQ text message history (brief)"},
     {"pppoe",          "Show active PPPoE BRAS session and counters"},
@@ -384,6 +410,25 @@ constexpr CmdHelp kShowIpIfSubCmds[] = {
 
 constexpr CmdHelp kShowIpNatSubCmds[] = {
     {"translations", "Display active IPv4 NAPT translation table"},
+};
+
+constexpr CmdHelp kShowIpv6SubCmdsMaster[] = {
+    {"interface", "Show IPv6 interface addresses, prefixes and status (brief)"},
+    {"nat",       "Show IPv6 NAT66 translations"},
+    {"neighbors", "Show IPv6 NDP Proxy downstream neighbor table"},
+};
+
+constexpr CmdHelp kShowIpv6SubCmdsSlave[] = {
+    {"interface", "Show IPv6 interface addresses, delegated prefix and status (brief)"},
+    {"neighbors", "Show Lan0 IPv6 Neighbor Discovery cache"},
+};
+
+constexpr CmdHelp kShowIpv6IfSubCmds[] = {
+    {"brief", "Display compact IPv6 interface summary"},
+};
+
+constexpr CmdHelp kShowIpv6NatSubCmds[] = {
+    {"translations", "Display active NAT66 translation table"},
 };
 
 constexpr CmdHelp kShowIfSubCmdsSlave[] = {
@@ -972,6 +1017,7 @@ constexpr CmdHelp kUserShowSlave[] = {
     {"terminal", "Display terminal settings"},
     {"interfaces", "Interface status and configuration"},
     {"ip", "Show IPv4 interfaces, DHCP bindings and NAT translations"},
+    {"ipv6", "Show IPv6 interfaces and neighbor cache"},
     {"dsl", "DSL physical layer"},
     {"pppoe", "Show active PPPoE client session and counters"},
     {"bandwidth", "Show wire test status"},
@@ -984,6 +1030,7 @@ constexpr CmdHelp kUserShowMaster[] = {
     {"terminal", "Display terminal settings"},
     {"interfaces", "Interface status and configuration"},
     {"ip", "Show IPv4 interface summary and NAT translations"},
+    {"ipv6", "Show IPv6 interfaces, NDP proxy neighbors and NAT66 translations"},
     {"dsl", "DSL physical layer"},
     {"pppoe", "Show active PPPoE BRAS session and counters"},
     {"bandwidth", "Show wire test status"},
@@ -1009,7 +1056,12 @@ constexpr CmdHelp kDoMaster[] = {
     {"terminal", "Set terminal line parameters"},
 };
 constexpr CmdHelp kPingRepeat[] = {{"repeat", "Specify repeat count (1-20)"}};
+constexpr CmdHelp kPingTarget[] = {
+    {"<A.B.C.D|X:X::X>", "IPv4 or IPv6 destination address"},
+    {"ipv6",             "Send ICMPv6 echo messages"},
+};
 constexpr CmdHelp kIpv4Arg[] = {{"<A.B.C.D>", "IPv4 address"}};
+constexpr CmdHelp kIpv6Arg[] = {{"<X:X::X>", "IPv6 address"}};
 constexpr CmdHelp kPvcArg[] = {{"<vpi/vci>", "ATM PVC (VPI 0-255 / VCI 32-65535, e.g. 8/35)"}};
 constexpr CmdHelp kUserArg[] = {{"WORD", "PPPoE username (1-32 printable non-space characters)"}};
 constexpr CmdHelp kPassArg[] = {{"WORD", "PPPoE password (1-32 printable non-space characters)"}};
@@ -1117,6 +1169,19 @@ bool valid_argument(const CmdHelp* list, const char* word) {
         uint32_t ip = 0;
         return dslam::parse_ipv4(word, ip);
     }
+    if (list == kIpv6Arg) {
+        ipv6::Ipv6Addr a{};
+        return ipv6::parse_ipv6(word, a);
+    }
+    if (list == kPingTarget) {
+        uint32_t ip4 = 0;
+        ipv6::Ipv6Addr ip6{};
+        return dslam::parse_ipv4(word, ip4) || ipv6::parse_ipv6(word, ip6);
+    }
+    if (list == kIpv6PrefixArg) {
+        ipv6::Ipv6Addr pfx{};
+        return ipv6::parse_ipv6_prefix64(word, pfx);
+    }
     if (list == kPvcArg) {
         uint8_t vpi = 0;
         uint16_t vci = 0;
@@ -1182,6 +1247,10 @@ Choices show_choices(const char* const* t, size_t n, bool user, bool is_master) 
         if (n == 2 && iequals(t[1], "interface")) return kShowIpIfSubCmds;
         if (n == 2 && iequals(t[1], "nat")) return kShowIpNatSubCmds;
         if (!is_master && n == 2 && iequals(t[1], "dhcp")) return kShowIpDhcpSubCmds;
+    } else if (iequals(cmd, "ipv6")) {
+        if (n == 1) return is_master ? Choices(kShowIpv6SubCmdsMaster) : Choices(kShowIpv6SubCmdsSlave);
+        if (n == 2 && iequals(t[1], "interface")) return {kShowIpv6IfSubCmds, true};
+        if (is_master && n == 2 && iequals(t[1], "nat")) return kShowIpv6NatSubCmds;
     } else if (n == 1) {
         if (iequals(cmd, "logging")) return {kShowLogSubCmds, true};
         if (iequals(cmd, "version") || iequals(cmd, "messages") || iequals(cmd, "startup-config"))
@@ -1205,7 +1274,13 @@ Choices exec_choices(const char* const* t, size_t n, Mode mode, bool is_master) 
         return c;
     }
     if (iequals(cmd, "ping")) {
-        if (n == 1) return kIpv4Arg;
+        if (n == 1) return kPingTarget;
+        if (iequals(t[1], "ipv6")) {
+            if (n == 2) return kIpv6Arg;
+            if (n == 3) return {kPingRepeat, true};
+            if (n == 4 && iequals(t[3], "repeat")) return kCount;
+            return {};
+        }
         if (n == 2) return {kPingRepeat, true};
         if (n == 3 && iequals(t[2], "repeat")) return kCount;
         return {};
@@ -1303,6 +1378,16 @@ Choices choices(Mode mode, NodeRole role, OperatingMode op_mode, IfTarget config
     if (mode == Mode::ConfigIf && config_if == IfTarget::Dsl0) {
         if (!neg && n == 1 && iequals(t[0], "pvc")) return kPvcArg;
         if (!neg && n == 1 && iequals(t[0], "encapsulation")) return kEncapSubCmds;
+        if (iequals(t[0], "ipv6")) {
+            if (is_master) {
+                if (n == 1) return kIpv6IfSubCmdsMaster;
+                if (!neg && n == 2 && iequals(t[1], "mode")) return kIpv6ModeSubCmds;
+                if (!neg && n == 2 && iequals(t[1], "prefix")) return kIpv6PrefixArg;
+            } else {
+                if (n == 1) return kIpv6IfSubCmdsSlave;
+            }
+            return {};
+        }
         if (iequals(t[0], "pppoe")) {
             if (neg) return {};
             if (is_master) {
@@ -1685,15 +1770,36 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         return;
     }
     if (iequals(cmd, "ping")) {
-        uint32_t dst_ip = 0;
-        if (!dslam::parse_ipv4(toks[1], dst_ip) || dst_ip == 0) {
-            write_str("% Invalid IPv4 address.\r\n");
+        const bool explicit_v6 = (ntoks >= 3 && iequals(toks[1], "ipv6"));
+        const char* addr_tok = explicit_v6 ? toks[2] : toks[1];
+        const size_t rep_idx = explicit_v6 ? 3 : 2;
+        uint8_t count = (ntoks >= rep_idx + 2 && iequals(toks[rep_idx], "repeat"))
+                            ? static_cast<uint8_t>(std::atoi(toks[rep_idx + 1]))
+                            : 5;
+        if (explicit_v6) {
+            ipv6::Ipv6Addr dst6{};
+            if (!ipv6::parse_ipv6(addr_tok, dst6) || dst6.is_zero()) {
+                write_str("% Invalid IPv6 address.\r\n");
+                return;
+            }
+            cli_start_ipv6_ping(dst6, count, now_us);
             return;
         }
-        uint8_t count = (ntoks >= 4 && iequals(toks[2], "repeat"))
-                            ? static_cast<uint8_t>(std::atoi(toks[3]))
-                            : 5;
-        cli_start_ip_ping(dst_ip, count, now_us);
+        uint32_t dst_ip = 0;
+        if (dslam::parse_ipv4(addr_tok, dst_ip)) {
+            if (dst_ip == 0) {
+                write_str("% Invalid IPv4 address.\r\n");
+                return;
+            }
+            cli_start_ip_ping(dst_ip, count, now_us);
+            return;
+        }
+        ipv6::Ipv6Addr dst6{};
+        if (ipv6::parse_ipv6(addr_tok, dst6) && !dst6.is_zero()) {
+            cli_start_ipv6_ping(dst6, count, now_us);
+            return;
+        }
+        write_str("% Invalid IP address.\r\n");
         return;
     }
     if (iequals(cmd, "reload")) {
@@ -1897,6 +2003,53 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
         return;
     }
 
+    if (iequals(cmd, "ipv6")) {
+        if (default_role_ != NodeRole::Slave) {
+            dslam::DslamConfig next_d = dslam_cfg_;
+            if (iequals(t[1], "enable")) {
+                if (neg) {
+                    next_d.ipv6_mode = ipv6::Ipv6Mode::Disabled;
+                } else if (next_d.ipv6_mode == ipv6::Ipv6Mode::Disabled) {
+                    next_d.ipv6_mode = ipv6::Ipv6Mode::NdpProxy;
+                }
+            } else if (iequals(t[1], "mode")) {
+                if (neg || iequals(t[2], "ndp-proxy")) next_d.ipv6_mode = ipv6::Ipv6Mode::NdpProxy;
+                else if (iequals(t[2], "nat66")) next_d.ipv6_mode = ipv6::Ipv6Mode::Nat66;
+                else if (iequals(t[2], "ula-only")) next_d.ipv6_mode = ipv6::Ipv6Mode::UlaOnly;
+                else {
+                    write_str("% Invalid IPv6 mode.\r\n");
+                    return;
+                }
+            } else if (iequals(t[1], "prefix")) {
+                if (neg) {
+                    next_d.ipv6_ula_prefix = ipv6::kDefaultUlaPrefix;
+                } else {
+                    ipv6::Ipv6Addr pfx{};
+                    if (!ipv6::parse_ipv6_prefix64(t[2], pfx)) {
+                        write_str("% Invalid IPv6 /64 unicast prefix.\r\n");
+                        return;
+                    }
+                    next_d.ipv6_ula_prefix = pfx;
+                }
+            }
+            dslam_cfg_ = next_d;
+            if (net_ops_.apply_dslam_config) {
+                net_ops_.apply_dslam_config(dslam_cfg_, net_ops_.user);
+            }
+        } else {
+            cpe::CpeConfig next_c = cpe_cfg_;
+            if (iequals(t[1], "enable")) {
+                next_c.ipv6_enabled = !neg;
+            }
+            cpe_cfg_ = next_c;
+            if (net_ops_.apply_cpe_config) {
+                net_ops_.apply_cpe_config(cpe_cfg_, net_ops_.user);
+            }
+        }
+        add_log(now_us, "DSL0 IPv6 configuration updated");
+        return;
+    }
+
     if (iequals(cmd, "pvc") || iequals(cmd, "encapsulation") || iequals(cmd, "pppoe")) {
         if (default_role_ != NodeRole::Slave) {
             dslam::DslamConfig next_d = dslam_cfg_;
@@ -2003,6 +2156,8 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
             dslam_cfg_.encap = dslam::AtmEncap::Auto;
             dslam_cfg_.local_ip = dslam::kDefaultLocalIp;
             dslam_cfg_.peer_ip = dslam::kDefaultPeerIp;
+            dslam_cfg_.ipv6_mode = ipv6::Ipv6Mode::NdpProxy;
+            dslam_cfg_.ipv6_ula_prefix = ipv6::kDefaultUlaPrefix;
             if (net_ops_.apply_dslam_config) {
                 net_ops_.apply_dslam_config(dslam_cfg_, net_ops_.user);
             }
@@ -2010,6 +2165,7 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
             cpe_cfg_.vpi = 8;
             cpe_cfg_.vci = 35;
             cpe_cfg_.encap = dslam::AtmEncap::Auto;
+            cpe_cfg_.ipv6_enabled = true;
             std::snprintf(cpe_cfg_.username, sizeof(cpe_cfg_.username), "%s", dslam::kDefaultPppUser);
             std::snprintf(cpe_cfg_.password, sizeof(cpe_cfg_.password), "%s", dslam::kDefaultPppPass);
             if (net_ops_.apply_cpe_config) {
@@ -2560,6 +2716,29 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       static_cast<unsigned long>(dst.ppp_ip_tx),
                       static_cast<unsigned>(dst.max_ip_tx_len),
                       static_cast<unsigned long>(dst.ip_local_icmp));
+            char pfx_s[48], ll_s[48], pll_s[48], d61[48];
+            ipv6::format_ipv6(dst.delegated_prefix, pfx_s, sizeof(pfx_s));
+            ipv6::format_ipv6(ipv6::make_link_local(dst.our_iid), ll_s, sizeof(ll_s));
+            ipv6::format_ipv6(ipv6::make_link_local(dst.peer_iid), pll_s, sizeof(pll_s));
+            if (!dst.ipv6_dns1.is_zero()) ipv6::format_ipv6(dst.ipv6_dns1, d61, sizeof(d61));
+            else std::snprintf(d61, sizeof(d61), "-");
+            write_fmt("  PPP IPv6         : %s (mode=%s, IPv6CP=%lu, DHCPv6=%lu/%lu, RA=%lu)\r\n"
+                      "    Local / Peer LL: %s / %s\r\n"
+                      "    Delegated /64  : %s/64 (%s, DNS %s)\r\n"
+                      "    Packets rx/tx  : %lu / %lu (fwd out/in=%lu/%lu, drops=%lu)\r\n",
+                      dst.ipv6cp_up ? "Up" : (dst.ipv6_mode == ipv6::Ipv6Mode::Disabled ? "Disabled" : "Down"),
+                      ipv6::ipv6_mode_name(dst.ipv6_mode),
+                      static_cast<unsigned long>(dst.ipv6cp_rx),
+                      static_cast<unsigned long>(dst.dhcp6_rx),
+                      static_cast<unsigned long>(dst.dhcp6_tx),
+                      static_cast<unsigned long>(dst.ra_tx),
+                      ll_s, dst.ipv6cp_up ? pll_s : "-",
+                      pfx_s, dst.delegated_is_global ? "global" : "ULA", d61,
+                      static_cast<unsigned long>(dst.ppp_ipv6_rx),
+                      static_cast<unsigned long>(dst.ppp_ipv6_tx),
+                      static_cast<unsigned long>(dst.ipv6_fwd_out),
+                      static_cast<unsigned long>(dst.ipv6_fwd_in),
+                      static_cast<unsigned long>(dst.ipv6_drops));
         } else {
             cpe::CpeStats cst{};
             CoreAtmBridgeCounters br{};
@@ -2613,6 +2792,229 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                       static_cast<unsigned long>(cst.ppp_ip_tx),
                       static_cast<unsigned>(cst.max_ip_tx_len),
                       static_cast<unsigned long>(cst.ip_local_icmp));
+            char pfx_s[48], ll_s[48], pll_s[48], d61[48];
+            if (!cst.lan_ipv6_prefix.is_zero()) ipv6::format_ipv6(cst.lan_ipv6_prefix, pfx_s, sizeof(pfx_s));
+            else std::snprintf(pfx_s, sizeof(pfx_s), "unassigned");
+            ipv6::format_ipv6(ipv6::make_link_local(cst.our_iid), ll_s, sizeof(ll_s));
+            ipv6::format_ipv6(ipv6::make_link_local(cst.peer_iid), pll_s, sizeof(pll_s));
+            if (!cst.wan_ipv6_dns1.is_zero()) ipv6::format_ipv6(cst.wan_ipv6_dns1, d61, sizeof(d61));
+            else std::snprintf(d61, sizeof(d61), "-");
+            write_fmt("  PPP IPv6         : %s (IPv6CP=%lu, DHCPv6 tx/rx=%lu/%lu)\r\n"
+                      "    Local / Peer LL: %s / %s\r\n"
+                      "    Delegated /64  : %s%s (DNS %s)\r\n"
+                      "    Packets rx/tx  : %lu / %lu (fwd out/in=%lu/%lu, drops=%lu)\r\n",
+                      cst.ipv6cp_up ? "Up" : (cpe_cfg_.ipv6_enabled ? "Down" : "Disabled"),
+                      static_cast<unsigned long>(cst.ipv6cp_rx),
+                      static_cast<unsigned long>(cst.dhcp6_tx),
+                      static_cast<unsigned long>(cst.dhcp6_rx),
+                      ll_s, cst.ipv6cp_up ? pll_s : "-",
+                      pfx_s, !cst.lan_ipv6_prefix.is_zero() ? "/64" : "", d61,
+                      static_cast<unsigned long>(cst.ppp_ipv6_rx),
+                      static_cast<unsigned long>(cst.ppp_ipv6_tx),
+                      static_cast<unsigned long>(cst.ipv6_fwd_out),
+                      static_cast<unsigned long>(cst.ipv6_fwd_in),
+                      static_cast<unsigned long>(cst.ipv6_drops));
+        }
+        return;
+    }
+
+    if (std::strcmp(sub, "ipv6") == 0) {
+        if (ntoks >= 2 && iequals(toks[1], "interface")) {
+            const bool brief = (ntoks >= 3 && iequals(toks[2], "brief"));
+            WifiStatus ws{};
+            if (net_ops_.get_wifi_status) net_ops_.get_wifi_status(ws, net_ops_.user);
+            if (default_role_ != NodeRole::Slave) {
+                dslam::DslamStats dst{};
+                CoreAtmBridgeCounters br{};
+                if (net_ops_.get_dslam_stats) net_ops_.get_dslam_stats(dst, br, now_us, net_ops_.user);
+                char w_ll[48], w_g[48], w_pfx[48], w_gw[48], w_d1[48];
+                char d_ll[48], d_pfx[48];
+                if (!ws.ipv6_ll.is_zero()) ipv6::format_ipv6(ws.ipv6_ll, w_ll, sizeof(w_ll));
+                else std::snprintf(w_ll, sizeof(w_ll), "unassigned");
+                if (!ws.ipv6_addr.is_zero()) ipv6::format_ipv6(ws.ipv6_addr, w_g, sizeof(w_g));
+                else std::snprintf(w_g, sizeof(w_g), "unassigned");
+                if (!ws.ipv6_prefix.is_zero()) ipv6::format_ipv6(ws.ipv6_prefix, w_pfx, sizeof(w_pfx));
+                else std::snprintf(w_pfx, sizeof(w_pfx), "-");
+                if (!ws.ipv6_gateway.is_zero()) ipv6::format_ipv6(ws.ipv6_gateway, w_gw, sizeof(w_gw));
+                else std::snprintf(w_gw, sizeof(w_gw), "-");
+                if (!ws.ipv6_dns1.is_zero()) ipv6::format_ipv6(ws.ipv6_dns1, w_d1, sizeof(w_d1));
+                else std::snprintf(w_d1, sizeof(w_d1), "-");
+                ipv6::format_ipv6(ipv6::make_link_local(dst.our_iid), d_ll, sizeof(d_ll));
+                ipv6::format_ipv6(dst.delegated_prefix, d_pfx, sizeof(d_pfx));
+
+                const char* w_st = !wifi_cfg_.admin_up ? "administratively down"
+                                                       : (ws.state == WifiLinkState::Up ? "up" : "down");
+                const char* d_st = !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down");
+                if (brief) {
+                    write_fmt("Wlan0                      [%s/%s]\r\n"
+                              "    %s\r\n"
+                              "    %s\r\n"
+                              "DSL0(PPPoE)                [%s/%s]\r\n"
+                              "    %s (mode %s, PD %s/64 %s)\r\n",
+                              w_st, ws.ipv6_up ? "up" : "down",
+                              w_ll, w_g,
+                              d_st, dst.ipv6cp_up ? "up" : "down",
+                              d_ll, ipv6::ipv6_mode_name(dslam_cfg_.ipv6_mode),
+                              d_pfx, dst.delegated_is_global ? "global" : "ULA");
+                } else {
+                    write_fmt("Wlan0 is %s, line protocol is %s\r\n"
+                              "  IPv6 is enabled, link-local address is %s\r\n"
+                              "  Global unicast address: %s\r\n"
+                              "  Upstream /64 prefix   : %s%s   Gateway: %s\r\n"
+                              "  DNSv6 server          : %s\r\n"
+                              "  IPv6 packets RX / TX  : %lu / %lu\r\n"
+                              "DSL0(PPPoE) is %s, IPv6CP is %s (mode %s)\r\n"
+                              "  Link-local address    : %s\r\n"
+                              "  Delegated /64 prefix  : %s/64 (%s)\r\n"
+                              "  NDP Proxy / NAT66     : ndp_active=%lu (NS=%lu NA=%lu) nat66_active=%lu\r\n",
+                              w_st, ws.ipv6_up ? "up" : "down",
+                              w_ll, w_g,
+                              w_pfx, !ws.ipv6_prefix.is_zero() ? "/64" : "", w_gw, w_d1,
+                              static_cast<unsigned long>(ws.rx_ipv6_pkts),
+                              static_cast<unsigned long>(ws.tx_ipv6_pkts),
+                              d_st, dst.ipv6cp_up ? "up" : "down",
+                              ipv6::ipv6_mode_name(dslam_cfg_.ipv6_mode),
+                              d_ll, d_pfx, dst.delegated_is_global ? "global" : "ULA",
+                              static_cast<unsigned long>(dst.ndp_proxy_active),
+                              static_cast<unsigned long>(dst.ndp_ns_proxied),
+                              static_cast<unsigned long>(dst.ndp_na_tx),
+                              static_cast<unsigned long>(dst.nat66_active));
+                }
+            } else {
+                cpe::CpeStats cst{};
+                CoreAtmBridgeCounters br{};
+                if (net_ops_.get_cpe_stats) net_ops_.get_cpe_stats(cst, br, now_us, net_ops_.user);
+                char l_ll[48], l_g[48], l_pfx[48], d_ll[48], d_dns[48];
+                ipv6::format_ipv6(cst.lan_ipv6_ll, l_ll, sizeof(l_ll));
+                if (!cst.lan_ipv6_addr.is_zero()) ipv6::format_ipv6(cst.lan_ipv6_addr, l_g, sizeof(l_g));
+                else std::snprintf(l_g, sizeof(l_g), "unassigned");
+                if (!cst.lan_ipv6_prefix.is_zero()) ipv6::format_ipv6(cst.lan_ipv6_prefix, l_pfx, sizeof(l_pfx));
+                else std::snprintf(l_pfx, sizeof(l_pfx), "unassigned");
+                ipv6::format_ipv6(ipv6::make_link_local(cst.our_iid), d_ll, sizeof(d_ll));
+                if (!cst.wan_ipv6_dns1.is_zero()) ipv6::format_ipv6(cst.wan_ipv6_dns1, d_dns, sizeof(d_dns));
+                else std::snprintf(d_dns, sizeof(d_dns), "-");
+
+                const char* d_st = !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down");
+                if (brief) {
+                    write_fmt("Lan0                       [up/%s]\r\n"
+                              "    %s\r\n"
+                              "    %s\r\n"
+                              "DSL0(PPPoE)                [%s/%s]\r\n"
+                              "    %s (PD %s%s)\r\n",
+                              cpe_cfg_.ipv6_enabled ? "up" : "down",
+                              l_ll, l_g,
+                              d_st, cst.ipv6cp_up ? "up" : "down",
+                              d_ll, l_pfx, !cst.lan_ipv6_prefix.is_zero() ? "/64" : "");
+                } else {
+                    write_fmt("Lan0 is up, IPv6 is %s\r\n"
+                              "  Link-local address    : %s\r\n"
+                              "  Global/ULA address    : %s\r\n"
+                              "  Advertised /64 prefix : %s%s (SLAAC RA=%lu, RS=%lu, NS=%lu, NA=%lu)\r\n"
+                              "  DNSv6 (RDNSS/DHCPv6)  : %s\r\n"
+                              "DSL0(PPPoE) is %s, IPv6CP is %s\r\n"
+                              "  Link-local address    : %s\r\n"
+                              "  Packets rx / tx       : %lu / %lu (fwd out/in=%lu/%lu, drops=%lu)\r\n",
+                              cpe_cfg_.ipv6_enabled ? "enabled" : "disabled",
+                              l_ll, l_g,
+                              l_pfx, !cst.lan_ipv6_prefix.is_zero() ? "/64" : "",
+                              static_cast<unsigned long>(cst.lan_ra_tx),
+                              static_cast<unsigned long>(cst.lan_rs_rx),
+                              static_cast<unsigned long>(cst.lan_ns_rx),
+                              static_cast<unsigned long>(cst.lan_na_tx),
+                              d_dns,
+                              d_st, cst.ipv6cp_up ? "up" : "down",
+                              d_ll,
+                              static_cast<unsigned long>(cst.ppp_ipv6_rx),
+                              static_cast<unsigned long>(cst.ppp_ipv6_tx),
+                              static_cast<unsigned long>(cst.ipv6_fwd_out),
+                              static_cast<unsigned long>(cst.ipv6_fwd_in),
+                              static_cast<unsigned long>(cst.ipv6_drops));
+                }
+            }
+            return;
+        }
+        if (ntoks >= 2 && iequals(toks[1], "neighbors")) {
+            if (default_role_ != NodeRole::Slave) {
+                dslam::NdpProxyEntry entries[dslam::kMaxNdpProxyEntries];
+                const size_t count = net_ops_.get_ndp_proxy_entries
+                                         ? net_ops_.get_ndp_proxy_entries(entries, dslam::kMaxNdpProxyEntries, now_us, net_ops_.user)
+                                         : 0;
+                if (count == 0) {
+                    write_str("No active IPv6 NDP Proxy entries.\r\n");
+                    return;
+                }
+                write_str("IPv6 Address                            Mcast MAC          NS   Out/In    Age\r\n");
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& e = entries[i];
+                    char a6[48];
+                    ipv6::format_ipv6(e.addr, a6, sizeof(a6));
+                    uint8_t mmac[6];
+                    ipv6::make_mcast_mac(ipv6::make_solicited_node_mcast(e.addr), mmac);
+                    uint32_t age = (now_us >= e.last_seen_us)
+                                       ? static_cast<uint32_t>((now_us - e.last_seen_us) / 1000000ULL)
+                                       : 0;
+                    write_fmt("%-39s %02x:%02x:%02x:%02x:%02x:%02x  %-4lu %lu/%-5lu %lus\r\n",
+                              a6, mmac[0], mmac[1], mmac[2], mmac[3], mmac[4], mmac[5],
+                              static_cast<unsigned long>(e.ns_proxied),
+                              static_cast<unsigned long>(e.pkts_out),
+                              static_cast<unsigned long>(e.pkts_in),
+                              static_cast<unsigned long>(age));
+                }
+            } else {
+                cpe::NdpEntry entries[cpe::kMaxNdpEntries];
+                const size_t count = net_ops_.get_cpe_ndp_entries
+                                         ? net_ops_.get_cpe_ndp_entries(entries, cpe::kMaxNdpEntries, now_us, net_ops_.user)
+                                         : 0;
+                if (count == 0) {
+                    write_str("No active IPv6 neighbors on Lan0.\r\n");
+                    return;
+                }
+                write_str("IPv6 Address                            Hardware Address   Port   Age\r\n");
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& e = entries[i];
+                    char a6[48];
+                    ipv6::format_ipv6(e.ip, a6, sizeof(a6));
+                    uint32_t age = (now_us >= e.last_seen_us)
+                                       ? static_cast<uint32_t>((now_us - e.last_seen_us) / 1000000ULL)
+                                       : 0;
+                    write_fmt("%-39s %02x:%02x:%02x:%02x:%02x:%02x  %-6s %lus\r\n",
+                              a6, e.mac[0], e.mac[1], e.mac[2], e.mac[3], e.mac[4], e.mac[5],
+                              cpe::lan_port_name(e.port),
+                              static_cast<unsigned long>(age));
+                }
+            }
+            return;
+        }
+        if (default_role_ != NodeRole::Slave && ntoks >= 2 && iequals(toks[1], "nat")) {
+            dslam::DslamStats dst{};
+            CoreAtmBridgeCounters br{};
+            if (net_ops_.get_dslam_stats) net_ops_.get_dslam_stats(dst, br, now_us, net_ops_.user);
+            write_fmt("NAT66 Summary (mode %s): active=%lu fwd_out=%lu fwd_in=%lu drops=%lu\r\n",
+                      ipv6::ipv6_mode_name(dslam_cfg_.ipv6_mode),
+                      static_cast<unsigned long>(dst.nat66_active),
+                      static_cast<unsigned long>(dst.ipv6_fwd_out),
+                      static_cast<unsigned long>(dst.ipv6_fwd_in),
+                      static_cast<unsigned long>(dst.ipv6_drops));
+            if (!net_ops_.get_nat66_entries) return;
+            dslam::Nat66Entry entries[16];
+            const size_t count = net_ops_.get_nat66_entries(entries, 16, now_us, net_ops_.user);
+            if (count == 0) {
+                write_str("No active NAT66 translations.\r\n");
+                return;
+            }
+            write_str("Pro Inside local                   MapP  Outside                        Out/In\r\n");
+            for (size_t i = 0; i < count; ++i) {
+                const auto& e = entries[i];
+                const char* pro = (e.next_hdr == 6) ? "tcp" : (e.next_hdr == 17 ? "udp" : "icmp6");
+                char il[48], rem[48];
+                ipv6::format_ipv6(e.inner_ip, il, sizeof(il));
+                ipv6::format_ipv6(e.remote_ip, rem, sizeof(rem));
+                write_fmt("%-5s %-28s %-5u %-30s %lu/%lu\r\n",
+                          pro, il, static_cast<unsigned>(e.mapped_port), rem,
+                          static_cast<unsigned long>(e.pkts_out),
+                          static_cast<unsigned long>(e.pkts_in));
+            }
+            return;
         }
         return;
     }
@@ -3263,10 +3665,14 @@ void SerialConsole::cli_print_wlan_status(bool brief, bool counters) {
                       "  Connect attempts : %lu\r\n"
                       "  RX IPv4 packets  : %lu\r\n"
                       "  TX IPv4 packets  : %lu\r\n"
+                      "  RX IPv6 packets  : %lu\r\n"
+                      "  TX IPv6 packets  : %lu\r\n"
                       "  TX drops         : %lu\r\n",
                       static_cast<unsigned long>(ws.connect_attempts),
                       static_cast<unsigned long>(ws.rx_ip_pkts),
                       static_cast<unsigned long>(ws.tx_ip_pkts),
+                      static_cast<unsigned long>(ws.rx_ipv6_pkts),
+                      static_cast<unsigned long>(ws.tx_ipv6_pkts),
                       static_cast<unsigned long>(ws.tx_drops));
         }
         return;
@@ -3308,6 +3714,20 @@ void SerialConsole::cli_print_wlan_status(bool brief, bool counters) {
               static_cast<unsigned long>(ws.rx_ip_pkts),
               static_cast<unsigned long>(ws.tx_ip_pkts),
               static_cast<unsigned long>(ws.tx_drops));
+    if (!ws.ipv6_ll.is_zero() || !ws.ipv6_addr.is_zero()) {
+        char v6a[48], v6ll[48], v6p[48];
+        if (!ws.ipv6_addr.is_zero()) ipv6::format_ipv6(ws.ipv6_addr, v6a, sizeof(v6a));
+        else std::snprintf(v6a, sizeof(v6a), "unassigned");
+        if (!ws.ipv6_ll.is_zero()) ipv6::format_ipv6(ws.ipv6_ll, v6ll, sizeof(v6ll));
+        else std::snprintf(v6ll, sizeof(v6ll), "-");
+        if (!ws.ipv6_prefix.is_zero()) ipv6::format_ipv6(ws.ipv6_prefix, v6p, sizeof(v6p));
+        else std::snprintf(v6p, sizeof(v6p), "-");
+        write_fmt("  IPv6 (SLAAC)     : %s (LL %s, prefix %s%s)\r\n"
+                  "  IPv6 RX / TX     : %lu / %lu\r\n",
+                  v6a, v6ll, v6p, !ws.ipv6_prefix.is_zero() ? "/64" : "",
+                  static_cast<unsigned long>(ws.rx_ipv6_pkts),
+                  static_cast<unsigned long>(ws.tx_ipv6_pkts));
+    }
 }
 
 void SerialConsole::cli_print_usb_status(bool brief, bool counters) {
@@ -3362,6 +3782,21 @@ void SerialConsole::cli_print_lan_status(bool brief) {
               "  DHCPv4 Pool      : %s - %s (DNS proxy %s)\r\n"
               "  Member Ports     : Usb0 (CDC-NCM), Wlan0 (CYW43 SoftAP)\r\n",
               ip_s, pool_lo, pool_hi, ip_s);
+    if (cpe_cfg_.ipv6_enabled) {
+        cpe::CpeStats cst{};
+        CoreAtmBridgeCounters br{};
+        if (net_ops_.get_cpe_stats && net_ops_.get_cpe_stats(cst, br, 0, net_ops_.user)) {
+            char v6ll[48], v6g[48], v6p[48];
+            ipv6::format_ipv6(cst.lan_ipv6_ll, v6ll, sizeof(v6ll));
+            if (!cst.lan_ipv6_addr.is_zero()) ipv6::format_ipv6(cst.lan_ipv6_addr, v6g, sizeof(v6g));
+            else std::snprintf(v6g, sizeof(v6g), "unassigned");
+            if (!cst.lan_ipv6_prefix.is_zero()) ipv6::format_ipv6(cst.lan_ipv6_prefix, v6p, sizeof(v6p));
+            else std::snprintf(v6p, sizeof(v6p), "pending DHCPv6-PD");
+            write_fmt("  IPv6 Gateway     : %s (LL %s)\r\n"
+                      "  IPv6 SLAAC /64   : %s%s\r\n",
+                      v6g, v6ll, v6p, !cst.lan_ipv6_prefix.is_zero() ? "/64" : "");
+        }
+    }
 }
 
 void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& cfg,
@@ -3505,6 +3940,22 @@ void SerialConsole::cli_print_interfaces(const ModemConfig& cfg, const dslam::Ds
             dslam::format_ipv4(dslam.peer_ip, ipbuf, sizeof(ipbuf));
             write_fmt(" pppoe peer-ip %s\r\n", ipbuf);
         }
+        if (dslam.ipv6_mode == ipv6::Ipv6Mode::Disabled) {
+            write_str(" no ipv6 enable\r\n");
+        } else {
+            if (!brief) write_str(" ipv6 enable\r\n");
+            if (!brief || dslam.ipv6_mode != ipv6::Ipv6Mode::NdpProxy) {
+                write_fmt(" ipv6 mode %s\r\n", ipv6::ipv6_mode_name(dslam.ipv6_mode));
+            }
+        }
+        const ipv6::Ipv6Addr eff_pfx = dslam.ipv6_ula_prefix.is_zero()
+                                           ? ipv6::kDefaultUlaPrefix
+                                           : dslam.ipv6_ula_prefix;
+        if (!brief || eff_pfx != ipv6::kDefaultUlaPrefix) {
+            char pfx_s[48];
+            ipv6::format_ipv6(eff_pfx, pfx_s, sizeof(pfx_s));
+            write_fmt(" ipv6 prefix %s/64\r\n", pfx_s);
+        }
     } else {
         if (!brief || cpe.vpi != 8 || cpe.vci != 35) {
             write_fmt(" pvc %u/%u\r\n", static_cast<unsigned>(cpe.vpi), static_cast<unsigned>(cpe.vci));
@@ -3516,6 +3967,9 @@ void SerialConsole::cli_print_interfaces(const ModemConfig& cfg, const dslam::Ds
             std::strcmp(cpe.username, dslam::kDefaultPppUser) != 0 ||
             std::strcmp(cpe.password, dslam::kDefaultPppPass) != 0) {
             write_fmt(" pppoe username %s password %s\r\n", cpe.username, cpe.password);
+        }
+        if (!brief || !cpe.ipv6_enabled) {
+            write_fmt(" %sipv6 enable\r\n", cpe.ipv6_enabled ? "" : "no ");
         }
     }
     if (!brief || !cfg.admin_up) {
@@ -3530,6 +3984,7 @@ void SerialConsole::cli_start_ip_ping(uint32_t dst_ip, uint8_t count, uint64_t n
     }
     ip_ping_active_ = true;
     ip_ping_waiting_ = false;
+    ip_ping_is_v6_ = false;
     ip_ping_dst_ = dst_ip;
     ip_ping_total_ = count;
     ip_ping_sent_ = 0;
@@ -3548,12 +4003,43 @@ void SerialConsole::cli_start_ip_ping(uint32_t dst_ip, uint8_t count, uint64_t n
     cli_send_next_ip_ping(now_us);
 }
 
+void SerialConsole::cli_start_ipv6_ping(const ipv6::Ipv6Addr& dst_ip, uint8_t count, uint64_t now_us) {
+    if (!net_ops_.send_icmp6_echo) {
+        write_str("% ICMPv6 ping is not available on this target.\r\n");
+        return;
+    }
+    ip_ping_active_ = true;
+    ip_ping_waiting_ = false;
+    ip_ping_is_v6_ = true;
+    ip_ping_dst6_ = dst_ip;
+    ip_ping_total_ = count;
+    ip_ping_sent_ = 0;
+    ip_ping_ok_ = 0;
+    ip_ping_id_ = static_cast<uint16_t>((ip_ping_id_ + 1u) | 0x4000u);
+    ip_ping_seq_ = 0;
+    ip_ping_rtt_min_ms_ = 0;
+    ip_ping_rtt_max_ms_ = 0;
+    ip_ping_rtt_sum_ms_ = 0;
+    ip_ping_next_send_us_ = now_us;
+    char ip_s[48];
+    ipv6::format_ipv6(dst_ip, ip_s, sizeof(ip_s));
+    write_fmt("Type escape sequence to abort.\r\n"
+              "Sending %u, 80-byte ICMPv6 Echos to %s, timeout is 1 second:\r\n",
+              static_cast<unsigned>(count), ip_s);
+    cli_send_next_ip_ping(now_us);
+}
+
 void SerialConsole::cli_send_next_ip_ping(uint64_t now_us) {
     ++ip_ping_sent_;
     ++ip_ping_seq_;
     ip_ping_sent_us_ = now_us;
     ip_ping_waiting_ = true;
-    if (!net_ops_.send_icmp_echo(ip_ping_dst_, ip_ping_id_, ip_ping_seq_, now_us, net_ops_.user)) {
+    const bool ok = ip_ping_is_v6_
+                        ? (net_ops_.send_icmp6_echo &&
+                           net_ops_.send_icmp6_echo(ip_ping_dst6_, ip_ping_id_, ip_ping_seq_, now_us, net_ops_.user))
+                        : (net_ops_.send_icmp_echo &&
+                           net_ops_.send_icmp_echo(ip_ping_dst_, ip_ping_id_, ip_ping_seq_, now_us, net_ops_.user));
+    if (!ok) {
         ip_ping_waiting_ = false;
         if (monitor_view_ == MonitorView::None) write_str(".");
         if (ip_ping_sent_ >= ip_ping_total_) {

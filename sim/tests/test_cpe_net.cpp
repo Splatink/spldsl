@@ -429,8 +429,8 @@ void test_tdd_and_css_pppoe_transport() {
         b.master.on_dsl_link_state(true, now);
         b.slave.on_dsl_link_state(true, now);
 
-        // Exchange TDD/CSS bursts until PPPoE reaches Up!
-        for (int step = 0; step < 600 && b.slave.stats(now).ppp_state != PppState::Up; ++step) {
+        // Exchange TDD/CSS bursts until dual-stack PPPoE (IPCP + IPv6CP) reaches Up!
+        for (int step = 0; step < 600 && (!b.slave.stats(now).ipcp_up || !b.slave.stats(now).ipv6cp_up); ++step) {
             now += 30000;
             bool bl_m = false, bl_s = false;
             auto mf = m_mac.build_tx_frame(now, bl_m);
@@ -442,6 +442,7 @@ void test_tdd_and_css_pppoe_transport() {
         }
         assert(b.master.stats(now).ppp_state == PppState::Up);
         assert(b.slave.stats(now).ppp_state == PppState::Up);
+        assert(b.slave.stats(now).ipcp_up && b.slave.stats(now).ipv6cp_up);
 
         // Send ICMP ping from Slave -> Master BRAS over TDD/CSS!
         assert(b.slave.send_local_icmp_echo(kDefaultLocalIp, 0x7777, 1, now));
@@ -461,12 +462,155 @@ void test_tdd_and_css_pppoe_transport() {
     run_mode(PhyMode::Css, "SPLDSL CSS-SF4");
 }
 
+void test_ipv6_e2e_ndp_proxy_and_renumbering() {
+    using namespace spldsl::ipv6;
+    BenchPair b;
+    b.setup();
+
+    struct V6Env {
+        std::vector<std::vector<uint8_t>> wan_tx;
+        std::vector<std::array<uint8_t, 6>> mcast_added;
+        std::vector<Ipv6Addr> slave_icmp6_src;
+    } env;
+
+    b.master.set_wan_ipv6_cbs(
+        [](const uint8_t* pkt, size_t len, const Ipv6Addr&, void* u) -> bool {
+            static_cast<V6Env*>(u)->wan_tx.emplace_back(pkt, pkt + len);
+            return true;
+        },
+        [](const uint8_t mac[6], bool add, void* u) -> bool {
+            if (add) {
+                std::array<uint8_t, 6> m{};
+                std::memcpy(m.data(), mac, 6);
+                static_cast<V6Env*>(u)->mcast_added.push_back(m);
+            }
+            return true;
+        },
+        nullptr, &env);
+    b.slave.set_local_icmp6_reply_cb(
+        [](const Ipv6Addr& src, uint16_t, uint16_t, uint8_t, uint64_t, void* u) {
+            static_cast<V6Env*>(u)->slave_icmp6_src.push_back(src);
+        }, &env);
+
+    uint64_t now = 1000000ULL;
+    b.master.on_dsl_link_state(true, now);
+    b.slave.on_dsl_link_state(true, now);
+
+    // 1. Bring up dual-stack PPPoE while Master Wlan0 has NO IPv6 yet -> Slave gets ULA fallback /64!
+    for (int i = 0; i < 40 && b.slave.stats(now).lan_ipv6_prefix.is_zero(); ++i) {
+        b.pump(now);
+        now += 500000ULL;
+        b.master.tick(now);
+        b.slave.tick(now);
+    }
+    b.pump(now);
+    assert(b.master.stats(now).ipv6cp_up);
+    assert(b.slave.stats(now).ipv6cp_up);
+    assert(b.slave.stats(now).lan_ipv6_prefix == kDefaultUlaPrefix);
+
+    // 2. Now Master Wlan0 acquires a real global IPv6 /64 -> Master sends RA -> Slave renews immediately!
+    WanState wan = b.master.wan_state();
+    wan.ipv6_up = true;
+    assert(parse_ipv6("2001:db8:55aa:1::10", wan.ipv6_addr));
+    assert(parse_ipv6("fe80::10", wan.ipv6_ll));
+    assert(parse_ipv6("2001:db8:55aa:1::", wan.ipv6_prefix));
+    assert(parse_ipv6("fe80::1", wan.ipv6_gateway));
+    assert(parse_ipv6("2606:4700:4700::1111", wan.ipv6_dns1));
+    uint8_t wmac[6] = {0x28, 0xCD, 0xC1, 0xAA, 0xBB, 0xCC};
+    std::memcpy(wan.wan_mac, wmac, 6);
+    b.master.set_wan_state(wan);
+
+    b.lan_tx.clear();
+    for (int i = 0; i < 10 && b.slave.stats(now).lan_ipv6_prefix != wan.ipv6_prefix; ++i) {
+        b.master.tick(now);
+        b.slave.tick(now);
+        b.pump(now);
+        now += 200000ULL;
+    }
+    assert(b.slave.stats(now).lan_ipv6_prefix == wan.ipv6_prefix);
+    assert(b.slave.stats(now).wan_ipv6_dns1 == wan.ipv6_dns1);
+    // Verify Slave emitted a LAN Router Advertisement on Usb0 containing the global /64 PIO + deprecation PIO!
+    bool saw_ra = false;
+    for (const auto& f : b.lan_tx) {
+        if (f.port == LanPort::Usb && f.data.size() >= 14 + 40 + 16 &&
+            rd16(&f.data[12]) == kEthTypeIpv6 && f.data[14 + 6] == kNextHdrIcmp6 &&
+            f.data[14 + 40] == kIcmp6RouterAdvert) {
+            saw_ra = true;
+        }
+    }
+    assert(saw_ra);
+
+    // 3. Simulated USB host sends ICMPv6 Echo Request to 2606:4700:4700::1111 using its SLAAC address!
+    const uint8_t usb_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01};
+    Ipv6Addr usb_v6{}, remote_v6{};
+    assert(parse_ipv6("2001:db8:55aa:1::cafe", usb_v6));
+    assert(parse_ipv6("2606:4700:4700::1111", remote_v6));
+
+    std::vector<uint8_t> eth(14 + kIpv6HdrLen + 16, 0);
+    std::memcpy(&eth[0], b.slave.config().lan_mac, 6);
+    std::memcpy(&eth[6], usb_mac, 6);
+    wr16(&eth[12], kEthTypeIpv6);
+    eth[14] = 0x60;
+    wr16(&eth[14 + 4], 16);
+    eth[14 + 6] = kNextHdrIcmp6;
+    eth[14 + 7] = 64;
+    std::memcpy(&eth[14 + 8], usb_v6.b, 16);
+    std::memcpy(&eth[14 + 24], remote_v6.b, 16);
+    eth[14 + 40] = kIcmp6EchoRequest;
+    wr16(&eth[14 + 44], 0x3333);
+    wr16(&eth[14 + 46], 1);
+    wr16(&eth[14 + 42], ipv6_upper_checksum(usb_v6.b, remote_v6.b, kNextHdrIcmp6, &eth[14 + 40], 16));
+
+    env.wan_tx.clear();
+    env.mcast_added.clear();
+    b.slave.on_lan_rx_eth(LanPort::Usb, eth.data(), eth.size(), now);
+    b.pump(now);
+    assert(env.wan_tx.size() == 1);
+    // Native routing end-to-end: source IPv6 is STILL usb_v6 (2001:db8:55aa:1::cafe), Hop Limit = 62 (2 router hops)!
+    assert(std::memcmp(&env.wan_tx[0][8], usb_v6.b, 16) == 0);
+    assert(env.wan_tx[0][7] == 62);
+    assert(!env.mcast_added.empty());
+
+    // 4. Remote replies -> Master NDP Proxy forwards down PPPoE -> Slave routes natively to Usb0!
+    std::vector<uint8_t> rep(kIpv6HdrLen + 16, 0);
+    rep[0] = 0x60; wr16(&rep[4], 16); rep[6] = kNextHdrIcmp6; rep[7] = 64;
+    std::memcpy(&rep[8], remote_v6.b, 16);
+    std::memcpy(&rep[24], usb_v6.b, 16);
+    rep[40] = kIcmp6EchoReply;
+    wr16(&rep[44], 0x3333); wr16(&rep[46], 1);
+    wr16(&rep[42], ipv6_upper_checksum(remote_v6.b, usb_v6.b, kNextHdrIcmp6, &rep[40], 16));
+
+    b.lan_tx.clear();
+    assert(b.master.on_wan_rx_ipv6(rep.data(), rep.size(), now) == true);
+    b.pump(now);
+    bool usb_got_reply = false;
+    for (const auto& f : b.lan_tx) {
+        if (f.port == LanPort::Usb && f.data.size() == 14 + rep.size() &&
+            rd16(&f.data[12]) == kEthTypeIpv6 &&
+            std::memcmp(&f.data[0], usb_mac, 6) == 0 &&
+            f.data[14 + 40] == kIcmp6EchoReply &&
+            rd16(&f.data[14 + 44]) == 0x3333) {
+            usb_got_reply = true;
+        }
+    }
+    assert(usb_got_reply);
+
+    // 5. Slave CLI `ping <master_ppp_ll>` works end-to-end!
+    const Ipv6Addr master_ll = make_link_local(b.master.stats(now).our_iid);
+    env.slave_icmp6_src.clear();
+    assert(b.slave.send_local_icmp6_echo(master_ll, 0x4444, 1, now));
+    b.pump(now);
+    assert(env.slave_icmp6_src.size() == 1 && env.slave_icmp6_src[0] == master_ll);
+    std::printf("  [PASS] Dual-stack IPv6CP + DHCPv6-PD + global renumbering + NDP Proxy + native LAN routing\n");
+}
+
 } // namespace
 
 int main() {
     std::printf("Running CpeNet + TDD/CSS PPPoE tests...\n");
     test_pppoe_dhcp_dns_napt_e2e();
     test_tdd_and_css_pppoe_transport();
+    test_ipv6_e2e_ndp_proxy_and_renumbering();
     std::printf("All CpeNet tests passed!\n");
     return 0;
 }

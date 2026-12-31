@@ -266,8 +266,15 @@ void c0_icmp_reply_cb(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t ttl, u
     }
 }
 
+void c0_icmp6_reply_cb(const spldsl::ipv6::Ipv6Addr& src_ip, uint16_t id, uint16_t seq,
+                       uint8_t hop_limit, uint64_t now_us, void* /*user*/) {
+    if (g_console_ptr) {
+        g_console_ptr->on_icmp6_reply(src_ip, id, seq, hop_limit, now_us);
+    }
+}
+
 #if SPLDSL_IS_MASTER
-// Keep DslamNet (~10.6 KiB) in zero-initialized .bss instead of .data so it neither
+// Keep DslamNet in zero-initialized .bss instead of .data so it neither
 // bloats flash LMA nor pushes .data across the 16 KiB alignment boundary of .bss.
 alignas(spldsl::dslam::DslamNet) static uint8_t g_dslam_net_storage[sizeof(spldsl::dslam::DslamNet)];
 spldsl::dslam::DslamNet* g_dslam_net_ptr = nullptr;
@@ -276,6 +283,14 @@ spldsl::pico::WifiUplink g_wifi_uplink;
 
 bool c0_dslam_wan_tx_cb(const uint8_t* pkt, size_t len, uint32_t next_hop_ip, void* /*user*/) {
     return g_wifi_uplink.tx_ipv4(pkt, len, next_hop_ip);
+}
+
+bool c0_dslam_wan_tx_ipv6_cb(const uint8_t* pkt, size_t len, const spldsl::ipv6::Ipv6Addr& next_hop, void* /*user*/) {
+    return g_wifi_uplink.tx_ipv6(pkt, len, next_hop);
+}
+
+bool c0_dslam_wan_mcast_cb(const uint8_t mac[6], bool add, void* /*user*/) {
+    return g_wifi_uplink.update_mcast_filter(mac, add);
 }
 
 spldsl::NetOps make_master_net_ops() {
@@ -316,6 +331,26 @@ spldsl::NetOps make_master_net_ops() {
         }
         return n;
     };
+    ops.get_ndp_proxy_entries = [](spldsl::dslam::NdpProxyEntry* out, size_t max_entries,
+                                   uint64_t now_us, void*) -> size_t {
+        (void)now_us;
+        const auto* tbl = g_dslam_net.ndp_proxy_table();
+        size_t n = 0;
+        for (size_t i = 0; i < spldsl::dslam::DslamNet::ndp_proxy_capacity() && n < max_entries; ++i) {
+            if (tbl[i].used) out[n++] = tbl[i];
+        }
+        return n;
+    };
+    ops.get_nat66_entries = [](spldsl::dslam::Nat66Entry* out, size_t max_entries,
+                               uint64_t now_us, void*) -> size_t {
+        (void)now_us;
+        const auto* tbl = g_dslam_net.nat66_table();
+        size_t n = 0;
+        for (size_t i = 0; i < spldsl::dslam::DslamNet::nat66_capacity() && n < max_entries; ++i) {
+            if (tbl[i].used) out[n++] = tbl[i];
+        }
+        return n;
+    };
     ops.clear_pppoe_session = [](uint64_t now_us, void*) {
         g_dslam_net.clear_pppoe_session(now_us);
     };
@@ -329,6 +364,10 @@ spldsl::NetOps make_master_net_ops() {
     };
     ops.send_icmp_echo = [](uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void*) -> bool {
         return g_wifi_uplink.send_icmp_echo(dst_ip, id, seq, now_us);
+    };
+    ops.send_icmp6_echo = [](const spldsl::ipv6::Ipv6Addr& dst_ip, uint16_t id, uint16_t seq,
+                             uint64_t now_us, void*) -> bool {
+        return g_wifi_uplink.send_icmp6_echo(dst_ip, id, seq, now_us);
     };
     return ops;
 }
@@ -388,6 +427,16 @@ spldsl::NetOps make_slave_net_ops() {
         }
         return n;
     };
+    ops.get_cpe_ndp_entries = [](spldsl::cpe::NdpEntry* out, size_t max_entries,
+                                 uint64_t now_us, void*) -> size_t {
+        (void)now_us;
+        const auto* tbl = g_cpe_net.ndp_table();
+        size_t n = 0;
+        for (size_t i = 0; i < spldsl::cpe::CpeNet::ndp_capacity() && n < max_entries; ++i) {
+            if (tbl[i].used) out[n++] = tbl[i];
+        }
+        return n;
+    };
     ops.get_dhcp_leases = [](spldsl::cpe::DhcpLease* out, size_t max_entries,
                              uint64_t now_us, void*) -> size_t {
         const auto* tbl = g_cpe_net.dhcp_leases();
@@ -411,6 +460,10 @@ spldsl::NetOps make_slave_net_ops() {
     };
     ops.send_icmp_echo = [](uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void*) -> bool {
         return g_cpe_net.send_local_icmp_echo(dst_ip, id, seq, now_us);
+    };
+    ops.send_icmp6_echo = [](const spldsl::ipv6::Ipv6Addr& dst_ip, uint16_t id, uint16_t seq,
+                             uint64_t now_us, void*) -> bool {
+        return g_cpe_net.send_local_icmp6_echo(dst_ip, id, seq, now_us);
     };
     return ops;
 }
@@ -973,7 +1026,7 @@ int main() {
     // Initialize CYW43 + lwIP STA uplink BEFORE launching Core 1 so PIO0/DMA are claimed
     // before Core 1 claims PIO1/DMA for the DSL front end.
     const char* boot_host = (has_saved_cfg && saved_cfg.hostname[0]) ? saved_cfg.hostname : SPLDSL_NODE_NAME;
-    g_wifi_uplink.init(g_dslam_net_ptr, boot_host, c0_icmp_reply_cb, c0_net_log_cb, nullptr);
+    g_wifi_uplink.init(g_dslam_net_ptr, boot_host, c0_icmp_reply_cb, c0_icmp6_reply_cb, c0_net_log_cb, nullptr);
 #else
     g_cpe_net_ptr = new (g_cpe_net_storage) spldsl::cpe::CpeNet();
     // Initialize CYW43 SoftAP BEFORE launching Core 1 so PIO0/DMA are claimed cleanly
@@ -1042,6 +1095,7 @@ int main() {
         g_dslam_net.init(dcfg, c0_atm_tx_cb, c0_dslam_wan_tx_cb, c0_net_log_cb, nullptr);
         g_dslam_net.set_atm_tx_space_cb(c0_atm_tx_space_cb, nullptr);
         g_dslam_net.set_local_icmp_reply_cb(c0_icmp_reply_cb, nullptr);
+        g_dslam_net.set_wan_ipv6_cbs(c0_dslam_wan_tx_ipv6_cb, c0_dslam_wan_mcast_cb, c0_icmp6_reply_cb, nullptr);
         g_wifi_uplink.apply_config(console.wifi_config(), g_clock_hal.now_us());
     }
 #else
@@ -1051,6 +1105,7 @@ int main() {
         g_cpe_net.init(ccfg, c0_atm_tx_cb, c0_cpe_lan_tx_cb, c0_net_log_cb, nullptr);
         g_cpe_net.set_atm_tx_space_cb(c0_atm_tx_space_cb, nullptr);
         g_cpe_net.set_local_icmp_reply_cb(c0_icmp_reply_cb, nullptr);
+        g_cpe_net.set_local_icmp6_reply_cb(c0_icmp6_reply_cb, nullptr);
         g_wifi_ap.set_lan_ip(ccfg.lan_ip);
         g_wifi_ap.apply_config(console.wifi_config(), g_clock_hal.now_us());
     }

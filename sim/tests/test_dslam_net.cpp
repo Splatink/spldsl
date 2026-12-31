@@ -1,6 +1,7 @@
 #include "spldsl/dslam_net.hpp"
 #include "spldsl/g992_2_modem.hpp"
 
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -272,8 +273,9 @@ uint16_t bring_up_pppoe_pap(TestHarness& h, const uint8_t cli_mac[6],
         return 0;
     }
 
-    // Expect PAP Auth-Ack + server IPCP Conf-Req
-    assert(h.dslam_sdus.size() == 2);
+    // Expect PAP Auth-Ack + server IPCP Conf-Req (+ IPv6CP Conf-Req when IPv6 is enabled)
+    const size_t expected_sdus = (h.net.config().ipv6_mode != ipv6::Ipv6Mode::Disabled) ? 3u : 2u;
+    assert(h.dslam_sdus.size() == expected_sdus);
     assert(h.dslam_sdus[0][enc_off + 14 + 8] == 2); // PAP Auth-Ack
     const auto& srv_ipcp = h.dslam_sdus[1];
     assert(rd16(&srv_ipcp[enc_off + 14 + 6]) == 0x8021);
@@ -315,14 +317,14 @@ uint16_t bring_up_pppoe_pap(TestHarness& h, const uint8_t cli_mac[6],
     assert(h.net.stats(2430000ULL).ppp_state == PppState::Up);
     assert(std::strcmp(h.net.stats(2430000ULL).peer_user, user) == 0);
 
-    // Client sends IPv6CP -> verify clean LCP Protocol-Reject!
+    // Client sends unsupported CCP (0x80FD) -> verify clean LCP Protocol-Reject!
     h.dslam_sdus.clear();
-    std::vector<uint8_t> ipv6cp = {1, 1, 0, 4};
-    h.send_client_ppp(ac_mac, cli_mac, sid, 0x8057, ipv6cp, vcmux, 8, 35, 2440000ULL);
+    std::vector<uint8_t> ccp = {1, 1, 0, 4};
+    h.send_client_ppp(ac_mac, cli_mac, sid, 0x80FD, ccp, vcmux, 8, 35, 2440000ULL);
     assert(h.dslam_sdus.size() == 1);
     assert(rd16(&h.dslam_sdus[0][enc_off + 14 + 6]) == 0xC021);
     assert(h.dslam_sdus[0][enc_off + 14 + 8] == 8); // Protocol-Reject
-    assert(rd16(&h.dslam_sdus[0][enc_off + 14 + 8 + 4]) == 0x8057);
+    assert(rd16(&h.dslam_sdus[0][enc_off + 14 + 8 + 4]) == 0x80FD);
 
     return sid;
 }
@@ -461,7 +463,7 @@ void test_chap_md5_auth() {
 
     h.dslam_sdus.clear();
     h.send_client_ppp(ac_mac, cli_mac, sid, 0xC223, resp, false, 8, 35, 3040000ULL);
-    assert(h.dslam_sdus.size() == 2);
+    assert(h.dslam_sdus.size() >= 2);
     assert(h.dslam_sdus[0][32] == 3); // CHAP Success
     assert(h.net.stats(3050000ULL).ppp_state == PppState::IpcpNegotiating);
 }
@@ -794,6 +796,205 @@ void test_atomic_aal5_tx_and_adaptive_lcp_keepalive() {
     assert(h.net.stats(now).ppp_state == PppState::Up);
 }
 
+void test_ipv6_util_and_parsing() {
+    using namespace spldsl::ipv6;
+    Ipv6Addr a{};
+    assert(parse_ipv6("2001:db8::1", a));
+    char buf[48];
+    format_ipv6(a, buf, sizeof(buf));
+    assert(std::strcmp(buf, "2001:db8::1") == 0);
+
+    assert(parse_ipv6("::", a) && a.is_zero());
+    format_ipv6(a, buf, sizeof(buf));
+    assert(std::strcmp(buf, "::") == 0);
+
+    assert(parse_ipv6("fe80::1:2:3:4", a) && a.is_link_local());
+    assert(!parse_ipv6("2001:db8:::1", a));
+    assert(!parse_ipv6("2001:db8::1::2", a));
+    assert(!parse_ipv6("1.2.3.4", a));
+    assert(!parse_ipv6("2001:db8:12345::1", a));
+
+    Ipv6Addr pfx{};
+    assert(parse_ipv6_prefix64("fd53:504c:4453:1::/64", pfx) && pfx.is_ula() && pfx.has_zero_iid());
+    assert(!parse_ipv6_prefix64("fd53:504c:4453:1::1/64", pfx)); // host bits set
+    assert(!parse_ipv6_prefix64("fd53:504c:4453:1::/48", pfx));  // not /64
+    assert(!parse_ipv6_prefix64("fe80::/64", pfx));              // link-local
+    assert(!parse_ipv6_prefix64("ff02::/64", pfx));              // multicast
+}
+
+void test_ipv6cp_dhcp6_ndp_proxy_and_nat66() {
+    using namespace spldsl::ipv6;
+    TestHarness h;
+    h.setup();
+
+    struct V6Hooks {
+        std::vector<std::vector<uint8_t>> wan_tx;
+        std::vector<Ipv6Addr> wan_nh;
+        std::vector<std::pair<std::array<uint8_t, 6>, bool>> mcast_ops;
+    } v6;
+
+    h.net.set_wan_ipv6_cbs(
+        [](const uint8_t* pkt, size_t len, const Ipv6Addr& nh, void* u) -> bool {
+            auto* s = static_cast<V6Hooks*>(u);
+            s->wan_tx.emplace_back(pkt, pkt + len);
+            s->wan_nh.push_back(nh);
+            return true;
+        },
+        [](const uint8_t mac[6], bool add, void* u) -> bool {
+            auto* s = static_cast<V6Hooks*>(u);
+            std::array<uint8_t, 6> a{};
+            std::memcpy(a.data(), mac, 6);
+            s->mcast_ops.emplace_back(a, add);
+            return true;
+        },
+        nullptr, &v6);
+
+    WanState wan{};
+    wan.up = true;
+    wan.ip = 0xC0A80164u;
+    wan.netmask = 0xFFFFFF00u;
+    wan.gateway = 0xC0A80101u;
+    wan.dns1 = 0x01010101u;
+    wan.dns2 = 0x08080808u;
+    wan.ipv6_up = true;
+    assert(parse_ipv6("2001:db8:abcd:1::10", wan.ipv6_addr));
+    assert(parse_ipv6("fe80::10", wan.ipv6_ll));
+    assert(parse_ipv6("2001:db8:abcd:1::", wan.ipv6_prefix));
+    assert(parse_ipv6("fe80::1", wan.ipv6_gateway));
+    assert(parse_ipv6("2606:4700:4700::1111", wan.ipv6_dns1));
+    uint8_t wmac[6] = {0x28, 0xCD, 0xC1, 0x11, 0x22, 0x33};
+    std::memcpy(wan.wan_mac, wmac, 6);
+    h.net.set_wan_state(wan);
+
+    const uint8_t cli_mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x42};
+    const uint8_t* ac_mac = h.net.config().ac_mac;
+    const uint16_t sid = bring_up_pppoe_pap(h, cli_mac, "otenet@otenet.gr", "otenet", false, true);
+
+    // Master sent IPv6CP Conf-Req during enter_ipcp_phase; find its ID or send our IPv6CP Conf-Req + Ack!
+    uint8_t peer_iid[8] = {0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55};
+    std::vector<uint8_t> v6req = {1, 77, 0, 14, 1, 10};
+    v6req.insert(v6req.end(), peer_iid, peer_iid + 8);
+    h.dslam_sdus.clear();
+    h.send_client_ppp(ac_mac, cli_mac, sid, 0x8057, v6req, false, 8, 35, 5000000ULL);
+    // Master acks our IPv6CP Conf-Req.
+    assert(!h.dslam_sdus.empty());
+    assert(rd16(&h.dslam_sdus.back()[30]) == 0x8057 && h.dslam_sdus.back()[32] == 2);
+
+    // Trigger Master to retransmit its IPv6CP Conf-Req so we know its req id, then ACK it!
+    h.dslam_sdus.clear();
+    h.net.tick(11000000ULL);
+    uint8_t m_v6_id = 0;
+    std::vector<uint8_t> m_v6_req;
+    for (const auto& sdu : h.dslam_sdus) {
+        if (sdu.size() >= 46 && rd16(&sdu[30]) == 0x8057 && sdu[32] == 1) {
+            m_v6_id = sdu[33];
+            m_v6_req.assign(sdu.begin() + 32, sdu.begin() + 46);
+        }
+    }
+    assert(!m_v6_req.empty());
+    m_v6_req[0] = 2; // Conf-Ack
+    h.dslam_sdus.clear();
+    h.send_client_ppp(ac_mac, cli_mac, sid, 0x8057, m_v6_req, false, 8, 35, 11100000ULL);
+    assert(h.net.stats(11100000ULL).ipv6cp_up);
+    assert(h.net.stats(11100000ULL).ra_tx >= 1);
+
+    // Outbound ICMPv6 Echo from downstream global host 2001:db8:abcd:1::42 -> 2606:4700:4700::1111
+    Ipv6Addr host_v6{}, remote_v6{};
+    assert(parse_ipv6("2001:db8:abcd:1::42", host_v6));
+    assert(parse_ipv6("2606:4700:4700::1111", remote_v6));
+
+    auto make_icmp6_echo = [](const Ipv6Addr& src, const Ipv6Addr& dst, uint8_t type, uint16_t id, uint16_t seq) {
+        std::vector<uint8_t> pkt(kIpv6HdrLen + 16, 0);
+        pkt[0] = 0x60;
+        wr16(&pkt[4], 16);
+        pkt[6] = kNextHdrIcmp6;
+        pkt[7] = 64;
+        std::memcpy(&pkt[8], src.b, 16);
+        std::memcpy(&pkt[24], dst.b, 16);
+        pkt[40] = type;
+        wr16(&pkt[44], id);
+        wr16(&pkt[46], seq);
+        wr16(&pkt[42], ipv6_upper_checksum(src.b, dst.b, kNextHdrIcmp6, &pkt[40], 16));
+        return pkt;
+    };
+
+    v6.wan_tx.clear();
+    v6.mcast_ops.clear();
+    auto out_echo = make_icmp6_echo(host_v6, remote_v6, kIcmp6EchoRequest, 0x1234, 1);
+    h.send_client_ppp(ac_mac, cli_mac, sid, 0x0057, out_echo, false, 8, 35, 11200000ULL);
+    assert(v6.wan_tx.size() == 1);
+    assert(v6.wan_nh[0] == wan.ipv6_gateway);
+    assert(v6.wan_tx[0][7] == 63); // Hop Limit decremented
+    // Solicited-node multicast MAC 33:33:ff:00:00:42 added to CYW43 filter!
+    assert(v6.mcast_ops.size() == 1 && v6.mcast_ops[0].second == true);
+    assert(v6.mcast_ops[0].first[0] == 0x33 && v6.mcast_ops[0].first[1] == 0x33 &&
+           v6.mcast_ops[0].first[2] == 0xFF && v6.mcast_ops[0].first[5] == 0x42);
+
+    // Upstream router sends Neighbor Solicitation for 2001:db8:abcd:1::42 -> Master replies with Proxy NA!
+    std::vector<uint8_t> ns(kIpv6HdrLen + 24, 0);
+    ns[0] = 0x60; wr16(&ns[4], 24); ns[6] = kNextHdrIcmp6; ns[7] = 255;
+    std::memcpy(&ns[8], wan.ipv6_gateway.b, 16);
+    const Ipv6Addr sn = make_solicited_node_mcast(host_v6);
+    std::memcpy(&ns[24], sn.b, 16);
+    ns[40] = kIcmp6NeighborSolicit;
+    std::memcpy(&ns[48], host_v6.b, 16);
+    wr16(&ns[42], ipv6_upper_checksum(&ns[8], &ns[24], kNextHdrIcmp6, &ns[40], 24));
+    v6.wan_tx.clear();
+    assert(h.net.on_wan_rx_ipv6(ns.data(), ns.size(), 11300000ULL) == true);
+    assert(v6.wan_tx.size() == 1);
+    assert(v6.wan_tx[0][40] == kIcmp6NeighborAdvert);
+    assert(std::memcmp(&v6.wan_tx[0][48], host_v6.b, 16) == 0);
+    assert(std::memcmp(&v6.wan_tx[0][66], wmac, 6) == 0); // Master Wlan0 MAC in TLLA
+
+    // NS for an UNKNOWN host in the same /64 MUST NOT be hijacked!
+    Ipv6Addr other_host{};
+    assert(parse_ipv6("2001:db8:abcd:1::99", other_host));
+    std::memcpy(&ns[48], other_host.b, 16);
+    assert(h.net.on_wan_rx_ipv6(ns.data(), ns.size(), 11310000ULL) == false);
+
+    // Inbound ICMPv6 Echo Reply -> forwarded down PPPoE (0x0057)
+    auto in_reply = make_icmp6_echo(remote_v6, host_v6, kIcmp6EchoReply, 0x1234, 1);
+    h.dslam_sdus.clear();
+    assert(h.net.on_wan_rx_ipv6(in_reply.data(), in_reply.size(), 11400000ULL) == true);
+    assert(h.dslam_sdus.size() == 1);
+    assert(rd16(&h.dslam_sdus[0][30]) == 0x0057);
+    assert(h.dslam_sdus[0][32 + 7] == 63); // Hop Limit decremented
+
+    // Switch Master to NAT66 mode: outbound ULA packet translates to wan.ipv6_addr!
+    DslamConfig nat_cfg = h.net.config();
+    nat_cfg.ipv6_mode = Ipv6Mode::Nat66;
+    h.net.set_config(nat_cfg);
+    Ipv6Addr ula_host{};
+    assert(parse_ipv6("fd53:504c:4453:1::77", ula_host));
+    v6.wan_tx.clear();
+    auto ula_echo = make_icmp6_echo(ula_host, remote_v6, kIcmp6EchoRequest, 0x2222, 3);
+    h.send_client_ppp(ac_mac, cli_mac, sid, 0x0057, ula_echo, false, 8, 35, 11500000ULL);
+    assert(v6.wan_tx.size() == 1);
+    assert(std::memcmp(&v6.wan_tx[0][8], wan.ipv6_addr.b, 16) == 0);
+    assert(ipv6_upper_checksum(&v6.wan_tx[0][8], &v6.wan_tx[0][24], kNextHdrIcmp6,
+                               &v6.wan_tx[0][40], 16) == 0);
+    const uint16_t mapped_id = rd16(&v6.wan_tx[0][44]);
+
+    // Inbound NAT66 reply -> translated back to ULA host & original Echo ID!
+    auto nat_rep = make_icmp6_echo(remote_v6, wan.ipv6_addr, kIcmp6EchoReply, mapped_id, 3);
+    h.dslam_sdus.clear();
+    assert(h.net.on_wan_rx_ipv6(nat_rep.data(), nat_rep.size(), 11600000ULL) == true);
+    assert(h.dslam_sdus.size() == 1);
+    assert(std::memcmp(&h.dslam_sdus[0][32 + 24], ula_host.b, 16) == 0);
+    assert(rd16(&h.dslam_sdus[0][32 + 44]) == 0x2222);
+    assert(ipv6_upper_checksum(&h.dslam_sdus[0][32 + 8], &h.dslam_sdus[0][32 + 24], kNextHdrIcmp6,
+                               &h.dslam_sdus[0][32 + 40], 16) == 0);
+
+    // Link-local upstream RDNSS (unroutable behind Master) MUST fall back to routable DNSv6!
+    WanState ll_dns_wan = wan;
+    assert(parse_ipv6("fe80::1", ll_dns_wan.ipv6_dns1));
+    ll_dns_wan.ipv6_dns2 = {};
+    h.net.set_wan_state(ll_dns_wan);
+    const auto st_dns = h.net.stats(11700000ULL);
+    assert(st_dns.ipv6_dns1 == kFallbackDns6Primary);
+    assert(st_dns.ipv6_dns2 == kFallbackDns6Secondary);
+}
+
 } // namespace
 
 int main() {
@@ -803,6 +1004,8 @@ int main() {
     test_napt_tcp_udp_icmp_and_mss();
     test_pvc_mismatch_and_g992_raw_hooks();
     test_atomic_aal5_tx_and_adaptive_lcp_keepalive();
+    test_ipv6_util_and_parsing();
+    test_ipv6cp_dhcp6_ndp_proxy_and_nat66();
     std::printf("test_dslam_net: ALL PASS\n");
     return 0;
 }

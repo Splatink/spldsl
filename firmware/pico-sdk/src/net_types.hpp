@@ -53,9 +53,18 @@ struct WifiStatus {
     uint32_t gateway = 0; // host byte order
     uint32_t dns1 = 0;    // host byte order
     uint32_t dns2 = 0;    // host byte order
+    bool ipv6_up = false;
+    ipv6::Ipv6Addr ipv6_addr{};
+    ipv6::Ipv6Addr ipv6_ll{};
+    ipv6::Ipv6Addr ipv6_prefix{};
+    ipv6::Ipv6Addr ipv6_gateway{};
+    ipv6::Ipv6Addr ipv6_dns1{};
+    ipv6::Ipv6Addr ipv6_dns2{};
     uint32_t connect_attempts = 0;
     uint32_t rx_ip_pkts = 0;
     uint32_t tx_ip_pkts = 0;
+    uint32_t rx_ipv6_pkts = 0;
+    uint32_t tx_ipv6_pkts = 0;
     uint32_t tx_drops = 0;
 };
 
@@ -88,11 +97,15 @@ struct NetOps {
     bool (*get_dslam_stats)(dslam::DslamStats& out, CoreAtmBridgeCounters& bridge, uint64_t now_us, void* user) = nullptr;
     bool (*get_cpe_stats)(cpe::CpeStats& out, CoreAtmBridgeCounters& bridge, uint64_t now_us, void* user) = nullptr;
     size_t (*get_napt_entries)(dslam::NaptEntry* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
+    size_t (*get_ndp_proxy_entries)(dslam::NdpProxyEntry* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
+    size_t (*get_nat66_entries)(dslam::Nat66Entry* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
     size_t (*get_cpe_napt_entries)(cpe::CpeNaptEntry* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
+    size_t (*get_cpe_ndp_entries)(cpe::NdpEntry* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
     size_t (*get_dhcp_leases)(cpe::DhcpLease* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
     void (*clear_pppoe_session)(uint64_t now_us, void* user) = nullptr;
     void (*clear_net_counters)(void* user) = nullptr;
     bool (*send_icmp_echo)(uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void* user) = nullptr;
+    bool (*send_icmp6_echo)(const ipv6::Ipv6Addr& dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void* user) = nullptr;
     void* user = nullptr;
 };
 

@@ -11,6 +11,7 @@ set(SPLDSL_CORE_SOURCES
     src/g994_1.cpp
     src/g992_2_phy.cpp
     src/g992_2_modem.cpp
+    src/ipv6_util.cpp
     src/dslam_net.cpp
     src/cpe_net.cpp
 )

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "spldsl/g992_2_phy.hpp"
+#include "spldsl/ipv6_util.hpp"
 
 namespace spldsl::dslam {
 
@@ -11,6 +12,8 @@ static constexpr size_t kMaxPppUserLen = 32;
 static constexpr size_t kMaxPppPassLen = 32;
 static constexpr size_t kMaxAcNameLen = 32;
 static constexpr size_t kMaxNaptEntries = 128;
+static constexpr size_t kMaxNdpProxyEntries = 8;
+static constexpr size_t kMaxNat66Entries = 64;
 static constexpr size_t kMaxSeenPvcs = 4;
 static constexpr size_t kMaxAal5SduBytes = 1600;
 static constexpr uint16_t kDefaultPppMru = 1492;
@@ -52,6 +55,8 @@ struct DslamConfig {
     AtmEncap encap = AtmEncap::Auto;
     uint32_t local_ip = kDefaultLocalIp; // host byte order
     uint32_t peer_ip = kDefaultPeerIp;   // host byte order
+    ipv6::Ipv6Mode ipv6_mode = ipv6::Ipv6Mode::NdpProxy;
+    ipv6::Ipv6Addr ipv6_ula_prefix = ipv6::kDefaultUlaPrefix;
     uint8_t ac_mac[6] = {0x02, 0x53, 0x50, 0x44, 0x53, 0x01};
     char ac_name[kMaxAcNameLen + 1] = "SPLDSL-DSLAM";
     PppAccount accounts[kMaxPppAccounts] = {
@@ -69,6 +74,39 @@ struct WanState {
     uint32_t gateway = 0; // host byte order
     uint32_t dns1 = 0;    // host byte order
     uint32_t dns2 = 0;    // host byte order
+
+    // IPv6 WAN state (from Wlan0 SLAAC / RA)
+    bool ipv6_up = false;
+    ipv6::Ipv6Addr ipv6_addr{};    // Master's own Wlan0 global unicast IPv6
+    ipv6::Ipv6Addr ipv6_ll{};      // Master's own Wlan0 link-local IPv6
+    ipv6::Ipv6Addr ipv6_prefix{};  // Learned upstream /64 prefix (low 64 bits zero)
+    ipv6::Ipv6Addr ipv6_gateway{}; // Upstream default router link-local
+    ipv6::Ipv6Addr ipv6_dns1{};
+    ipv6::Ipv6Addr ipv6_dns2{};
+    uint8_t wan_mac[6] = {};       // Master's Wlan0 MAC (used for Proxy NA TLLA)
+};
+
+struct NdpProxyEntry {
+    bool used = false;
+    ipv6::Ipv6Addr addr{};
+    uint64_t last_seen_us = 0;
+    uint32_t ns_proxied = 0;
+    uint32_t pkts_out = 0;
+    uint32_t pkts_in = 0;
+};
+
+struct Nat66Entry {
+    bool used = false;
+    uint8_t next_hdr = 0;  // 6=TCP, 17=UDP, 58=ICMPv6
+    uint8_t tcp_state = 0; // 0=init, 1=est, 2=closing
+    ipv6::Ipv6Addr inner_ip{};
+    uint16_t inner_port = 0;
+    ipv6::Ipv6Addr remote_ip{};
+    uint16_t remote_port = 0;
+    uint16_t mapped_port = 0;
+    uint64_t last_used_us = 0;
+    uint32_t pkts_out = 0;
+    uint32_t pkts_in = 0;
 };
 
 struct SeenPvc {
@@ -131,8 +169,34 @@ struct DslamStats {
     uint32_t napt_active = 0;
     uint32_t mss_clamped = 0;
 
+    // IPv6 / IPv6CP / DHCPv6-PD / NDP Proxy / NAT66
+    uint32_t ipv6cp_rx = 0;
+    uint32_t ppp_ipv6_rx = 0;
+    uint32_t ppp_ipv6_tx = 0;
+    uint32_t rs_rx = 0;
+    uint32_t ra_tx = 0;
+    uint32_t dhcp6_rx = 0;
+    uint32_t dhcp6_tx = 0;
+    uint32_t ndp_ns_proxied = 0;
+    uint32_t ndp_na_tx = 0;
+    uint32_t ipv6_local_icmp = 0;
+    uint32_t ipv6_fwd_out = 0;
+    uint32_t ipv6_fwd_in = 0;
+    uint32_t ipv6_drops = 0;
+    uint32_t ndp_proxy_active = 0;
+    uint32_t nat66_active = 0;
+
     // Live session snapshot
     PppState ppp_state = PppState::Idle;
+    bool ipcp_up = false;
+    bool ipv6cp_up = false;
+    ipv6::Ipv6Mode ipv6_mode = ipv6::Ipv6Mode::NdpProxy;
+    uint8_t our_iid[8] = {};
+    uint8_t peer_iid[8] = {};
+    ipv6::Ipv6Addr delegated_prefix{};
+    bool delegated_is_global = false;
+    ipv6::Ipv6Addr ipv6_dns1{};
+    ipv6::Ipv6Addr ipv6_dns2{};
     AtmEncap active_encap = AtmEncap::LlcSnap;
     AuthProto auth_proto = AuthProto::Pap;
     uint16_t session_id = 0;
@@ -146,8 +210,11 @@ struct DslamStats {
 using AtmTxCellFn = bool (*)(const uint8_t cell[g992::kAtmCellBytes], void* user);
 using AtmTxSpaceFn = size_t (*)(void* user);
 using WanTxIpv4Fn = bool (*)(const uint8_t* ip_pkt, size_t len, uint32_t next_hop_ip, void* user);
+using WanTxIpv6Fn = bool (*)(const uint8_t* ipv6_pkt, size_t len, const ipv6::Ipv6Addr& next_hop, void* user);
+using WanMcastFilterFn = bool (*)(const uint8_t mac[6], bool add, void* user);
 using EventLogFn = void (*)(const char* msg, void* user);
 using LocalIcmpReplyFn = void (*)(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t ttl, uint64_t now_us, void* user);
+using LocalIcmp6ReplyFn = void (*)(const ipv6::Ipv6Addr& src_ip, uint16_t id, uint16_t seq, uint8_t hop_limit, uint64_t now_us, void* user);
 
 // Portable IEEE 802.3 / ITU-T I.363.5 AAL5 CRC-32 (big-endian bit order, poly 0x04C11DB7).
 uint32_t aal5_crc32(const uint8_t* data, size_t len);
@@ -180,6 +247,16 @@ public:
         icmp_reply_user_ = user;
     }
 
+    void set_wan_ipv6_cbs(WanTxIpv6Fn tx_fn,
+                          WanMcastFilterFn mcast_fn = nullptr,
+                          LocalIcmp6ReplyFn icmp6_cb = nullptr,
+                          void* user = nullptr) {
+        wan_tx_ipv6_fn_ = tx_fn;
+        wan_mcast_fn_ = mcast_fn;
+        icmp6_reply_fn_ = icmp6_cb;
+        wan_ipv6_user_ = user;
+    }
+
     // Optional callback returning available free cell slots in the ATM TX ring.
     // When set, send_aal5_sdu() enforces atomic all-or-nothing frame enqueue (never
     // pushing partial AAL5 frames) and reserves headroom for PPP/LCP control traffic.
@@ -205,8 +282,22 @@ public:
     // returns false if lwIP should handle it locally (DHCP, local ping, etc.).
     bool on_wan_rx_ipv4(const uint8_t* ip_pkt, size_t len, uint64_t now_us);
 
+    // Inspect an IPv6 packet received from the Wi-Fi WAN interface.
+    // Handles NDP Proxy Neighbor Solicitations, NDP Proxy downstream forwarding,
+    // and NAT66 return translations. Returns true if consumed.
+    bool on_wan_rx_ipv6(const uint8_t* ipv6_pkt, size_t len, uint64_t now_us);
+
     // Inject an IPv4 packet originated locally on Master destined to the PPPoE peer (e.g. CLI ping).
     bool send_local_ipv4_to_peer(const uint8_t* ip_pkt, size_t len, uint64_t now_us);
+
+    // Inject an IPv6 packet originated locally on Master destined to the PPPoE peer or delegated LAN.
+    bool send_local_ipv6_to_peer(const uint8_t* ipv6_pkt, size_t len, uint64_t now_us);
+
+    // Returns true if dst should be routed down the active PPPoE IPv6 session rather than Wlan0.
+    bool is_peer_ipv6_dest(const ipv6::Ipv6Addr& dst) const;
+
+    // Effective IPv6 /64 prefix currently delegated (or ready to delegate) to the PPPoE peer.
+    ipv6::Ipv6Addr active_delegated_prefix(bool* out_is_global = nullptr) const;
 
     // Periodic timer tick (LCP/CHAP/IPCP retransmits, LCP echo keepalives, NAPT aging).
     void tick(uint64_t now_us);
@@ -220,6 +311,10 @@ public:
     DslamStats stats(uint64_t now_us) const;
     const NaptEntry* napt_table() const { return napt_; }
     static constexpr size_t napt_capacity() { return kMaxNaptEntries; }
+    const NdpProxyEntry* ndp_proxy_table() const { return ndp_proxy_; }
+    static constexpr size_t ndp_proxy_capacity() { return kMaxNdpProxyEntries; }
+    const Nat66Entry* nat66_table() const { return nat66_; }
+    static constexpr size_t nat66_capacity() { return kMaxNat66Entries; }
 
 private:
     static constexpr uint16_t kEthTypePppoeDisc = 0x8863;
@@ -244,6 +339,8 @@ private:
     static constexpr uint64_t kNaptTcpInitTimeoutUs = 30000000ULL;  // 30 s
     static constexpr uint64_t kNaptUdpTimeoutUs = 60000000ULL;      // 60 s
     static constexpr uint64_t kNaptIcmpTimeoutUs = 30000000ULL;     // 30 s
+    static constexpr uint64_t kNdpProxyTimeoutUs = 300000000ULL;    // 5 min
+    static constexpr uint64_t kRaIntervalUs = 60000000ULL;          // 60 s periodic RA on PPP
 
     void log_event(const char* fmt, ...);
     void record_seen_pvc(uint8_t vpi, uint16_t vci);
@@ -269,15 +366,18 @@ private:
     void handle_pap(const uint8_t* data, size_t len, uint64_t now_us);
     void handle_chap(const uint8_t* data, size_t len, uint64_t now_us);
     void handle_ipcp(const uint8_t* data, size_t len, uint64_t now_us);
+    void handle_ipv6cp(const uint8_t* data, size_t len, uint64_t now_us);
     void send_lcp_conf_req(uint64_t now_us, bool retransmit = false);
     void send_lcp_proto_reject(uint16_t rejected_proto, const uint8_t* info, size_t info_len);
     void send_lcp_echo_req(uint64_t now_us);
     void send_lcp_term_req();
     void send_chap_challenge(uint64_t now_us);
     void send_ipcp_conf_req(uint64_t now_us, bool retransmit = false);
+    void send_ipv6cp_conf_req(uint64_t now_us, bool retransmit = false);
     void enter_auth_phase(uint64_t now_us);
     void enter_ipcp_phase(uint64_t now_us);
     void check_ipcp_open(uint64_t now_us);
+    void check_ipv6cp_open(uint64_t now_us);
     bool verify_pap_credentials(const char* user, size_t user_len,
                                 const char* pass, size_t pass_len) const;
     bool verify_chap_response(uint8_t id, const char* name, size_t name_len,
@@ -300,14 +400,43 @@ private:
     uint16_t alloc_mapped_port(uint8_t proto);
     bool clamp_tcp_mss(uint8_t* ip_pkt, size_t len, uint8_t ihl, uint16_t max_mss);
 
+    // IPv6, RA, DHCPv6-PD, NDP Proxy & NAT66
+    void handle_ppp_ipv6(const uint8_t* pkt, size_t len, uint64_t now_us);
+    bool send_ipv6_to_pppoe(const uint8_t* pkt, size_t len);
+    void send_ppp_ra(const ipv6::Ipv6Addr& dst, uint64_t now_us);
+    void handle_ppp_dhcp6(const uint8_t* ipv6_pkt, size_t len, uint64_t now_us);
+    void handle_local_ipv6_icmp(const uint8_t* pkt, size_t len, uint64_t now_us);
+    void send_icmp6_time_exceeded_ppp(const uint8_t* orig_pkt, size_t orig_len);
+    void send_icmp6_pkt_too_big_wan(const uint8_t* orig_pkt, size_t orig_len, uint32_t mtu);
+    void send_icmp6_pkt_too_big_ppp(const uint8_t* orig_pkt, size_t orig_len, uint32_t mtu);
+    void effective_ipv6_dns(ipv6::Ipv6Addr& dns1, ipv6::Ipv6Addr& dns2) const;
+
+    NdpProxyEntry* register_ndp_proxy(const ipv6::Ipv6Addr& addr, uint64_t now_us);
+    NdpProxyEntry* find_ndp_proxy(const ipv6::Ipv6Addr& addr, uint64_t now_us);
+    const NdpProxyEntry* find_ndp_proxy_const(const ipv6::Ipv6Addr& addr) const;
+    void flush_ndp_proxy();
+    void update_ndp_mcast_filter(const ipv6::Ipv6Addr& addr, bool add);
+    void send_proxy_na_wan(const ipv6::Ipv6Addr& target, const ipv6::Ipv6Addr& dst);
+
+    Nat66Entry* find_or_alloc_nat66_out(uint8_t next_hdr, const ipv6::Ipv6Addr& inner_ip, uint16_t inner_port,
+                                        const ipv6::Ipv6Addr& remote_ip, uint16_t remote_port, uint64_t now_us);
+    Nat66Entry* find_nat66_in(uint8_t next_hdr, uint16_t mapped_port,
+                              const ipv6::Ipv6Addr& remote_ip, uint16_t remote_port, uint64_t now_us);
+    bool is_nat66_expired(const Nat66Entry& e, uint64_t now_us) const;
+    uint16_t alloc_nat66_port(uint8_t next_hdr);
+
     DslamConfig cfg_{};
     WanState wan_{};
     AtmTxCellFn atm_tx_fn_ = nullptr;
     WanTxIpv4Fn wan_tx_fn_ = nullptr;
+    WanTxIpv6Fn wan_tx_ipv6_fn_ = nullptr;
+    WanMcastFilterFn wan_mcast_fn_ = nullptr;
     EventLogFn log_fn_ = nullptr;
     void* user_ = nullptr;
     LocalIcmpReplyFn icmp_reply_fn_ = nullptr;
     void* icmp_reply_user_ = nullptr;
+    LocalIcmp6ReplyFn icmp6_reply_fn_ = nullptr;
+    void* wan_ipv6_user_ = nullptr;
     AtmTxSpaceFn atm_tx_space_fn_ = nullptr;
     void* atm_tx_space_user_ = nullptr;
 
@@ -355,14 +484,30 @@ private:
     uint8_t ipcp_req_id_ = 0;
     bool ipcp_our_acked_ = false;
     bool ipcp_peer_acked_ = false;
+    bool ipcp_logged_up_ = false;
     uint8_t ipcp_retries_ = 0;
     uint64_t ipcp_timer_us_ = 0;
 
+    // IPv6CP / RA / DHCPv6-PD state
+    uint8_t our_iid_[8] = {};
+    uint8_t peer_iid_[8] = {};
+    uint8_t ipv6cp_req_id_ = 0;
+    bool ipv6cp_our_acked_ = false;
+    bool ipv6cp_peer_acked_ = false;
+    bool ipv6cp_rejected_ = false;
+    uint8_t ipv6cp_retries_ = 0;
+    uint64_t ipv6cp_timer_us_ = 0;
+    uint64_t ra_timer_us_ = 0;
+    ipv6::Ipv6Addr last_delegated_prefix_{};
+
     uint64_t session_up_us_ = 0;
 
-    // NAPT table
+    // NAPT, NDP Proxy, and NAT66 tables
     NaptEntry napt_[kMaxNaptEntries] = {};
+    NdpProxyEntry ndp_proxy_[kMaxNdpProxyEntries] = {};
+    Nat66Entry nat66_[kMaxNat66Entries] = {};
     uint16_t next_napt_port_ = 49152;
+    uint16_t next_nat66_port_ = 49152;
     uint16_t ip_id_counter_ = 1;
 
     // Stats & PVC discovery

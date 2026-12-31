@@ -11,6 +11,7 @@ static constexpr uint32_t kDefaultLanMask  = 0xFFFFFF00u; // 255.255.255.0
 static constexpr uint8_t  kDhcpPoolStart   = 100;         // .100 .. .115
 static constexpr size_t   kMaxDhcpLeases   = 16;
 static constexpr size_t   kMaxArpEntries   = 16;
+static constexpr size_t   kMaxNdpEntries   = 16;
 static constexpr size_t   kMaxCpeNaptEntries = 64;
 
 enum class LanPort : uint8_t {
@@ -28,6 +29,7 @@ struct CpeConfig {
     uint16_t vci = 35;
     dslam::AtmEncap encap = dslam::AtmEncap::Auto;
     uint32_t lan_ip = kDefaultLanIp; // host byte order (/24 LAN gateway)
+    bool ipv6_enabled = true;
     uint8_t lan_mac[6] = {0x02, 0x53, 0x50, 0x43, 0x50, 0x01};
     char username[dslam::kMaxPppUserLen + 1] = "otenet@otenet.gr";
     char password[dslam::kMaxPppPassLen + 1] = "otenet";
@@ -45,6 +47,14 @@ struct DhcpLease {
 struct ArpEntry {
     bool used = false;
     uint32_t ip = 0; // host byte order
+    uint8_t mac[6] = {};
+    LanPort port = LanPort::Usb;
+    uint64_t last_seen_us = 0;
+};
+
+struct NdpEntry {
+    bool used = false;
+    ipv6::Ipv6Addr ip{};
     uint8_t mac[6] = {};
     LanPort port = LanPort::Usb;
     uint64_t last_seen_us = 0;
@@ -113,8 +123,34 @@ struct CpeStats {
     uint32_t napt_active = 0;
     uint32_t mss_clamped = 0;
 
+    // IPv6 / IPv6CP / DHCPv6-PD / LAN SLAAC / NDP / Native Routing
+    uint32_t ipv6cp_rx = 0;
+    uint32_t ppp_ipv6_rx = 0;
+    uint32_t ppp_ipv6_tx = 0;
+    uint32_t dhcp6_tx = 0;
+    uint32_t dhcp6_rx = 0;
+    uint32_t lan_ra_tx = 0;
+    uint32_t lan_rs_rx = 0;
+    uint32_t lan_ns_rx = 0;
+    uint32_t lan_na_tx = 0;
+    uint32_t ipv6_local_icmp = 0;
+    uint32_t ipv6_fwd_out = 0;
+    uint32_t ipv6_fwd_in = 0;
+    uint32_t ipv6_drops = 0;
+    uint32_t ndp_active = 0;
+
     // Live session snapshot
     dslam::PppState ppp_state = dslam::PppState::Idle;
+    bool ipcp_up = false;
+    bool ipv6cp_up = false;
+    bool ipv6_enabled = true;
+    uint8_t our_iid[8] = {};
+    uint8_t peer_iid[8] = {};
+    ipv6::Ipv6Addr lan_ipv6_prefix{};
+    ipv6::Ipv6Addr lan_ipv6_addr{};
+    ipv6::Ipv6Addr lan_ipv6_ll{};
+    ipv6::Ipv6Addr wan_ipv6_dns1{};
+    ipv6::Ipv6Addr wan_ipv6_dns2{};
     dslam::AtmEncap active_encap = dslam::AtmEncap::LlcSnap;
     dslam::AuthProto auth_proto = dslam::AuthProto::Pap;
     uint16_t session_id = 0;
@@ -150,6 +186,11 @@ public:
         icmp_reply_user_ = user;
     }
 
+    void set_local_icmp6_reply_cb(dslam::LocalIcmp6ReplyFn fn, void* user = nullptr) {
+        icmp6_reply_fn_ = fn;
+        icmp6_reply_user_ = user;
+    }
+
     void set_atm_tx_space_cb(dslam::AtmTxSpaceFn fn, void* user = nullptr) {
         atm_tx_space_fn_ = fn;
         atm_tx_space_user_ = user;
@@ -171,6 +212,9 @@ public:
     // Routes to LAN if dst_ip is in LAN /24, otherwise over PPPoE WAN.
     bool send_local_icmp_echo(uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us);
 
+    // Send a locally originated ICMPv6 Echo Request (from Slave CLI `ping <ipv6>`).
+    bool send_local_icmp6_echo(const ipv6::Ipv6Addr& dst_ip, uint16_t id, uint16_t seq, uint64_t now_us);
+
     // Periodic timer tick (PADI/PADR/LCP/PAP/IPCP retries, LCP echo keepalives, DHCP/ARP/NAPT aging).
     void tick(uint64_t now_us);
 
@@ -185,6 +229,8 @@ public:
     static constexpr size_t napt_capacity() { return kMaxCpeNaptEntries; }
     const DhcpLease* dhcp_leases() const { return leases_; }
     static constexpr size_t dhcp_capacity() { return kMaxDhcpLeases; }
+    const NdpEntry* ndp_table() const { return ndp_; }
+    static constexpr size_t ndp_capacity() { return kMaxNdpEntries; }
 
 private:
     static constexpr uint16_t kEthTypeIpv4      = 0x0800;
@@ -210,6 +256,10 @@ private:
     static constexpr size_t   kBulkReserveCells  = 28;
     static constexpr uint64_t kDhcpLeaseUs       = 3600000000ULL; // 1 hour
     static constexpr uint64_t kArpTimeoutUs      = 300000000ULL;  // 5 min
+    static constexpr uint64_t kNdpTimeoutUs      = 300000000ULL;  // 5 min
+    static constexpr uint64_t kLanRaIntervalUs   = 30000000ULL;   // 30 s periodic LAN RA
+    static constexpr uint64_t kWanRsRetryUs      = 4000000ULL;    // 4 s WAN RS retry
+    static constexpr uint64_t kDhcp6RetryUs      = 4000000ULL;    // 4 s DHCPv6-PD retry
     static constexpr uint64_t kNaptTcpEstTimeoutUs  = 1800000000ULL; // 30 min
     static constexpr uint64_t kNaptTcpInitTimeoutUs = 30000000ULL;   // 30 s
     static constexpr uint64_t kNaptUdpTimeoutUs     = 60000000ULL;   // 60 s
@@ -244,14 +294,17 @@ private:
     void handle_pap(const uint8_t* data, size_t len, uint64_t now_us);
     void handle_chap(const uint8_t* data, size_t len, uint64_t now_us);
     void handle_ipcp(const uint8_t* data, size_t len, uint64_t now_us);
+    void handle_ipv6cp(const uint8_t* data, size_t len, uint64_t now_us);
     void send_lcp_conf_req(uint64_t now_us, bool retransmit = false);
     void send_lcp_proto_reject(uint16_t rejected_proto, const uint8_t* info, size_t info_len);
     void send_lcp_echo_req(uint64_t now_us);
     void send_pap_auth_req(uint64_t now_us, bool retransmit = false);
     void send_ipcp_conf_req(uint64_t now_us, bool retransmit = false);
+    void send_ipv6cp_conf_req(uint64_t now_us, bool retransmit = false);
     void check_lcp_open(uint64_t now_us);
     void enter_ipcp_phase(uint64_t now_us);
     void check_ipcp_open(uint64_t now_us);
+    void check_ipv6cp_open(uint64_t now_us);
 
     // LAN L2/L3 (ARP, DHCPv4, local ICMP, LAN forwarding, NAPT)
     bool is_lan_ip(uint32_t ip) const {
@@ -286,6 +339,39 @@ private:
     uint16_t alloc_mapped_port(uint8_t proto);
     bool clamp_tcp_mss(uint8_t* ip_pkt, size_t len, uint8_t ihl, uint16_t max_mss);
 
+    // IPv6 WAN (RS/RA, DHCPv6-PD) & LAN (NDP, RA/SLAAC, Stateless DHCPv6, Native Forwarding)
+    enum class Dhcp6State : uint8_t {
+        Idle = 0,
+        Soliciting = 1,
+        Requesting = 2,
+        Bound = 3,
+        Renewing = 4,
+    };
+    ipv6::Ipv6Addr lan_ipv6_ll() const;
+    ipv6::Ipv6Addr lan_ipv6_global() const;
+    bool is_lan_ipv6(const ipv6::Ipv6Addr& addr) const;
+    void ndp_learn(const ipv6::Ipv6Addr& ip, const uint8_t mac[6], LanPort port, uint64_t now_us);
+    const NdpEntry* ndp_lookup(const ipv6::Ipv6Addr& ip, uint64_t now_us) const;
+    void send_lan_ns(const ipv6::Ipv6Addr& target);
+    void send_lan_na(LanPort port, const uint8_t dst_mac[6], const ipv6::Ipv6Addr& dst_ip,
+                     const ipv6::Ipv6Addr& target, bool solicited);
+    void send_lan_ra_port(LanPort port, const uint8_t dst_mac[6], const ipv6::Ipv6Addr& dst_ip, uint64_t now_us);
+    void send_lan_ra_all(uint64_t now_us);
+    void handle_lan_ipv6(LanPort port, const uint8_t src_mac[6], const uint8_t* pkt, size_t len, uint64_t now_us);
+    void handle_lan_dhcp6_info(LanPort port, const uint8_t src_mac[6], const uint8_t* ipv6_pkt, size_t len);
+    bool send_lan_ipv6(const ipv6::Ipv6Addr& dst_ip, const uint8_t* pkt, size_t len, uint64_t now_us);
+    void flush_pending_ipv6(const ipv6::Ipv6Addr& ip, const uint8_t mac[6], LanPort port);
+    void send_lan_icmp6_error(LanPort port, const uint8_t dst_mac[6], uint8_t type, uint8_t code,
+                              uint32_t param, const uint8_t* orig_pkt, size_t orig_len);
+    void send_wan_icmp6_error(uint8_t type, uint8_t code, uint32_t param,
+                              const uint8_t* orig_pkt, size_t orig_len);
+
+    bool send_ipv6_to_pppoe(const uint8_t* pkt, size_t len);
+    void handle_ppp_ipv6(const uint8_t* pkt, size_t len, uint64_t now_us);
+    void send_wan_rs(uint64_t now_us);
+    void send_wan_dhcp6(uint8_t msg_type, uint64_t now_us);
+    void handle_wan_dhcp6(const uint8_t* ipv6_pkt, size_t len, uint64_t now_us);
+
     CpeConfig cfg_{};
     dslam::AtmTxCellFn atm_tx_fn_ = nullptr;
     LanTxEthFn lan_tx_fn_ = nullptr;
@@ -293,6 +379,8 @@ private:
     void* user_ = nullptr;
     dslam::LocalIcmpReplyFn icmp_reply_fn_ = nullptr;
     void* icmp_reply_user_ = nullptr;
+    dslam::LocalIcmp6ReplyFn icmp6_reply_fn_ = nullptr;
+    void* icmp6_reply_user_ = nullptr;
     dslam::AtmTxSpaceFn atm_tx_space_fn_ = nullptr;
     void* atm_tx_space_user_ = nullptr;
 
@@ -350,6 +438,7 @@ private:
     uint8_t ipcp_req_id_ = 0;
     bool ipcp_our_acked_ = false;
     bool ipcp_peer_acked_ = false;
+    bool ipcp_logged_up_ = false;
     bool ipcp_want_dns1_ = true;
     bool ipcp_want_dns2_ = true;
     uint8_t ipcp_retries_ = 0;
@@ -361,8 +450,50 @@ private:
     uint32_t wan_dns2_ = 0;
     uint64_t session_up_us_ = 0;
 
-    // LAN ARP, DHCP leases, and NAPT table
+    // IPv6CP / WAN RS-RA / DHCPv6-PD / LAN SLAAC state
+    uint8_t our_iid_[8] = {};
+    uint8_t peer_iid_[8] = {};
+    uint8_t ipv6cp_req_id_ = 0;
+    bool ipv6cp_our_acked_ = false;
+    bool ipv6cp_peer_acked_ = false;
+    bool ipv6cp_rejected_ = false;
+    uint8_t ipv6cp_retries_ = 0;
+    uint64_t ipv6cp_timer_us_ = 0;
+
+    bool wan_ra_received_ = false;
+    uint64_t wan_rs_timer_us_ = 0;
+    uint16_t wan_ipv6_mtu_ = dslam::kDefaultPppMru;
+
+    Dhcp6State dhcp6_state_ = Dhcp6State::Idle;
+    uint32_t dhcp6_txid_ = 1;
+    uint32_t dhcp6_iaid_ = 0x53504C01u;
+    uint8_t dhcp6_server_duid_[32] = {};
+    uint16_t dhcp6_server_duid_len_ = 0;
+    uint64_t dhcp6_timer_us_ = 0;
+    uint64_t dhcp6_renew_us_ = 0;
+    uint64_t dhcp6_last_reply_us_ = 0;
+
+    ipv6::Ipv6Addr lan_ipv6_prefix_{};
+    ipv6::Ipv6Addr prev_lan_ipv6_prefix_{};
+    uint8_t prev_prefix_deprecate_count_ = 0;
+    uint8_t lan_ra_burst_ = 0;
+    uint64_t lan_ra_timer_us_ = 0;
+    ipv6::Ipv6Addr wan_ipv6_dns1_{};
+    ipv6::Ipv6Addr wan_ipv6_dns2_{};
+
+    // Pending IPv6 packet queue while waiting for LAN NDP resolution (2 slots)
+    struct PendingIpv6 {
+        bool used = false;
+        ipv6::Ipv6Addr dst{};
+        uint16_t len = 0;
+        uint64_t queued_us = 0;
+        uint8_t pkt[1500] = {};
+    };
+    PendingIpv6 pending_v6_[2] = {};
+
+    // LAN ARP, NDP, DHCP leases, and NAPT table
     ArpEntry arp_[kMaxArpEntries] = {};
+    NdpEntry ndp_[kMaxNdpEntries] = {};
     DhcpLease leases_[kMaxDhcpLeases] = {};
     CpeNaptEntry napt_[kMaxCpeNaptEntries] = {};
     uint16_t next_napt_port_ = 49152;

@@ -128,8 +128,9 @@ public:
     // Attach optional Master DSLAM / Wi-Fi networking backend (Core 0).
     void set_net_ops(NetOps ops) { net_ops_ = ops; }
 
-    // Feed an incoming ICMP Echo Reply from Wi-Fi WAN or PPPoE peer for CLI `ping <ip>`.
+    // Feed an incoming ICMP / ICMPv6 Echo Reply from Wi-Fi WAN, LAN, or PPPoE peer for CLI `ping`.
     void on_icmp_reply(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t ttl, uint64_t now_us);
+    void on_icmp6_reply(const ipv6::Ipv6Addr& src_ip, uint16_t id, uint16_t seq, uint8_t hop_limit, uint64_t now_us);
 
     // Feed an asynchronous networking log message (e.g. %WLAN-5-UP, %PPPOE-5-SESSION_UP).
     void on_net_log(const char* msg, uint64_t now_us);
@@ -252,6 +253,7 @@ private:
     void cli_print_lan_status(bool brief);
     PersistedConfig make_persisted_state() const;
     void cli_start_ip_ping(uint32_t dst_ip, uint8_t count, uint64_t now_us);
+    void cli_start_ipv6_ping(const ipv6::Ipv6Addr& dst_ip, uint8_t count, uint64_t now_us);
     void cli_send_next_ip_ping(uint64_t now_us);
     void cli_finish_ip_ping(uint64_t now_us, bool aborted);
     void cli_execute_dial(uint64_t now_us);
@@ -392,10 +394,12 @@ private:
     uint32_t ping_rtt_max_ms_ = 0;
     uint32_t ping_rtt_sum_ms_ = 0;
 
-    // Active blocking Cisco-style ICMP `ping <ipv4>` state (Master only).
+    // Active blocking Cisco-style ICMP / ICMPv6 `ping` state.
     bool ip_ping_active_ = false;
     bool ip_ping_waiting_ = false;
+    bool ip_ping_is_v6_ = false;
     uint32_t ip_ping_dst_ = 0;
+    ipv6::Ipv6Addr ip_ping_dst6_{};
     uint8_t ip_ping_total_ = 0;
     uint8_t ip_ping_sent_ = 0;
     uint8_t ip_ping_ok_ = 0;
