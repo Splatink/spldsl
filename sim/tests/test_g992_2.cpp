@@ -57,7 +57,38 @@ void test_fft_roundtrip() {
         if (e > max_err64) max_err64 = e;
     }
     assert(max_err64 < 0.02f);
-    std::printf("  [PASS] 256-pt & 64-pt Real FFT/IFFT round-trip (err256=%.4f, err64=%.4f)\n", max_err, max_err64);
+
+    // 3. Fast Q4 integer DS IFFT vs float real_ifft_256 (tones 33..127 active, 0..32 silent)
+    ComplexF ds_f[kDsNumTones] = {};
+    int32_t ds_q4[kDsNumTones * 2] = {};
+    constexpr float kDsScale = 60000.0f;
+    const float hpre_q4 = kDsScale * (16.0f / 256.0f);
+    for (size_t k = kDsFirstTone; k <= kDsLastTone; ++k) {
+        ds_f[k] = {0.8f * std::cos(0.41f * k), 0.8f * std::sin(0.67f * k)};
+        ds_q4[2 * k]     = static_cast<int32_t>(std::lround(ds_f[k].re * hpre_q4));
+        ds_q4[2 * k + 1] = static_cast<int32_t>(std::lround(ds_f[k].im * hpre_q4));
+    }
+    int16_t td_ref[kDsFftN] = {}, td_q4[kDsFftN] = {};
+    real_ifft_256(ds_f, td_ref, kDsScale);
+    real_ifft_256_q4_ds(ds_q4, td_q4);
+    int max_q4_diff = 0;
+    for (size_t i = 0; i < kDsFftN; ++i) {
+        int d = std::abs(static_cast<int>(td_ref[i]) - static_cast<int>(td_q4[i]));
+        if (d > max_q4_diff) max_q4_diff = d;
+    }
+    ComplexF rx_q4[kDsNumTones] = {};
+    real_fft_256(td_q4, rx_q4);
+    float max_q4_tone_err = 0.0f;
+    for (size_t k = kDsFirstTone; k <= kDsLastTone; ++k) {
+        float er = rx_q4[k].re / kDsScale - ds_f[k].re;
+        float ei = rx_q4[k].im / kDsScale - ds_f[k].im;
+        float e = std::sqrt(er * er + ei * ei);
+        if (e > max_q4_tone_err) max_q4_tone_err = e;
+    }
+    std::printf("  [PASS] 256-pt & 64-pt Real FFT/IFFT round-trip (err256=%.4f, err64=%.4f, q4_ds_diff=%d LSB, q4_err=%.4f)\n",
+                max_err, max_err64, max_q4_diff, max_q4_tone_err);
+    assert(max_q4_diff <= 48);
+    assert(max_q4_tone_err < 0.01f);
 }
 
 void test_qam_constellations() {
@@ -94,7 +125,18 @@ void test_reed_solomon() {
         assert(ReedSolomon::decode(rx, n, r) == 0);
         assert(std::memcmp(rx, data, k) == 0);
 
+        // Corrupt 1 byte -> exercises single-error fast path (especially r == 4)
+        std::memcpy(rx, cw, n);
+        rx[0] ^= 0x3Cu;
+        assert(ReedSolomon::decode(rx, n, r) == 1);
+        assert(std::memcmp(rx, data, k) == 0);
+        std::memcpy(rx, cw, n);
+        rx[n - 1] ^= 0xA5u; // error in parity byte
+        assert(ReedSolomon::decode(rx, n, r) == 1);
+        assert(std::memcmp(rx, data, k) == 0);
+
         // Corrupt up to t = r/2 arbitrary bytes
+        std::memcpy(rx, cw, n);
         size_t t = r / 2;
         for (size_t e = 0; e < t; ++e) {
             rx[(e * 7 + 3) % n] ^= static_cast<uint8_t>(0x5Au + e * 17);
@@ -154,7 +196,32 @@ void test_atm_tc_and_scrambler() {
     assert(rx_d.state() == AtmCellDelineator::State::Sync);
     assert(rx_d.hec_errors() == 0);
     assert(got_user == 2);
-    std::printf("  [PASS] ITU-T I.432.1 ATM TC (HEC=0x52, x^43+1 scrambler, delineation SYNC)\n");
+
+    // Verify 32-bit split AtmScrambler43 is bit-exact against a 64-bit x^43+1 reference.
+    AtmScrambler43 s_tx, s_rx;
+    s_tx.reset();
+    s_rx.reset();
+    uint64_t ref_reg = 0;
+    uint8_t buf[256], ref_buf[256];
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        buf[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+        uint8_t out = 0;
+        for (int b = 7; b >= 0; --b) {
+            uint8_t in_bit = (buf[i] >> b) & 1u;
+            uint8_t fb = static_cast<uint8_t>((ref_reg >> 42) & 1u);
+            uint8_t out_bit = in_bit ^ fb;
+            ref_reg = ((ref_reg << 1) | out_bit) & ((1ULL << 43) - 1ULL);
+            out = static_cast<uint8_t>((out << 1) | out_bit);
+        }
+        ref_buf[i] = out;
+    }
+    s_tx.scramble(buf, sizeof(buf));
+    assert(std::memcmp(buf, ref_buf, sizeof(buf)) == 0);
+    s_rx.descramble(buf, sizeof(buf));
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        assert(buf[i] == static_cast<uint8_t>((i * 73u + 19u) & 0xFFu));
+    }
+    std::printf("  [PASS] ITU-T I.432.1 ATM TC (HEC=0x52, x^43+1 scrambler bit-exact, delineation SYNC)\n");
 }
 
 void test_g994_hdlc_and_messages() {
@@ -162,7 +229,16 @@ void test_g994_hdlc_and_messages() {
     size_t mlen = g994::build_message(g994::MsgType::MS, true, true, msg, sizeof(msg));
     assert(mlen >= 6);
     auto p = g994::parse_message(msg, mlen);
-    assert(p.valid && p.type == g994::MsgType::MS && p.supports_g992_2_a && p.supports_rs16);
+    assert(p.valid && p.type == g994::MsgType::MS && p.supports_g992_2_a &&
+           p.supports_rs16 && p.supports_r_ack2 && !p.supports_r_ack1);
+
+    // Verify R-ACK1-only MS selection (no RS16) for commercial router interop.
+    uint8_t msg_rack1[32] = {};
+    size_t mlen1 = g994::build_message(g994::MsgType::MS, true, false, msg_rack1, sizeof(msg_rack1), true);
+    assert(mlen1 >= 6);
+    auto p1 = g994::parse_message(msg_rack1, mlen1);
+    assert(p1.valid && p1.type == g994::MsgType::MS && p1.supports_g992_2_a &&
+           !p1.supports_rs16 && p1.supports_r_ack1 && !p1.supports_r_ack2);
 
     uint8_t bits[512] = {};
     size_t nbits = g994::hdlc_encode_bits(msg, mlen, bits, sizeof(bits), 4, 4);
@@ -184,6 +260,105 @@ void test_g994_hdlc_and_messages() {
     assert(std::memcmp(rx, msg, mlen) == 0);
     assert(dec.crc_errors() == 0);
     std::printf("  [PASS] ITU-T G.994.1 HDLC framing, CRC-16, and G.992.2 Annex A message coding\n");
+}
+
+void test_g994_transaction_a_r_ack1() {
+    // Emulate a commercial ATU-R (Broadcom G.lite router) that advertises R-ACK1 only
+    // (no R-ACK2, no RS16, no SPLDSL NS field) in CLR and initiates Transaction A (MS)
+    // immediately after ACKing ATU-C's CL.
+    g994::HandshakeSession atu_c;
+    atu_c.init(true);
+    g994::HdlcDecoder peer_hdlc;
+    peer_hdlc.reset();
+
+    // Actual captured commercial CLR & MS frames (G.992.2 Annex A, R-ACK1 only).
+    static constexpr uint8_t kPeerClr[] = {
+        0x03, 0x01, 0xB5, 0x00, 0x42, 0x44, 0x43, 0x4D,
+        0x00, 0x00, 0x80, 0x80, 0x84, 0x89, 0xD1, 0xC1
+    };
+    static constexpr uint8_t kPeerAck1[] = { 0x11 };
+    static constexpr uint8_t kPeerMs[] = { 0x00, 0x01, 0x80, 0x80, 0x80, 0x88, 0xC1 };
+
+    uint8_t clr_bits[512] = {}, ack_bits[128] = {}, ms_bits[256] = {};
+    const size_t clr_nb = g994::hdlc_encode_bits(kPeerClr, sizeof(kPeerClr), clr_bits, sizeof(clr_bits), 4, 4);
+    const size_t ack_nb = g994::hdlc_encode_bits(kPeerAck1, sizeof(kPeerAck1), ack_bits, sizeof(ack_bits), 2, 2);
+    const size_t ms_nb = g994::hdlc_encode_bits(kPeerMs, sizeof(kPeerMs), ms_bits, sizeof(ms_bits), 4, 4);
+
+    enum class PeerStep { RTonesReq, RSilent1, RTone1, RFlags1, SendClr, SendAck, SendMs, Done };
+    PeerStep step = PeerStep::RTonesReq;
+    size_t step_bauds = 0;
+    size_t bit_pos = 0;
+    bool got_ack_for_ms = false;
+
+    for (int baud = 0; baud < 6000 && !atu_c.is_complete(); ++baud) {
+        g994::DpskDemodulator::BaudResult rx{};
+        switch (step) {
+            case PeerStep::RTonesReq:
+                rx.tone_present = true;
+                rx.bit = (step_bauds % 2 == 0) ? 1 : 0;
+                if (++step_bauds >= 40) { step = PeerStep::RSilent1; step_bauds = 0; }
+                break;
+            case PeerStep::RSilent1:
+                rx.tone_present = false;
+                if (++step_bauds >= 30) { step = PeerStep::RTone1; step_bauds = 0; }
+                break;
+            case PeerStep::RTone1:
+                rx.tone_present = true;
+                rx.bit = 0;
+                if (++step_bauds >= 80) { step = PeerStep::RFlags1; step_bauds = 0; }
+                break;
+            case PeerStep::RFlags1:
+                rx.tone_present = true;
+                rx.bit = (g994::kHdlcFlag >> (step_bauds & 7)) & 1u;
+                if (++step_bauds >= 40) { step = PeerStep::SendClr; step_bauds = 0; bit_pos = 0; }
+                break;
+            case PeerStep::SendClr:
+                rx.tone_present = true;
+                rx.bit = clr_bits[bit_pos];
+                bit_pos = (bit_pos + 1) % clr_nb;
+                break;
+            case PeerStep::SendAck:
+                rx.tone_present = true;
+                rx.bit = ack_bits[bit_pos++];
+                if (bit_pos >= ack_nb) { step = PeerStep::SendMs; bit_pos = 0; }
+                break;
+            case PeerStep::SendMs:
+                rx.tone_present = true;
+                rx.bit = ms_bits[bit_pos];
+                bit_pos = (bit_pos + 1) % ms_nb;
+                break;
+            case PeerStep::Done:
+                rx.tone_present = false;
+                break;
+        }
+
+        bool tx_silent = true;
+        bool tx_flip = false;
+        atu_c.step_baud(rx, tx_silent, tx_flip);
+
+        if (!tx_silent) {
+            uint8_t c_frame[96] = {};
+            size_t c_len = 0;
+            if (peer_hdlc.push_bit(tx_flip ? 1u : 0u, c_frame, sizeof(c_frame), c_len)) {
+                auto cp = g994::parse_message(c_frame, c_len);
+                if (cp.valid && cp.type == g994::MsgType::CL && step == PeerStep::SendClr) {
+                    step = PeerStep::SendAck;
+                    bit_pos = 0;
+                } else if (cp.valid && cp.type == g994::MsgType::ACK1 && step == PeerStep::SendMs) {
+                    got_ack_for_ms = true;
+                    step = PeerStep::Done;
+                }
+            }
+        }
+    }
+
+    assert(got_ack_for_ms);
+    assert(atu_c.is_complete());
+    assert(atu_c.negotiated_g992_2_a());
+    assert(atu_c.negotiated_r_ack1());
+    assert(!atu_c.negotiated_rs16());
+    assert(!atu_c.peer_is_spldsl());
+    std::printf("  [PASS] ITU-T G.994.1 Transaction A (commercial ATU-R MS, R-ACK1 only, non-SPLDSL)\n");
 }
 
 struct RxCapture {
@@ -330,6 +505,8 @@ void run_e2e_fdd_test(bool add_echo_and_noise, const char* label) {
     assert(tc.rx_bitrate_bps > 60000);
     assert(tc.atm_sync && tr.atm_sync);
     assert(tc.atm_hec_errors == 0 && tr.atm_hec_errors == 0);
+    assert(tc.crc8_errors == 0 && tr.crc8_errors == 0);
+    assert(tc.rs_uncorrectable == 0 && tr.rs_uncorrectable == 0);
     assert(cap_r.texts.size() == 1 && cap_r.texts[0] == "G992.2-DS-OK");
     assert(cap_c.texts.size() == 1 && cap_c.texts[0] == "G992.2-US-OK");
     assert(cap_c.text_acks >= 1 && cap_r.text_acks >= 1);
@@ -977,6 +1154,7 @@ int main() {
     test_reed_solomon();
     test_atm_tc_and_scrambler();
     test_g994_hdlc_and_messages();
+    test_g994_transaction_a_r_ack1();
     run_e2e_fdd_test(false, "RP2350 ATU-C <-> Full-Rate simulated ATU-R (clean)");
     run_e2e_fdd_test(true,  "RP2350 ATU-C <-> Full-Rate simulated ATU-R (echo+AWGN)");
     run_e2e_414k_test(0, 0.0, "missing allocation", true);

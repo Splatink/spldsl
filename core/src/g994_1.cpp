@@ -78,7 +78,7 @@ uint16_t crc16_hdlc(const uint8_t* data, size_t len) {
 }
 
 size_t build_message(MsgType type, bool supports_g992_2_a, bool supports_rs16,
-                     uint8_t* out, size_t max_len) {
+                     uint8_t* out, size_t max_len, bool select_r_ack1) {
     if (!out || max_len < 16) return 0;
     size_t pos = 0;
     out[pos++] = static_cast<uint8_t>(type);
@@ -117,9 +117,8 @@ size_t build_message(MsgType type, bool supports_g992_2_a, bool supports_rs16,
         // NPar(2) (no SPar(2) octets follow when both are set).
         uint8_t npar2 = 0xC0u;
         if (is_ms) {
-            // ATU-C MS selects exactly one of R-ACK1/R-ACK2.  We implement the
-            // R-ACK2 training sequence (C-PILOT1, C-PILOT2, C-PILOT3).
-            npar2 |= kNPar2_G992_2_RAck2;
+            // ATU-C MS selects exactly one of R-ACK1/R-ACK2 (ITU-T G.994.1 Table 11.7).
+            npar2 |= select_r_ack1 ? kNPar2_G992_2_RAck1 : kNPar2_G992_2_RAck2;
             if (supports_rs16) npar2 |= kNPar2_G992_2_Rs16;
         } else {
             // CL / CLR: R-ACK1 and R-ACK2 are always set, as is Fast Retrain.
@@ -505,7 +504,12 @@ void HandshakeSession::reset() {
     cleardown_bauds_ = 0;
     negotiated_g992_2_a_ = false;
     negotiated_rs16_ = false;
+    negotiated_r_ack1_ = false;
+    peer_supports_r_ack1_ = false;
+    peer_supports_r_ack2_ = false;
     peer_is_spldsl_ = false;
+    cl_ack_wait_ = 0;
+    ms_backoff_ = 0;
     tx_bit_len_ = 0;
     tx_bit_pos_ = 0;
     tx_repeat_ = false;
@@ -523,7 +527,8 @@ void HandshakeSession::enter_state(State next) {
     tx_bit_pos_ = 0;
     tx_repeat_ = false;
 
-    if (next == State::Tx_MS) ack_tail_ = 0;
+    if (next == State::Tx_CL) cl_ack_wait_ = 0;
+    if (next == State::Tx_MS) { ack_tail_ = 0; ms_backoff_ = 0; }
     if (next == State::C_Flags2 || next == State::R_Flags2) cleardown_bauds_ = 0;
     if (next == State::C_Galf1 || next == State::C_Galf2) {
         load_tx_octet_stream(kHdlcGalf);
@@ -556,7 +561,9 @@ void HandshakeSession::load_tx_octet_stream(uint8_t octet) {
 
 void HandshakeSession::load_tx_message(MsgType type) {
     uint8_t msg[64] = {};
-    size_t msg_len = build_message(type, true, true, msg, sizeof(msg));
+    const bool use_rs16 = (type == MsgType::MS) ? negotiated_rs16_ : true;
+    const bool use_r_ack1 = (type == MsgType::MS) ? negotiated_r_ack1_ : false;
+    size_t msg_len = build_message(type, true, use_rs16, msg, sizeof(msg), use_r_ack1);
     tx_bit_len_ = hdlc_encode_bits(msg, msg_len, tx_bits_, sizeof(tx_bits_), 4, 3);
     tx_bit_pos_ = 0;
     tx_repeat_ = true;
@@ -648,14 +655,22 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 break;
 
             case State::C_Flag1:
-                // Send HDLC flags (0x7E) until we receive CLR from ATU-R.
+                // Send HDLC flags (0x7E) until we receive CLR or MS from ATU-R.
                 out_tx_silent = false;
                 out_tx_phase_flip = next_tx_bit();
                 if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::CLR) {
                     negotiated_g992_2_a_ = parsed.supports_g992_2_a;
                     negotiated_rs16_ = parsed.supports_rs16;
+                    peer_supports_r_ack1_ = parsed.supports_r_ack1;
+                    peer_supports_r_ack2_ = parsed.supports_r_ack2;
+                    negotiated_r_ack1_ = peer_supports_r_ack1_ && !peer_supports_r_ack2_;
                     peer_is_spldsl_ = parsed.is_spldsl_peer;
                     enter_state(State::Tx_CL);
+                } else if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::MS) {
+                    negotiated_g992_2_a_ = true;
+                    negotiated_rs16_ = parsed.supports_rs16;
+                    negotiated_r_ack1_ = parsed.supports_r_ack1 && !parsed.supports_r_ack2;
+                    enter_state(State::Tx_Ack1_MS);
                 } else if (state_bauds_ > 4000) {
                     enter_state(State::Idle);
                 }
@@ -663,12 +678,31 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
 
             case State::Tx_CL:
                 // Send Capabilities List (CL) until ATU-R responds with ACK(1) after at least 1 frame sent.
+                // After ACK(1), send flags briefly (~180 bauds / 333 ms) so an ATU-R that initiates
+                // Transaction A (MS) immediately after ACK(1) does not collide with an ATU-C MS.
                 out_tx_silent = false;
-                out_tx_phase_flip = next_tx_bit();
-                if (state_bauds_ >= tx_bit_len_ && got_frame && parsed.valid && parsed.type == MsgType::ACK1) {
-                    enter_state(State::Tx_MS);
-                } else if (state_bauds_ > 4000) {
-                    enter_state(State::Idle);
+                if (cl_ack_wait_ > 0) {
+                    out_tx_phase_flip = ((kHdlcFlag >> ((cl_ack_wait_ - 1) & 7)) & 1) != 0;
+                    if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::MS) {
+                        negotiated_g992_2_a_ = true;
+                        negotiated_rs16_ = parsed.supports_rs16;
+                        negotiated_r_ack1_ = parsed.supports_r_ack1 && !parsed.supports_r_ack2;
+                        enter_state(State::Tx_Ack1_MS);
+                    } else if (++cl_ack_wait_ >= 180) {
+                        enter_state(State::Tx_MS);
+                    }
+                } else {
+                    out_tx_phase_flip = next_tx_bit();
+                    if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::MS) {
+                        negotiated_g992_2_a_ = true;
+                        negotiated_rs16_ = parsed.supports_rs16;
+                        negotiated_r_ack1_ = parsed.supports_r_ack1 && !parsed.supports_r_ack2;
+                        enter_state(State::Tx_Ack1_MS);
+                    } else if (state_bauds_ >= tx_bit_len_ && got_frame && parsed.valid && parsed.type == MsgType::ACK1) {
+                        cl_ack_wait_ = 1;
+                    } else if (state_bauds_ > 4000) {
+                        enter_state(State::Idle);
+                    }
                 }
                 break;
 
@@ -676,9 +710,29 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 // Send Mode Select (MS -> G.992.2 Annex A); wait until at least 1 full MS frame has been
                 // transmitted so we don't accept a stale ACK(1) from the previous CL transaction.
                 out_tx_silent = false;
-                out_tx_phase_flip = next_tx_bit();
-                if (state_bauds_ >= tx_bit_len_ && got_frame && parsed.valid && parsed.type == MsgType::ACK1)
-                    ack_tail_ = 1;
+                if (ms_backoff_ > 0) {
+                    out_tx_phase_flip = ((kHdlcFlag >> ((ms_backoff_ - 1) & 7)) & 1) != 0;
+                    if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::MS) {
+                        negotiated_g992_2_a_ = true;
+                        negotiated_rs16_ = parsed.supports_rs16;
+                        negotiated_r_ack1_ = parsed.supports_r_ack1 && !parsed.supports_r_ack2;
+                        enter_state(State::Tx_Ack1_MS);
+                    } else if (--ms_backoff_ == 0) {
+                        tx_bit_pos_ = 0;
+                    }
+                } else {
+                    out_tx_phase_flip = next_tx_bit();
+                    if (got_frame && parsed.valid && parsed.supports_g992_2_a && parsed.type == MsgType::MS) {
+                        negotiated_g992_2_a_ = true;
+                        negotiated_rs16_ = parsed.supports_rs16;
+                        negotiated_r_ack1_ = parsed.supports_r_ack1 && !parsed.supports_r_ack2;
+                        enter_state(State::Tx_Ack1_MS);
+                    } else if (got_frame && parsed.valid && parsed.type == MsgType::NAK_CD) {
+                        ms_backoff_ = 180;
+                    } else if (state_bauds_ >= tx_bit_len_ && got_frame && parsed.valid && parsed.type == MsgType::ACK1) {
+                        ack_tail_ = 1;
+                    }
+                }
                 if (ack_tail_ && ++ack_tail_ >= 20) {
                     // Continue transmitting flags briefly, then 4 octets of Galf (C-GALF2).
                     enter_state(State::C_Flags2);
@@ -687,10 +741,19 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
                 }
                 break;
 
+            case State::Tx_Ack1_MS:
+                // ATU-C Transaction A response: send ACK(1) for ATU-R's MS, then cleardown.
+                out_tx_silent = false;
+                out_tx_phase_flip = next_tx_bit();
+                if (state_bauds_ >= tx_bit_len_ && tx_bit_len_ > 0) {
+                    enter_state(State::C_Flags2);
+                }
+                break;
+
             case State::C_Flags2:
                 out_tx_silent = false;
                 out_tx_phase_flip = next_tx_bit();
-                if (state_bauds_ >= 32) enter_state(State::C_Galf2);
+                if (state_bauds_ >= 48) enter_state(State::C_Galf2);
                 break;
 
             case State::C_Galf2:
@@ -701,8 +764,9 @@ void HandshakeSession::step_baud(const DpskDemodulator::BaudResult& rx,
 
             case State::C_Silent2:
                 out_tx_silent = true;
-                // Stay silent for the cleardown interval, then terminate the session.
-                if (state_bauds_ >= 128) {
+                // Stay silent for the cleardown interval (~89 ms: clears ATU-R R-SILENT2
+                // without delaying C-PILOT1A past a commercial router's R-REVERB1 start).
+                if (state_bauds_ >= 48) {
                     negotiated_g992_2_a_ = true;
                     enter_state(State::Complete);
                 }

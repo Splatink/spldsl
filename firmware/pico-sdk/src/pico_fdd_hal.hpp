@@ -53,7 +53,7 @@ public:
     uint32_t hal_work_us() const { return hal_work_us_; }
 
 private:
-    void expand_pdm_16bit_ring(const int16_t* samples_q15, size_t count);
+    void expand_pdm_16bit_ring(const int16_t* samples_q15, size_t count, bool store_ref);
 
     bool is_atu_c_ = true;
     bool g994_mode_ = true;

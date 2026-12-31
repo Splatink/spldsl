@@ -15,21 +15,36 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 struct FftTwiddles {
     float cos_n256[128] = {};
     float sin_n256[128] = {};
-    int16_t cos_q15[128] = {};
-    int16_t sin_q15[128] = {};
+    int16_t cos_q15[256] = {};
+    int16_t sin_q15[256] = {};
+    uint32_t w_q15[256] = {};
+    uint8_t bitrev32[32] = {};
     int16_t cos96_q15[96] = {};
     int16_t sin96_q15[96] = {};
     bool inited = false;
 
     void init() {
         if (inited) return;
-        for (size_t k = 0; k < 128; ++k) {
+        for (size_t k = 0; k < 256; ++k) {
             float ang = kTwoPi * static_cast<float>(k) / 256.0f;
-            cos_n256[k] = std::cos(ang);
-            sin_n256[k] = std::sin(ang);
-            cos_q15[k] = static_cast<int16_t>(std::lround(cos_n256[k] * 32767.0f));
-            sin_q15[k] = static_cast<int16_t>(std::lround(sin_n256[k] * 32767.0f));
+            float c = std::cos(ang);
+            float s = std::sin(ang);
+            if (k < 128) {
+                cos_n256[k] = c;
+                sin_n256[k] = s;
+            }
+            const int16_t cq = static_cast<int16_t>(std::lround(c * 32767.0f));
+            const int16_t sq = static_cast<int16_t>(std::lround(s * 32767.0f));
+            cos_q15[k] = cq;
+            sin_q15[k] = sq;
+            w_q15[k] = static_cast<uint32_t>(static_cast<uint16_t>(cq)) |
+                       (static_cast<uint32_t>(static_cast<uint16_t>(sq)) << 16);
         }
+        static constexpr uint8_t kBr32[32] = {
+            0,16,8,24,4,20,12,28,2,18,10,26,6,22,14,30,
+            1,17,9,25,5,21,13,29,3,19,11,27,7,23,15,31
+        };
+        for (size_t k = 0; k < 32; ++k) bitrev32[k] = kBr32[k];
         for (size_t k = 0; k < 96; ++k) {
             float ang = kTwoPi * static_cast<float>(k) / 96.0f;
             cos96_q15[k] = static_cast<int16_t>(std::lround(std::cos(ang) * 32767.0f));
@@ -372,8 +387,8 @@ static __attribute__((always_inline)) inline uint32_t pack_i16_pair(float a, flo
 
 struct NarrowFft96Tables {
     // 4-fold quarter-wave packed Q12 (scale 4095) cos/sin tables for N=96 (H=48, Q=24 -> 12 pairs/tone).
-    // Covers US narrow tones 7..25 (indices 0..18), pilot alias 32 (index 19), DS narrow tones 33..47 (indices 20..34).
-    static constexpr size_t kNumTones = 35;
+    // Covers US tones 7..31 (indices 0..24), pilot alias 32 (index 25), DS narrow tones 33..47 (indices 26..40).
+    static constexpr size_t kNumTones = 41;
     uint32_t c_tbl[kNumTones][12] = {};
     uint32_t s_tbl[kNumTones][12] = {};
     bool inited = false;
@@ -386,21 +401,14 @@ struct NarrowFft96Tables {
     }
 
     static int tone_to_slot(size_t k) {
-        if (k >= 7u && k <= 25u) return static_cast<int>(k - 7u);
-        if (k == 32u) return 19;
-        if (k >= 33u && k <= 47u) return static_cast<int>(20u + (k - 33u));
+        if (k >= 7u && k <= 47u) return static_cast<int>(k - 7u);
         return -1;
     }
 
     void init() {
         if (inited) return;
-        static constexpr size_t kTones[kNumTones] = {
-            7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,
-            32,
-            33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
-        };
         for (size_t idx = 0; idx < kNumTones; ++idx) {
-            const size_t k = kTones[idx];
+            const size_t k = 7u + idx;
             for (size_t p = 0; p < 12; ++p) {
                 const size_t n0 = 2u * p;
                 const size_t n1 = 2u * p + 1u;
@@ -647,66 +655,610 @@ void SPLDSL_RAM_FUNC(complex_fft128_q15)(int32_t re[128], int32_t im[128]) {
         re[i + 1] = u1r + v1r; im[i + 1] = u1i + v1i;
         re[i + 3] = u1r - v1r; im[i + 3] = u1i - v1i;
     }
+    // Stage 3 (len = 8, inverse: W0=1, W1=(1+j)/sqrt2, W2=+j, W3=(-1+j)/sqrt2)
+    constexpr int32_t kInvSqrt2Q15 = 23170;
+    for (size_t i = 0; i < 128; i += 8) {
+        { int32_t ur = re[i], ui = im[i], vr = re[i+4], vi = im[i+4];
+          re[i] = ur + vr; im[i] = ui + vi; re[i+4] = ur - vr; im[i+4] = ui - vi; }
+        { int32_t ur = re[i+1], ui = im[i+1], xr = re[i+5], xi = im[i+5];
+          int32_t vr = ((xr - xi) * kInvSqrt2Q15) >> 15;
+          int32_t vi = ((xr + xi) * kInvSqrt2Q15) >> 15;
+          re[i+1] = ur + vr; im[i+1] = ui + vi; re[i+5] = ur - vr; im[i+5] = ui - vi; }
+        { int32_t ur = re[i+2], ui = im[i+2], vr = -im[i+6], vi = re[i+6];
+          re[i+2] = ur + vr; im[i+2] = ui + vi; re[i+6] = ur - vr; im[i+6] = ui - vi; }
+        { int32_t ur = re[i+3], ui = im[i+3], xr = re[i+7], xi = im[i+7];
+          int32_t vr = (-(xr + xi) * kInvSqrt2Q15) >> 15;
+          int32_t vi = ((xr - xi) * kInvSqrt2Q15) >> 15;
+          re[i+3] = ur + vr; im[i+3] = ui + vi; re[i+7] = ur - vr; im[i+7] = ui - vi; }
+    }
     const int16_t* cos_t = g_twiddles.cos_q15;
     const int16_t* sin_t = g_twiddles.sin_q15;
-    for (size_t len = 8; len <= 128; len <<= 1) {
-        const size_t half = len >> 1;
+    // Stages 4+5 (len=32, q=8) and 6+7 (len=128, q=32) fused as Radix-4 inverse passes:
+    // halves memory traffic and cuts complex multiplies by 25%.
+    for (size_t len = 32; len <= 128; len <<= 2) {
+        const size_t q = len >> 2;
         const size_t step = 256 / len;
-        for (size_t j = 0; j < half; ++j) {
-            const size_t idx = j * step;
-            const int32_t wr = cos_t[idx];
-            const int32_t wi = sin_t[idx]; // inverse: +sin
+        // j = 0: w1 = w2 = w3 = 1 (zero multiplies)
+        for (size_t i = 0; i < 128; i += len) {
+            const size_t p0 = i, p1 = i + q, p2 = i + 2 * q, p3 = i + 3 * q;
+            const int32_t b0r = re[p0], b0i = im[p0];
+            const int32_t b1r = re[p1], b1i = im[p1];
+            const int32_t b2r = re[p2], b2i = im[p2];
+            const int32_t b3r = re[p3], b3i = im[p3];
+            const int32_t t0r = b0r + b1r, t0i = b0i + b1i;
+            const int32_t t1r = b0r - b1r, t1i = b0i - b1i;
+            const int32_t t2r = b2r + b3r, t2i = b2i + b3i;
+            const int32_t t3r = b2r - b3r, t3i = b2i - b3i;
+            re[p0] = t0r + t2r; im[p0] = t0i + t2i;
+            re[p2] = t0r - t2r; im[p2] = t0i - t2i;
+            re[p1] = t1r - t3i; im[p1] = t1i + t3r;
+            re[p3] = t1r + t3i; im[p3] = t1i - t3r;
+        }
+        for (size_t j = 1; j < q; ++j) {
+            const size_t idx1 = j * step;
+            const size_t idx2 = idx1 << 1;
+            const size_t idx3 = idx1 + idx2;
+            const int32_t w1r = cos_t[idx1], w1i = sin_t[idx1];
+            const int32_t w2r = cos_t[idx2], w2i = sin_t[idx2];
+            const int32_t w3r = cos_t[idx3], w3i = sin_t[idx3];
             for (size_t i = j; i < 128; i += len) {
-                int32_t ur = re[i], ui = im[i];
-                int32_t xr = re[i + half], xi = im[i + half];
-                int32_t vr = (xr * wr - xi * wi) >> 15;
-                int32_t vi = (xr * wi + xi * wr) >> 15;
-                re[i] = ur + vr; im[i] = ui + vi;
-                re[i + half] = ur - vr; im[i + half] = ui - vi;
+                const size_t p0 = i, p1 = i + q, p2 = i + 2 * q, p3 = i + 3 * q;
+                const int32_t b0r = re[p0], b0i = im[p0];
+                const int32_t x1r = re[p1], x1i = im[p1];
+                const int32_t x2r = re[p2], x2i = im[p2];
+                const int32_t x3r = re[p3], x3i = im[p3];
+                const int32_t b1r = (x1r * w2r - x1i * w2i) >> 15;
+                const int32_t b1i = (x1r * w2i + x1i * w2r) >> 15;
+                const int32_t b2r = (x2r * w1r - x2i * w1i) >> 15;
+                const int32_t b2i = (x2r * w1i + x2i * w1r) >> 15;
+                const int32_t b3r = (x3r * w3r - x3i * w3i) >> 15;
+                const int32_t b3i = (x3r * w3i + x3i * w3r) >> 15;
+                const int32_t t0r = b0r + b1r, t0i = b0i + b1i;
+                const int32_t t1r = b0r - b1r, t1i = b0i - b1i;
+                const int32_t t2r = b2r + b3r, t2i = b2i + b3i;
+                const int32_t t3r = b2r - b3r, t3i = b2i - b3i;
+                re[p0] = t0r + t2r; im[p0] = t0i + t2i;
+                re[p2] = t0r - t2r; im[p2] = t0i - t2i;
+                re[p1] = t1r - t3i; im[p1] = t1i + t3r;
+                re[p3] = t1r + t3i; im[p3] = t1i - t3r;
             }
         }
     }
 }
 
+#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP == 1) && defined(__ARM_FP)
+// Zero-spill ARMv8-M DSP 128-point complex inverse FFT on interleaved int32_t [re, im] pairs,
+// with fused Q15 SSAT+PKHBT int16_t output packing in Pass 4 directly to out_time[256].
+// w_q15[256] is immediately followed by bitrev32[32] at +1024 bytes.
+__attribute__((naked, noinline)) static void SPLDSL_RAM_FUNC(complex_ifft128_q15_asm)(
+    const int32_t* /*src*/, int32_t* /*dst*/, int16_t* /*out_time*/, const uint32_t* /*w_q15*/) {
+    __asm__ volatile(
+        "push {r4-r11, lr}\n\t"
+        "vmov s14, r1\n\t"               // s14 = dst (work)
+        "vmov s13, r2\n\t"               // s13 = out_time
+        "vmov s15, r3\n\t"               // s15 = w_q15
+
+        // ---- Pass 1: Fused bitrev + Stage 1 + Stage 2 (32 groups of 4-pt inverse DFT) ----
+        "add r12, r3, #1024\n\t"         // r12 = bitrev32 (immediately follows w_q15[256])
+        "add lr, r12, #32\n\t"           // lr = bitrev32 + 32
+        "1:\n\t"
+        "ldrb r2, [r12], #1\n\t"         // j0 = bitrev32[g] (0..31)
+        "add r3, r0, r2, lsl #3\n\t"     // p = src + j0 * 8
+        "ldrd r4, r5, [r3, #0]\n\t"      // x0 = src[j0]
+        "ldrd r6, r7, [r3, #512]\n\t"    // x1 = src[j0 + 64]
+        "add r8, r4, r6\n\t"             // t0r
+        "add r9, r5, r7\n\t"             // t0i
+        "sub r4, r4, r6\n\t"             // t1r
+        "sub r5, r5, r7\n\t"             // t1i
+        "ldrd r6, r7, [r3, #256]\n\t"    // x2 = src[j0 + 32]
+        "ldrd r10, r11, [r3, #768]\n\t"  // x3 = src[j0 + 96]
+        "add r2, r6, r10\n\t"            // t2r
+        "add r3, r7, r11\n\t"            // t2i
+        "sub r6, r6, r10\n\t"            // t3r
+        "sub r7, r7, r11\n\t"            // t3i
+        "add r10, r8, r2\n\t"            // y0r = t0r + t2r
+        "add r11, r9, r3\n\t"            // y0i = t0i + t2i
+        "strd r10, r11, [r1, #0]\n\t"
+        "sub r8, r8, r2\n\t"             // y2r = t0r - t2r
+        "sub r9, r9, r3\n\t"             // y2i = t0i - t2i
+        "strd r8, r9, [r1, #16]\n\t"
+        "sub r10, r4, r7\n\t"            // y1r = t1r - t3i
+        "add r11, r5, r6\n\t"            // y1i = t1i + t3r
+        "strd r10, r11, [r1, #8]\n\t"
+        "add r4, r4, r7\n\t"             // y3r = t1r + t3i
+        "sub r5, r5, r6\n\t"             // y3i = t1i - t3r
+        "strd r4, r5, [r1, #24]\n\t"
+        "add r1, r1, #32\n\t"
+        "cmp r12, lr\n\t"
+        "bne 1b\n\t"
+
+        // ---- Pass 2: Stage 3 (len = 8, 16 groups in-place on dst) ----
+        "vmov r0, s14\n\t"               // r0 = dst
+        "add lr, r0, #1024\n\t"
+        "movw r12, #23170\n\t"           // kInvSqrt2Q15
+        "2:\n\t"
+        // j = 0: W = 1
+        "ldrd r2, r3, [r0, #0]\n\t"
+        "ldrd r4, r5, [r0, #32]\n\t"
+        "add r6, r2, r4\n\t"
+        "add r7, r3, r5\n\t"
+        "strd r6, r7, [r0, #0]\n\t"
+        "sub r2, r2, r4\n\t"
+        "sub r3, r3, r5\n\t"
+        "strd r2, r3, [r0, #32]\n\t"
+        // j = 1: W = (1+j)/sqrt2
+        "ldrd r2, r3, [r0, #8]\n\t"
+        "ldrd r4, r5, [r0, #40]\n\t"
+        "sub r6, r4, r5\n\t"
+        "add r7, r4, r5\n\t"
+        "smulwb r6, r6, r12\n\t"
+        "smulwb r7, r7, r12\n\t"
+        "add r8, r2, r6, lsl #1\n\t"
+        "add r9, r3, r7, lsl #1\n\t"
+        "strd r8, r9, [r0, #8]\n\t"
+        "sub r2, r2, r6, lsl #1\n\t"
+        "sub r3, r3, r7, lsl #1\n\t"
+        "strd r2, r3, [r0, #40]\n\t"
+        // j = 2: W = +j
+        "ldrd r2, r3, [r0, #16]\n\t"
+        "ldrd r4, r5, [r0, #48]\n\t"
+        "sub r6, r2, r5\n\t"
+        "add r7, r3, r4\n\t"
+        "strd r6, r7, [r0, #16]\n\t"
+        "add r2, r2, r5\n\t"
+        "sub r3, r3, r4\n\t"
+        "strd r2, r3, [r0, #48]\n\t"
+        // j = 3: W = (-1+j)/sqrt2
+        "ldrd r2, r3, [r0, #24]\n\t"
+        "ldrd r4, r5, [r0, #56]\n\t"
+        "add r6, r4, r5\n\t"
+        "sub r7, r4, r5\n\t"
+        "smulwb r6, r6, r12\n\t"
+        "smulwb r7, r7, r12\n\t"
+        "sub r8, r2, r6, lsl #1\n\t"
+        "add r9, r3, r7, lsl #1\n\t"
+        "strd r8, r9, [r0, #24]\n\t"
+        "add r2, r2, r6, lsl #1\n\t"
+        "sub r3, r3, r7, lsl #1\n\t"
+        "strd r2, r3, [r0, #56]\n\t"
+        "add r0, r0, #64\n\t"
+        "cmp r0, lr\n\t"
+        "bne 2b\n\t"
+
+        // ---- Pass 3: Stages 4+5 fused Radix-4 (len = 32, q = 8, step = 8) ----
+        // j = 0 (4 groups, w1=w2=w3=1)
+        "vmov r0, s14\n\t"
+        "add lr, r0, #1024\n\t"
+        "3:\n\t"
+        "ldrd r4, r5, [r0, #0]\n\t"
+        "ldrd r6, r7, [r0, #64]\n\t"
+        "add r8, r4, r6\n\t"
+        "add r9, r5, r7\n\t"
+        "sub r4, r4, r6\n\t"
+        "sub r5, r5, r7\n\t"
+        "ldrd r6, r7, [r0, #128]\n\t"
+        "ldrd r10, r11, [r0, #192]\n\t"
+        "add r2, r6, r10\n\t"
+        "add r3, r7, r11\n\t"
+        "sub r6, r6, r10\n\t"
+        "sub r7, r7, r11\n\t"
+        "add r10, r8, r2\n\t"
+        "add r11, r9, r3\n\t"
+        "strd r10, r11, [r0, #0]\n\t"
+        "sub r8, r8, r2\n\t"
+        "sub r9, r9, r3\n\t"
+        "strd r8, r9, [r0, #128]\n\t"
+        "sub r10, r4, r7\n\t"
+        "add r11, r5, r6\n\t"
+        "strd r10, r11, [r0, #64]\n\t"
+        "add r4, r4, r7\n\t"
+        "sub r5, r5, r6\n\t"
+        "strd r4, r5, [r0, #192]\n\t"
+        "add r0, r0, #256\n\t"
+        "cmp r0, lr\n\t"
+        "bne 3b\n\t"
+
+        // j = 1..7 (idx1 = 8*j = byte_off in dst!)
+        "mov r12, #8\n\t"
+        "4:\n\t"
+        "vmov r2, s15\n\t"
+        "ldr r1, [r2, r12, lsl #2]\n\t"
+        "vmov s0, r1\n\t"
+        "ldr r1, [r2, r12, lsl #3]\n\t"
+        "vmov s1, r1\n\t"
+        "add r3, r12, r12, lsl #1\n\t"
+        "ldr r1, [r2, r3, lsl #2]\n\t"
+        "vmov s2, r1\n\t"
+        "vmov r0, s14\n\t"
+        "add r0, r0, r12\n\t"
+        "add lr, r0, #1024\n\t"
+        "5:\n\t"
+        "ldrd r2, r3, [r0, #64]\n\t"
+        "vmov r1, s1\n\t"
+        "smulwb r4, r2, r1\n\t"
+        "smulwt r5, r3, r1\n\t"
+        "sub r4, r4, r5\n\t"
+        "smulwt r5, r2, r1\n\t"
+        "smlawb r5, r3, r1, r5\n\t"
+        "ldrd r2, r3, [r0, #0]\n\t"
+        "add r6, r2, r4, lsl #1\n\t"
+        "add r7, r3, r5, lsl #1\n\t"
+        "sub r8, r2, r4, lsl #1\n\t"
+        "sub r9, r3, r5, lsl #1\n\t"
+        "ldrd r2, r3, [r0, #128]\n\t"
+        "vmov r1, s0\n\t"
+        "smulwb r4, r2, r1\n\t"
+        "smulwt r5, r3, r1\n\t"
+        "sub r4, r4, r5\n\t"
+        "smulwt r5, r2, r1\n\t"
+        "smlawb r5, r3, r1, r5\n\t"
+        "ldrd r2, r3, [r0, #192]\n\t"
+        "vmov r1, s2\n\t"
+        "smulwb r10, r2, r1\n\t"
+        "smulwt r11, r3, r1\n\t"
+        "sub r10, r10, r11\n\t"
+        "smulwt r11, r2, r1\n\t"
+        "smlawb r11, r3, r1, r11\n\t"
+        "add r2, r4, r10\n\t"
+        "sub r4, r4, r10\n\t"
+        "add r3, r5, r11\n\t"
+        "sub r5, r5, r11\n\t"
+        "add r10, r6, r2, lsl #1\n\t"
+        "add r11, r7, r3, lsl #1\n\t"
+        "strd r10, r11, [r0, #0]\n\t"
+        "sub r6, r6, r2, lsl #1\n\t"
+        "sub r7, r7, r3, lsl #1\n\t"
+        "strd r6, r7, [r0, #128]\n\t"
+        "sub r10, r8, r5, lsl #1\n\t"
+        "add r11, r9, r4, lsl #1\n\t"
+        "strd r10, r11, [r0, #64]\n\t"
+        "add r8, r8, r5, lsl #1\n\t"
+        "sub r9, r9, r4, lsl #1\n\t"
+        "strd r8, r9, [r0, #192]\n\t"
+        "add r0, r0, #256\n\t"
+        "cmp r0, lr\n\t"
+        "bne 5b\n\t"
+        "add r12, r12, #8\n\t"
+        "cmp r12, #64\n\t"
+        "bne 4b\n\t"
+
+        // ---- Pass 4: Stages 6+7 fused Radix-4 + SSAT+PKHBT pack directly to out_time ----
+        // j = 0 (w1=w2=w3=1)
+        "vmov r0, s14\n\t"
+        "vmov r1, s13\n\t"               // r1 = out_time
+        "ldrd r4, r5, [r0, #0]\n\t"
+        "ldrd r6, r7, [r0, #256]\n\t"
+        "add r8, r4, r6\n\t"
+        "add r9, r5, r7\n\t"
+        "sub r4, r4, r6\n\t"
+        "sub r5, r5, r7\n\t"
+        "ldrd r6, r7, [r0, #512]\n\t"
+        "ldrd r10, r11, [r0, #768]\n\t"
+        "add r2, r6, r10\n\t"
+        "add r3, r7, r11\n\t"
+        "sub r6, r6, r10\n\t"
+        "sub r7, r7, r11\n\t"
+        "add r10, r8, r2\n\t"
+        "add r11, r9, r3\n\t"
+        "ssat r10, #16, r10\n\t"
+        "ssat r11, #16, r11\n\t"
+        "pkhbt r10, r10, r11, lsl #16\n\t"
+        "str r10, [r1, #0]\n\t"
+        "sub r8, r8, r2\n\t"
+        "sub r9, r9, r3\n\t"
+        "ssat r8, #16, r8\n\t"
+        "ssat r9, #16, r9\n\t"
+        "pkhbt r8, r8, r9, lsl #16\n\t"
+        "str r8, [r1, #256]\n\t"
+        "sub r10, r4, r7\n\t"
+        "add r11, r5, r6\n\t"
+        "ssat r10, #16, r10\n\t"
+        "ssat r11, #16, r11\n\t"
+        "pkhbt r10, r10, r11, lsl #16\n\t"
+        "str r10, [r1, #128]\n\t"
+        "add r4, r4, r7\n\t"
+        "sub r5, r5, r6\n\t"
+        "ssat r4, #16, r4\n\t"
+        "ssat r5, #16, r5\n\t"
+        "pkhbt r4, r4, r5, lsl #16\n\t"
+        "str r4, [r1, #384]\n\t"
+        "add r1, r1, #4\n\t"
+        "vmov s13, r1\n\t"
+
+        // j = 1..31 (p0 = dst + 8..248, out_p = out_time + 4..124, idx1 = 2, 4, ..., 62)
+        "add r0, r0, #8\n\t"
+        "vmov lr, s15\n\t"
+        "mov r12, #2\n\t"
+        "6:\n\t"
+        "ldrd r2, r3, [r0, #256]\n\t"
+        "ldr r1, [lr, r12, lsl #3]\n\t"
+        "smulwb r4, r2, r1\n\t"
+        "smulwt r5, r3, r1\n\t"
+        "sub r4, r4, r5\n\t"
+        "smulwt r5, r2, r1\n\t"
+        "smlawb r5, r3, r1, r5\n\t"
+        "ldrd r2, r3, [r0, #0]\n\t"
+        "add r6, r2, r4, lsl #1\n\t"
+        "add r7, r3, r5, lsl #1\n\t"
+        "sub r8, r2, r4, lsl #1\n\t"
+        "sub r9, r3, r5, lsl #1\n\t"
+        "ldrd r2, r3, [r0, #512]\n\t"
+        "ldr r1, [lr, r12, lsl #2]\n\t"
+        "smulwb r4, r2, r1\n\t"
+        "smulwt r5, r3, r1\n\t"
+        "sub r4, r4, r5\n\t"
+        "smulwt r5, r2, r1\n\t"
+        "smlawb r5, r3, r1, r5\n\t"
+        "ldrd r2, r3, [r0, #768]\n\t"
+        "add r1, r12, r12, lsl #1\n\t"
+        "ldr r1, [lr, r1, lsl #2]\n\t"
+        "smulwb r10, r2, r1\n\t"
+        "smulwt r11, r3, r1\n\t"
+        "sub r10, r10, r11\n\t"
+        "smulwt r11, r2, r1\n\t"
+        "smlawb r11, r3, r1, r11\n\t"
+        "add r2, r4, r10\n\t"
+        "sub r4, r4, r10\n\t"
+        "add r3, r5, r11\n\t"
+        "sub r5, r5, r11\n\t"
+        "vmov r1, s13\n\t"
+        "add r10, r6, r2, lsl #1\n\t"
+        "add r11, r7, r3, lsl #1\n\t"
+        "ssat r10, #16, r10\n\t"
+        "ssat r11, #16, r11\n\t"
+        "pkhbt r10, r10, r11, lsl #16\n\t"
+        "str r10, [r1, #0]\n\t"
+        "sub r6, r6, r2, lsl #1\n\t"
+        "sub r7, r7, r3, lsl #1\n\t"
+        "ssat r6, #16, r6\n\t"
+        "ssat r7, #16, r7\n\t"
+        "pkhbt r6, r6, r7, lsl #16\n\t"
+        "str r6, [r1, #256]\n\t"
+        "sub r10, r8, r5, lsl #1\n\t"
+        "add r11, r9, r4, lsl #1\n\t"
+        "ssat r10, #16, r10\n\t"
+        "ssat r11, #16, r11\n\t"
+        "pkhbt r10, r10, r11, lsl #16\n\t"
+        "str r10, [r1, #128]\n\t"
+        "add r8, r8, r5, lsl #1\n\t"
+        "sub r9, r9, r4, lsl #1\n\t"
+        "ssat r8, #16, r8\n\t"
+        "ssat r9, #16, r9\n\t"
+        "pkhbt r8, r8, r9, lsl #16\n\t"
+        "str r8, [r1, #384]\n\t"
+        "add r1, r1, #4\n\t"
+        "vmov s13, r1\n\t"
+        "add r0, r0, #8\n\t"
+        "add r12, r12, #2\n\t"
+        "cmp r12, #64\n\t"
+        "bne 6b\n\t"
+
+        "pop {r4-r11, pc}\n\t"
+    );
+}
+#endif
+
 void SPLDSL_RAM_FUNC(real_ifft_256)(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale) {
     if (!g_twiddles.inited) g_twiddles.init();
     constexpr size_t M = 128;
     const float pre = scale * (1.0f / 128.0f);
-    int32_t re[M], im[M];
-    re[0] = static_cast<int32_t>(0.5f * (tones[0].re + tones[0].im) * pre);
-    im[0] = static_cast<int32_t>(0.5f * (tones[0].re - tones[0].im) * pre);
+    const float hpre = pre * 0.5f;
     const float* cos_f = g_twiddles.cos_n256;
     const float* sin_f = g_twiddles.sin_n256;
-    for (size_t k = 1; k < M; ++k) {
-        float xr = tones[k].re;
-        float xi = tones[k].im;
-        float yr = tones[M - k].re;
-        float yi = -tones[M - k].im;
+#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP == 1) && defined(__ARM_FP)
+    static_assert(offsetof(FftTwiddles, bitrev32) - offsetof(FftTwiddles, w_q15) == 1024,
+                  "bitrev32 must immediately follow w_q15[256]");
+    alignas(8) int32_t src[M * 2];
+    alignas(8) int32_t dst[M * 2];
+    src[0] = static_cast<int32_t>((tones[0].re + tones[0].im) * hpre);
+    src[1] = static_cast<int32_t>((tones[0].re - tones[0].im) * hpre);
+    // Check whether tones[1..31] are all zero (always true on Annex A DS Showtime) so k=1..31
+    // can run completely branchless without per-tone vcmp+vmrs pipeline stalls.
+    uint32_t lo_nz = 0;
+    const uint32_t* t_u32 = reinterpret_cast<const uint32_t*>(tones + 1);
+    for (size_t i = 0; i < 62; i += 2) {
+        lo_nz |= t_u32[i] | t_u32[i + 1];
+    }
+    if (lo_nz == 0u) {
+        for (size_t k = 1; k <= 31; ++k) {
+            const size_t m = M - k;
+            const float sr = tones[m].re * hpre;
+            const float si = -tones[m].im * hpre;
+            const float wr = cos_f[k];
+            const float wi = sin_f[k];
+            const float tr =  wi * sr + wr * si;
+            const float ti = -wr * sr + wi * si;
+            src[2 * k]     = static_cast<int32_t>(sr + tr);
+            src[2 * k + 1] = static_cast<int32_t>(si + ti);
+            src[2 * m]     = static_cast<int32_t>(sr - tr);
+            src[2 * m + 1] = static_cast<int32_t>(ti - si);
+        }
+    } else {
+        for (size_t k = 1; k <= 31; ++k) {
+            const size_t m = M - k;
+            const float xr = tones[k].re;
+            const float xi = tones[k].im;
+            const float yr = tones[m].re;
+            const float yi = -tones[m].im;
+            const float sr = (xr + yr) * hpre;
+            const float si = (xi + yi) * hpre;
+            const float dr = (xr - yr) * hpre;
+            const float di = (xi - yi) * hpre;
+            const float wr = cos_f[k];
+            const float wi = sin_f[k];
+            const float tr = -wi * dr - wr * di;
+            const float ti =  wr * dr - wi * di;
+            src[2 * k]     = static_cast<int32_t>(sr + tr);
+            src[2 * k + 1] = static_cast<int32_t>(si + ti);
+            src[2 * m]     = static_cast<int32_t>(sr - tr);
+            src[2 * m + 1] = static_cast<int32_t>(ti - si);
+        }
+    }
+    // k = 32..63: branchless FPU loop (avoids vcmp+vmrs+beq pipeline stalls).
+    for (size_t k = 32; k < M / 2; ++k) {
+        const size_t m = M - k;
+        const float xr = tones[k].re;
+        const float xi = tones[k].im;
+        const float yr = tones[m].re;
+        const float yi = -tones[m].im;
+        const float sr = (xr + yr) * hpre;
+        const float si = (xi + yi) * hpre;
+        const float dr = (xr - yr) * hpre;
+        const float di = (xi - yi) * hpre;
+        const float wr = cos_f[k];
+        const float wi = sin_f[k];
+        const float tr = -wi * dr - wr * di;
+        const float ti =  wr * dr - wi * di;
+        src[2 * k]     = static_cast<int32_t>(sr + tr);
+        src[2 * k + 1] = static_cast<int32_t>(si + ti);
+        src[2 * m]     = static_cast<int32_t>(sr - tr);
+        src[2 * m + 1] = static_cast<int32_t>(ti - si);
+    }
+    src[M]     = static_cast<int32_t>(tones[M / 2].re * pre);
+    src[M + 1] = static_cast<int32_t>(-tones[M / 2].im * pre);
+    complex_ifft128_q15_asm(src, dst, out_time, g_twiddles.w_q15);
+#else
+    int32_t re[M], im[M];
+    re[0] = static_cast<int32_t>((tones[0].re + tones[0].im) * hpre);
+    im[0] = static_cast<int32_t>((tones[0].re - tones[0].im) * hpre);
+    for (size_t k = 1; k < M / 2; ++k) {
+        const size_t m = M - k;
+        const float xr = tones[k].re;
+        const float xi = tones[k].im;
+        const float yr = tones[m].re;
+        const float yi = -tones[m].im;
         if (xr == 0.0f && xi == 0.0f && yr == 0.0f && yi == 0.0f) {
-            re[k] = 0;
-            im[k] = 0;
+            re[k] = 0; im[k] = 0;
+            re[m] = 0; im[m] = 0;
             continue;
         }
-        float sr = 0.5f * (xr + yr);
-        float si = 0.5f * (xi + yi);
-        float dr = 0.5f * (xr - yr);
-        float di = 0.5f * (xi - yi);
-        float wr = cos_f[k];
-        float wi = sin_f[k];
-        float tr = -wi * dr - wr * di;
-        float ti =  wr * dr - wi * di;
-        re[k] = static_cast<int32_t>((sr + tr) * pre);
-        im[k] = static_cast<int32_t>((si + ti) * pre);
+        const float sr = (xr + yr) * hpre;
+        const float si = (xi + yi) * hpre;
+        const float dr = (xr - yr) * hpre;
+        const float di = (xi - yi) * hpre;
+        const float wr = cos_f[k];
+        const float wi = sin_f[k];
+        const float tr = -wi * dr - wr * di;
+        const float ti =  wr * dr - wi * di;
+        re[k] = static_cast<int32_t>(sr + tr);
+        im[k] = static_cast<int32_t>(si + ti);
+        re[m] = static_cast<int32_t>(sr - tr);
+        im[m] = static_cast<int32_t>(ti - si);
     }
+    re[M / 2] = static_cast<int32_t>(tones[M / 2].re * pre);
+    im[M / 2] = static_cast<int32_t>(-tones[M / 2].im * pre);
     complex_fft128_q15(re, im);
     for (size_t i = 0; i < M; ++i) {
-        int32_t v0 = re[i];
-        int32_t v1 = im[i];
-        if (v0 > 32767) v0 = 32767; else if (v0 < -32767) v0 = -32767;
-        if (v1 > 32767) v1 = 32767; else if (v1 < -32767) v1 = -32767;
-        out_time[2 * i]     = static_cast<int16_t>(v0);
-        out_time[2 * i + 1] = static_cast<int16_t>(v1);
+        out_time[2 * i]     = clamp_i16(re[i]);
+        out_time[2 * i + 1] = clamp_i16(im[i]);
     }
+#endif
+}
+
+void SPLDSL_RAM_FUNC(real_ifft_256_q4_ds)(const int32_t tones_q4[kDsNumTones * 2], int16_t out_time[kDsFftN]) {
+    if (!g_twiddles.inited) g_twiddles.init();
+    constexpr size_t M = 128;
+#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP == 1) && defined(__ARM_FP)
+    static_assert(offsetof(FftTwiddles, bitrev32) - offsetof(FftTwiddles, w_q15) == 1024,
+                  "bitrev32 must immediately follow w_q15[256]");
+    alignas(8) int32_t src[M * 2];
+    alignas(8) int32_t dst[M * 2];
+    const uint32_t* wq = g_twiddles.w_q15;
+    src[0] = 0;
+    src[1] = 0;
+    // k = 1..31: tones[k] == 0 (Annex A DS guardband), only tones[128-k] active.
+    for (size_t k = 1; k <= 31; ++k) {
+        const size_t m = M - k;
+        const int32_t sr = tones_q4[2 * m];
+        const int32_t si = -tones_q4[2 * m + 1];
+        const uint32_t w = wq[k];
+        int32_t tr, ti, tmp;
+        __asm__(
+            "smulwt %0, %3, %5\n\t"
+            "smlawb %0, %4, %5, %0\n\t"
+            "smulwt %1, %4, %5\n\t"
+            "smulwb %2, %3, %5\n\t"
+            "sub    %1, %1, %2\n\t"
+            : "=&r"(tr), "=&r"(ti), "=&r"(tmp)
+            : "r"(sr), "r"(si), "r"(w)
+        );
+        tr <<= 1;
+        ti <<= 1;
+        src[2 * k]     = (sr + tr + 8) >> 4;
+        src[2 * k + 1] = (si + ti + 8) >> 4;
+        src[2 * m]     = (sr - tr + 8) >> 4;
+        src[2 * m + 1] = (ti - si + 8) >> 4;
+    }
+    // k = 32..63: both tones[k] and tones[128-k] active.
+    for (size_t k = 32; k < M / 2; ++k) {
+        const size_t m = M - k;
+        const int32_t xr = tones_q4[2 * k];
+        const int32_t xi = tones_q4[2 * k + 1];
+        const int32_t yr = tones_q4[2 * m];
+        const int32_t yi = -tones_q4[2 * m + 1];
+        const int32_t sr = xr + yr;
+        const int32_t si = xi + yi;
+        const int32_t dr = xr - yr;
+        const int32_t di = xi - yi;
+        const uint32_t w = wq[k];
+        int32_t tr, ti, tmp;
+        __asm__(
+            "smulwt %0, %3, %5\n\t"
+            "smlawb %0, %4, %5, %0\n\t"
+            "smulwb %1, %3, %5\n\t"
+            "smulwt %2, %4, %5\n\t"
+            "sub    %1, %1, %2\n\t"
+            : "=&r"(tr), "=&r"(ti), "=&r"(tmp)
+            : "r"(dr), "r"(di), "r"(w)
+        );
+        tr = -(tr << 1);
+        ti <<= 1;
+        src[2 * k]     = (sr + tr + 8) >> 4;
+        src[2 * k + 1] = (si + ti + 8) >> 4;
+        src[2 * m]     = (sr - tr + 8) >> 4;
+        src[2 * m + 1] = (ti - si + 8) >> 4;
+    }
+    src[M]     = (tones_q4[M] + 4) >> 3;
+    src[M + 1] = (-tones_q4[M + 1] + 4) >> 3;
+    complex_ifft128_q15_asm(src, dst, out_time, wq);
+#else
+    int32_t re[M], im[M];
+    re[0] = 0;
+    im[0] = 0;
+    const int16_t* cq = g_twiddles.cos_q15;
+    const int16_t* sq = g_twiddles.sin_q15;
+    for (size_t k = 1; k <= 31; ++k) {
+        const size_t m = M - k;
+        const int32_t sr = tones_q4[2 * m];
+        const int32_t si = -tones_q4[2 * m + 1];
+        const int32_t tr = static_cast<int32_t>((static_cast<int64_t>(sr) * sq[k] + static_cast<int64_t>(si) * cq[k]) >> 15);
+        const int32_t ti = static_cast<int32_t>((static_cast<int64_t>(si) * sq[k] - static_cast<int64_t>(sr) * cq[k]) >> 15);
+        re[k] = (sr + tr + 8) >> 4;
+        im[k] = (si + ti + 8) >> 4;
+        re[m] = (sr - tr + 8) >> 4;
+        im[m] = (ti - si + 8) >> 4;
+    }
+    for (size_t k = 32; k < M / 2; ++k) {
+        const size_t m = M - k;
+        const int32_t xr = tones_q4[2 * k], xi = tones_q4[2 * k + 1];
+        const int32_t yr = tones_q4[2 * m], yi = -tones_q4[2 * m + 1];
+        const int32_t sr = xr + yr, si = xi + yi;
+        const int32_t dr = xr - yr, di = xi - yi;
+        const int32_t tr = -static_cast<int32_t>((static_cast<int64_t>(dr) * sq[k] + static_cast<int64_t>(di) * cq[k]) >> 15);
+        const int32_t ti =  static_cast<int32_t>((static_cast<int64_t>(dr) * cq[k] - static_cast<int64_t>(di) * sq[k]) >> 15);
+        re[k] = (sr + tr + 8) >> 4;
+        im[k] = (si + ti + 8) >> 4;
+        re[m] = (sr - tr + 8) >> 4;
+        im[m] = (ti - si + 8) >> 4;
+    }
+    re[M / 2] = (tones_q4[M] + 4) >> 3;
+    im[M / 2] = (-tones_q4[M + 1] + 4) >> 3;
+    complex_fft128_q15(re, im);
+    for (size_t i = 0; i < M; ++i) {
+        out_time[2 * i]     = clamp_i16(re[i]);
+        out_time[2 * i + 1] = clamp_i16(im[i]);
+    }
+#endif
 }
 
 void SPLDSL_RAM_FUNC(real_ifft_256_narrow_ds)(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale) {
@@ -1087,8 +1639,11 @@ void SPLDSL_RAM_FUNC(complex_fft16_q15)(int32_t re[16], int32_t im[16]) {
 
 void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones],
                                     size_t first, size_t last, size_t extra_tone) {
-    // Fast 4-fold quarter-wave LDMIA+SMLAD DFT for narrowband US (7..25) and DS (33..47 + pilot 32).
-    const bool fast_us = (first == kUsFirstTone && last == kRx414UsLastTone && extra_tone == 0u);
+    // Fast 4-fold quarter-wave LDMIA+SMLAD DFT for US (7..25 narrow or 7..31 full-band)
+    // and DS narrowband (33..47 + pilot alias 32).
+    const bool fast_us = (first == kUsFirstTone &&
+                          (last == kRx414UsLastTone || last == kUsLastTone) &&
+                          extra_tone == 0u);
     const bool fast_ds = (first == kRx414DsFirstTone && last == kRx414DsLastTone &&
                           (extra_tone == 0u || extra_tone == 32u));
     if (fast_us || fast_ds) {
@@ -1130,30 +1685,31 @@ void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF to
             im_o32[p] = pack2(-(am0 + bm0), -(am1 + bm1));
         }
         constexpr float kScale = 8.0f / 4095.0f;
-        int32_t acc_re[10], acc_im[10];
+        int32_t acc_re[13], acc_im[13];
         if (fast_us) {
-            // Even tones 8,10,...,24 -> slots 1,3,...,17 (9 tones, stride 2 slots = 96 B).
-            fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[1], acc_re, 9u);
-            fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[1], acc_im, 9u);
-            for (size_t i = 0; i < 9u; ++i) {
+            const size_t n_even = (last == kUsLastTone) ? 12u : 9u;
+            const size_t n_odd  = (last == kUsLastTone) ? 13u : 10u;
+            // Even tones 8,10,...,24(30) -> slots 1,3,...,17(23).
+            fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[1], acc_re, n_even);
+            fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[1], acc_im, n_even);
+            for (size_t i = 0; i < n_even; ++i) {
                 const size_t k = 8u + 2u * i;
                 tones[k].re = static_cast<float>(acc_re[i]) * kScale + (((k & 3u) == 0u) ? re_e24_f : -re_e24_f);
                 tones[k].im = static_cast<float>(acc_im[i]) * kScale;
             }
-            // Odd tones 7,9,...,25 -> slots 0,2,...,18 (10 tones, stride 2 slots).
-            fft96_tones_asm(re_o32, g_narrow_fft96.c_tbl[0], acc_re, 10u);
-            fft96_tones_asm(im_o32, g_narrow_fft96.s_tbl[0], acc_im, 10u);
-            for (size_t i = 0; i < 10u; ++i) {
+            // Odd tones 7,9,...,25(31) -> slots 0,2,...,18(24).
+            fft96_tones_asm(re_o32, g_narrow_fft96.c_tbl[0], acc_re, n_odd);
+            fft96_tones_asm(im_o32, g_narrow_fft96.s_tbl[0], acc_im, n_odd);
+            for (size_t i = 0; i < n_odd; ++i) {
                 const size_t k = 7u + 2u * i;
                 tones[k].re = static_cast<float>(acc_re[i]) * kScale;
                 tones[k].im = static_cast<float>(acc_im[i]) * kScale;
             }
         } else {
-            // DS even tones 34,36,...,46 -> slots 21,23,...,33 (7 tones); slot 19 is tone 32!
-            // Notice slots 19, 21, 23, 25, 27, 29, 31, 33 are ALREADY stride-2 contiguous!
+            // DS even tones 34,36,...,46 -> slots 27,29,...,39 (7 tones); slot 25 is tone 32!
             if (extra_tone == 32u) {
-                fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[19], acc_re, 8u);
-                fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[19], acc_im, 8u);
+                fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[25], acc_re, 8u);
+                fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[25], acc_im, 8u);
                 tones[32].re = static_cast<float>(acc_re[0]) * kScale + re_e24_f;
                 tones[32].im = static_cast<float>(acc_im[0]) * kScale;
                 for (size_t i = 0; i < 7u; ++i) {
@@ -1162,17 +1718,17 @@ void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF to
                     tones[k].im = static_cast<float>(acc_im[i + 1u]) * kScale;
                 }
             } else {
-                fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[21], acc_re, 7u);
-                fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[21], acc_im, 7u);
+                fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[27], acc_re, 7u);
+                fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[27], acc_im, 7u);
                 for (size_t i = 0; i < 7u; ++i) {
                     const size_t k = 34u + 2u * i;
                     tones[k].re = static_cast<float>(acc_re[i]) * kScale + (((k & 3u) == 0u) ? re_e24_f : -re_e24_f);
                     tones[k].im = static_cast<float>(acc_im[i]) * kScale;
                 }
             }
-            // DS odd tones 33,35,...,47 -> slots 20,22,...,34 (8 tones, stride 2 slots).
-            fft96_tones_asm(re_o32, g_narrow_fft96.c_tbl[20], acc_re, 8u);
-            fft96_tones_asm(im_o32, g_narrow_fft96.s_tbl[20], acc_im, 8u);
+            // DS odd tones 33,35,...,47 -> slots 26,28,...,40 (8 tones, stride 2 slots).
+            fft96_tones_asm(re_o32, g_narrow_fft96.c_tbl[26], acc_re, 8u);
+            fft96_tones_asm(im_o32, g_narrow_fft96.s_tbl[26], acc_im, 8u);
             for (size_t i = 0; i < 8u; ++i) {
                 const size_t k = 33u + 2u * i;
                 tones[k].re = static_cast<float>(acc_re[i]) * kScale;
@@ -1656,10 +2212,33 @@ bool SPLDSL_RAM_FUNC(ReedSolomon::encode)(const uint8_t* data, size_t k, size_t 
         cached_r = r;
     }
 
-    uint8_t parity[kMaxParity];
-    ram_zero_u8(parity, r);
     const uint8_t* exp_tbl = g.exp;
     const uint8_t* log_tbl = g.log;
+    if (r == 4u) {
+        uint8_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+        const uint8_t g0 = cached_gen_log[0], g1 = cached_gen_log[1];
+        const uint8_t g2 = cached_gen_log[2], g3 = cached_gen_log[3];
+        for (size_t i = 0; i < k; ++i) {
+            const uint8_t fb = static_cast<uint8_t>(data[i] ^ p3);
+            if (fb != 0) {
+                const uint8_t* ef = exp_tbl + log_tbl[fb];
+                p3 = static_cast<uint8_t>(p2 ^ ef[g3]);
+                p2 = static_cast<uint8_t>(p1 ^ ef[g2]);
+                p1 = static_cast<uint8_t>(p0 ^ ef[g1]);
+                p0 = ef[g0];
+            } else {
+                p3 = p2; p2 = p1; p1 = p0; p0 = 0;
+            }
+        }
+        out_codeword[k + 0] = p3;
+        out_codeword[k + 1] = p2;
+        out_codeword[k + 2] = p1;
+        out_codeword[k + 3] = p0;
+        return true;
+    }
+
+    uint8_t parity[kMaxParity];
+    ram_zero_u8(parity, r);
     for (size_t i = 0; i < k; ++i) {
         const uint8_t fb = static_cast<uint8_t>(data[i] ^ parity[r - 1]);
         if (fb != 0) {
@@ -1691,22 +2270,38 @@ int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) 
     // for i >= 1, log[alpha^i] == i, avoiding 2/3 of the table lookups on clean symbols.
     uint8_t syn[kMaxParity];
     bool has_error = false;
-    {
-        uint8_t s0 = 0;
-        for (size_t j = 0; j < n; ++j) s0 ^= codeword[j];
-        syn[0] = s0;
-        if (s0 != 0) has_error = true;
-    }
     const uint8_t* exp_tbl = g.exp;
     const uint8_t* log_tbl = g.log;
-    for (size_t i = 1; i < r; ++i) {
-        uint8_t eval = 0;
-        const uint8_t* exp_i = exp_tbl + i;
+    if (r == 4u) {
+        uint8_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        const uint8_t* e1 = exp_tbl + 1;
+        const uint8_t* e2 = exp_tbl + 2;
+        const uint8_t* e3 = exp_tbl + 3;
         for (size_t j = 0; j < n; ++j) {
-            eval = static_cast<uint8_t>((eval ? exp_i[log_tbl[eval]] : 0u) ^ codeword[j]);
+            const uint8_t b = codeword[j];
+            s0 ^= b;
+            s1 = static_cast<uint8_t>((s1 ? e1[log_tbl[s1]] : 0u) ^ b);
+            s2 = static_cast<uint8_t>((s2 ? e2[log_tbl[s2]] : 0u) ^ b);
+            s3 = static_cast<uint8_t>((s3 ? e3[log_tbl[s3]] : 0u) ^ b);
         }
-        syn[i] = eval;
-        if (eval != 0) has_error = true;
+        syn[0] = s0; syn[1] = s1; syn[2] = s2; syn[3] = s3;
+        has_error = ((s0 | s1 | s2 | s3) != 0u);
+    } else {
+        {
+            uint8_t s0 = 0;
+            for (size_t j = 0; j < n; ++j) s0 ^= codeword[j];
+            syn[0] = s0;
+            if (s0 != 0) has_error = true;
+        }
+        for (size_t i = 1; i < r; ++i) {
+            uint8_t eval = 0;
+            const uint8_t* exp_i = exp_tbl + i;
+            for (size_t j = 0; j < n; ++j) {
+                eval = static_cast<uint8_t>((eval ? exp_i[log_tbl[eval]] : 0u) ^ codeword[j]);
+            }
+            syn[i] = eval;
+            if (eval != 0) has_error = true;
+        }
     }
     if (!has_error) return 0;
 
@@ -1727,6 +2322,42 @@ int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) 
                 return 1;
             }
         }
+    }
+
+    // 1c. Fast closed-form 2-error solver for r == 4 (t = 2): handles all 2-error and
+    // uncorrectable r=4 codewords in ~3 us without running Berlekamp-Massey / Forney.
+    if (r == 4u) {
+        const uint8_t s0 = syn[0], s1 = syn[1], s2 = syn[2], s3 = syn[3];
+        const uint8_t det = static_cast<uint8_t>(g.mul(s1, s1) ^ g.mul(s0, s2));
+        if (det == 0) return -1;
+        const uint8_t l1 = g.div(static_cast<uint8_t>(g.mul(s1, s2) ^ g.mul(s0, s3)), det);
+        const uint8_t l2 = g.div(static_cast<uint8_t>(g.mul(s2, s2) ^ g.mul(s1, s3)), det);
+        if (l2 == 0) return -1;
+        const uint8_t log_l1 = l1 ? log_tbl[l1] : 0u;
+        const uint8_t log_l2 = log_tbl[l2];
+        size_t p0 = 0, p1 = 0, found = 0;
+        uint8_t x0 = 0, x1 = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const int power = static_cast<int>(n - 1u - i);
+            const int inv_p = (power == 0) ? 0 : (255 - power);
+            const int inv_p2 = (inv_p * 2 >= 255) ? (inv_p * 2 - 255) : (inv_p * 2);
+            const uint8_t t1 = l1 ? exp_tbl[static_cast<int>(log_l1) + inv_p] : 0u;
+            const uint8_t t2 = exp_tbl[static_cast<int>(log_l2) + inv_p2];
+            if ((1u ^ t1 ^ t2) == 0u) {
+                if (found == 0) { p0 = i; x0 = exp_tbl[power]; found = 1; }
+                else if (found == 1) { p1 = i; x1 = exp_tbl[power]; found = 2; break; }
+            }
+        }
+        if (found != 2 || x0 == x1) return -1;
+        const uint8_t e1 = g.div(static_cast<uint8_t>(s1 ^ g.mul(s0, x0)), static_cast<uint8_t>(x0 ^ x1));
+        const uint8_t e0 = static_cast<uint8_t>(s0 ^ e1);
+        // Verify S2 and S3 before mutating codeword.
+        const uint8_t x0_2 = g.mul(x0, x0), x1_2 = g.mul(x1, x1);
+        if (static_cast<uint8_t>(g.mul(e0, x0_2) ^ g.mul(e1, x1_2)) != s2) return -1;
+        if (static_cast<uint8_t>(g.mul(e0, g.mul(x0_2, x0)) ^ g.mul(e1, g.mul(x1_2, x1))) != s3) return -1;
+        codeword[p0] ^= e0;
+        codeword[p1] ^= e1;
+        return 2;
     }
 
     // 2. Berlekamp-Massey algorithm to find error locator polynomial lambda(x).
@@ -1947,28 +2578,32 @@ void SPLDSL_RAM_FUNC(atm_parse_header)(const uint8_t hdr[kAtmHeaderBytes], uint8
 }
 
 void SPLDSL_RAM_FUNC(AtmScrambler43::scramble)(uint8_t* payload, size_t len) {
-    // Byte-at-a-time x^43 + 1 self-synchronizing scrambler (exact bit-for-bit match with MSB-first loop, 8x faster!).
-    uint64_t reg = reg_;
-    constexpr uint64_t kMask43 = (1ULL << 43) - 1ULL;
+    // Pure 32-bit byte-at-a-time x^43 + 1 self-synchronizing scrambler (exact bit match).
+    uint32_t hi = hi_;
+    uint32_t lo = lo_;
     for (size_t i = 0; i < len; ++i) {
-        uint8_t tap = static_cast<uint8_t>((reg >> 35) & 0xFFu);
-        uint8_t s = static_cast<uint8_t>(payload[i] ^ tap);
-        reg = ((reg << 8) | s) & kMask43;
+        const uint8_t tap = static_cast<uint8_t>((hi >> 3) & 0xFFu);
+        const uint8_t s = static_cast<uint8_t>(payload[i] ^ tap);
+        hi = ((hi << 8) | (lo >> 24)) & 0x7FFu;
+        lo = (lo << 8) | s;
         payload[i] = s;
     }
-    reg_ = reg;
+    hi_ = hi;
+    lo_ = lo;
 }
 
 void SPLDSL_RAM_FUNC(AtmScrambler43::descramble)(uint8_t* payload, size_t len) {
-    uint64_t reg = reg_;
-    constexpr uint64_t kMask43 = (1ULL << 43) - 1ULL;
+    uint32_t hi = hi_;
+    uint32_t lo = lo_;
     for (size_t i = 0; i < len; ++i) {
-        uint8_t in = payload[i];
-        uint8_t tap = static_cast<uint8_t>((reg >> 35) & 0xFFu);
+        const uint8_t in = payload[i];
+        const uint8_t tap = static_cast<uint8_t>((hi >> 3) & 0xFFu);
         payload[i] = static_cast<uint8_t>(in ^ tap);
-        reg = ((reg << 8) | in) & kMask43;
+        hi = ((hi << 8) | (lo >> 24)) & 0x7FFu;
+        lo = (lo << 8) | in;
     }
-    reg_ = reg;
+    hi_ = hi;
+    lo_ = lo;
 }
 
 void SPLDSL_RAM_FUNC(AtmCellDelineator::reset)() {

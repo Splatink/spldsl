@@ -80,6 +80,7 @@ const char* drop_reason_name(DropReason r);
 struct G992Config {
     bool is_atu_c = true;
     int16_t* medley_cache = nullptr;
+    int8_t* medley_cache_i8 = nullptr;
     size_t medley_capacity = 0;
     bool rx_414k = false;
     bool tx_552k = false; // 2x oversampled ATU-R TX (552 kHz, 128-pt IFFT) to eliminate 276 kHz image
@@ -161,6 +162,9 @@ public:
     void set_echo_reference(const int16_t* tx_414, size_t count);
     void set_profile_clock(uint64_t (*now_us_fn)()) { prof_now_us_ = now_us_fn; }
     uint32_t prof_us(size_t idx) const { return idx < 4 ? prof_us_[idx] : 0; }
+    bool uses_echo_canceller() const {
+        return cfg_.echo_cancel_enabled && !(cfg_.is_atu_c && cfg_.rx_414k && !narrow_profile());
+    }
     uint8_t init_crc_pass() const { return init_crc_pass_; }
     uint8_t init_crc_fail() const { return init_crc_fail_; }
     uint16_t diag_bits_tx() const { return bits_per_sym_tx_; }
@@ -235,6 +239,8 @@ private:
     void enter_rx_state(InitState next);
     void update_overall_state();
     void build_reverb_patterns();
+    void precompute_medley_cache();
+    void precompute_qpsk_ds_cache();
     void build_rate_options();
     void reset_showtime_state();
     void init_rx_frontend();
@@ -269,6 +275,7 @@ private:
     void build_bg_downstream(uint8_t* bytes);
     void apply_final_showtime_params();
     void encode_showtime_symbol(ComplexF* tones);
+    void encode_showtime_symbol_ds_fast(int16_t* out_tx_q15);
     void decode_showtime_symbol(const ComplexF* rx_tones);
     void build_showtime_sync_expected();
     uint8_t next_bearer_byte();
@@ -318,10 +325,18 @@ private:
     g994::DpskDemodulator g994_demod_;
     g994::HandshakeSession g994_session_;
     int16_t tx_cache_[kDsSymLen] = {};
-    int16_t reverb_cache_[2][kDsSymLen] = {};
-    bool reverb_cache_valid_[2] = {};
+    int16_t reverb_cache_[4][kDsSymLen] = {};
+    bool reverb_cache_valid_[4] = {};
     int16_t showtime_sync_cache_[kDsSymLen] = {};
     bool showtime_sync_cache_valid_ = false;
+    bool medley_cache_valid_ = false;
+    bool medley_cache_is_narrow_ = false;
+    bool tx_qpsk_byte_active_ = false;
+    uint8_t tx_qpsk_byte_val_ = 0;
+    int16_t qpsk_lo_cache_[16][kDsFftN] = {};
+    int16_t qpsk_hi_cache_[16][kDsFftN] = {};
+    bool qpsk_cache_valid_ = false;
+    bool qpsk_cache_is_narrow_ = false;
     int8_t tx_sync_sign_ = 0; // +1 = +reverb, -1 = -reverb, 2 = showtime sync, 0 = normal synthesis
     uint8_t tx_cache_kind_ = 0;
     bool tx_cache_cp_ = false;
@@ -368,6 +383,7 @@ private:
     float h_ref_m2_[kDsNumTones] = {};
     ComplexF feq_[kDsNumTones] = {};
     ComplexF feq_showtime_[kDsNumTones] = {};
+    ComplexF feq_scaled_[kDsNumTones] = {};
     float snr_acc_sig_[kDsNumTones] = {};
     float snr_acc_err_[kDsNumTones] = {};
     float snr_db_tone_[kDsNumTones] = {};
@@ -462,7 +478,19 @@ private:
     uint16_t gain_tx_[kDsNumTones] = {};
     uint16_t gain_rx_[kDsNumTones] = {};
     float gain_tx_f_[kDsNumTones] = {};
+    float gain_rx_f_[kDsNumTones] = {};
     float inv_gain_rx_[kDsNumTones] = {};
+    uint8_t tx_loaded_k_[kDsNumTones] = {};
+    uint8_t tx_loaded_nb_[kDsNumTones] = {};
+    float tx_loaded_gain_[kDsNumTones] = {};
+    int32_t tx_loaded_gain_q4_[kDsNumTones] = {};
+    int32_t tx_pilot_gain_q4_ = 0;
+    uint8_t tx_loaded_count_ = 0;
+    uint8_t rx_loaded_k_[kDsNumTones] = {};
+    uint8_t rx_loaded_nb_[kDsNumTones] = {};
+    float rx_loaded_inv_gain_[kDsNumTones] = {};
+    float rx_loaded_gain_[kDsNumTones] = {};
+    uint8_t rx_loaded_count_ = 0;
     uint16_t gsync_tx_ = kNominalGainQ11;
     uint16_t gsync_rx_ = kNominalGainQ11;
     void record_drop(DropReason reason);

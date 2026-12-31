@@ -141,6 +141,12 @@ private:
 // Explicit 24 KB static stack for Core 1.
 static uint32_t g_core1_stack[6144]; // 24,576 bytes
 
+#if SPLDSL_IS_MASTER
+// Precomputed 511-symbol C-MEDLEY waveform cache (127.75 KB Q7 in SRAM) so full-band
+// C-MEDLEY runs in ~110 us/symbol with zero TX DMA stalls or RX ring slips.
+static int8_t g_ds_medley_cache[511 * spldsl::g992::kDsFftN];
+#endif
+
 spldsl::pico::PicoClockHal g_clock_hal;
 
 // Control/CLI SPSC rings (Core 0 <-> Core 1).
@@ -198,8 +204,14 @@ struct GliteRuntime {
         hal.init();
         spldsl::g992::G992Config gcfg{};
         gcfg.is_atu_c = (SPLDSL_IS_MASTER != 0);
+#if SPLDSL_IS_MASTER
+        gcfg.medley_cache = nullptr;
+        gcfg.medley_cache_i8 = g_ds_medley_cache;
+        gcfg.medley_capacity = sizeof(g_ds_medley_cache);
+#else
         gcfg.medley_cache = nullptr;
         gcfg.medley_capacity = 0;
+#endif
         gcfg.rx_414k = true;
         gcfg.tx_552k = (SPLDSL_IS_MASTER == 0);
         gcfg.admin_up = cfg.admin_up;
@@ -538,18 +550,20 @@ void SPLDSL_RAM_FUNC(core1_entry)() {
                 }
 
                 int16_t echo_ref_q15[128];
+                const bool need_echo = !want_g994 && glite->modem.uses_echo_canceller();
                 uint32_t t0 = time_us_32();
                 size_t n_rx = glite->hal.exchange_block(
                     glite->tx_q15, glite->next_tx_len,
                     glite->rx_q15, sizeof(glite->rx_q15) / sizeof(glite->rx_q15[0]),
-                    want_g994 ? nullptr : echo_ref_q15);
+                    need_echo ? echo_ref_q15 : nullptr);
                 uint32_t t1 = time_us_32();
                 if (want_g994) {
                     glite->next_tx_len = glite->modem.step_g994_block(
                         glite->rx_q15, n_rx, glite->tx_q15,
                         sizeof(glite->tx_q15) / sizeof(glite->tx_q15[0]));
                 } else {
-                    glite->modem.set_echo_reference(echo_ref_q15, n_rx);
+                    if (need_echo) glite->modem.set_echo_reference(echo_ref_q15, n_rx);
+                    else glite->modem.set_echo_reference(nullptr, 0);
                     glite->next_tx_len = glite->modem.step_dmt_symbol(
                         glite->rx_q15, n_rx, glite->tx_q15,
                         sizeof(glite->tx_q15) / sizeof(glite->tx_q15[0]));
@@ -568,7 +582,7 @@ void SPLDSL_RAM_FUNC(core1_entry)() {
 
             const uint32_t sym_total_us = glite->demod_us + glite->tx_dur_us;
             if (now_us - glite->last_stats_us >= live_cfg.stats_interval_us &&
-                (sym_total_us < 195u || now_us - glite->last_stats_us >= 1000000ULL)) {
+                (sym_total_us < 145u || now_us - glite->last_stats_us >= 1000000ULL)) {
                 glite->last_stats_us = now_us;
                 publish_glite_telemetry(*glite, live_cfg);
             }

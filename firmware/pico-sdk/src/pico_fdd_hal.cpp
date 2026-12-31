@@ -213,7 +213,8 @@ void PicoFddHal::configure_phase(bool g994_mode) {
     running_ = true;
 }
 
-void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_16bit_ring)(const int16_t* samples_q15, size_t count) {
+void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_16bit_ring)(const int16_t* samples_q15, size_t count,
+                                                        bool store_ref) {
     uint32_t residual = static_cast<uint32_t>(sd_e1_);
     uint32_t prev = static_cast<uint32_t>(prev_xs_);
     int32_t prev_s = prev_s_;
@@ -224,8 +225,7 @@ void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_16bit_ring)(const int16_t* samples_q
     const size_t wps = words_per_sample_;
     if (wps == 2u) {
         // Master G.994.1 and Master DMT (1.104 MHz -> 2.208 MHz words, 35.328 MHz PDM).
-        // 2x-unrolled wrap-split loop cuts Master DMT hal time from ~70 us to ~40 us.
-        const bool store_ref = !g994_mode_;
+        // 2x-unrolled wrap-split loop cuts Master DMT hal time from ~70 us to ~30-40 us.
         const int16_t* src = samples_q15;
         size_t rem = count;
         while (rem > 0) {
@@ -272,15 +272,32 @@ void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_16bit_ring)(const int16_t* samples_q
                 }
                 ref_wr = (ref_wr + chunk) & (kTxRefSamples - 1u);
             } else {
-                for (; i < chunk; ++i) {
+                for (; i + 1u < chunk; i += 2u) {
+                    const uint32_t spair = *reinterpret_cast<const uint32_t*>(src);
+                    src += 2;
+                    const int32_t s0 = static_cast<int16_t>(spair & 0xFFFFu);
+                    const int32_t s1 = static_cast<int16_t>(spair >> 16);
+                    const uint32_t x0 = static_cast<uint32_t>(s0 + 32768) >> 2;
+                    const uint32_t x1 = static_cast<uint32_t>(s1 + 32768) >> 2;
+                    residual += (prev + x0) >> 1;
+                    const uint32_t w0 = lut[residual >> 10]; residual &= 1023u;
+                    residual += x0;
+                    const uint32_t w1 = lut[residual >> 10]; residual &= 1023u;
+                    residual += (x0 + x1) >> 1;
+                    const uint32_t w2 = lut[residual >> 10]; residual &= 1023u;
+                    residual += x1;
+                    const uint32_t w3 = lut[residual >> 10]; residual &= 1023u;
+                    dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+                    dst += 4;
+                    prev = x1;
+                }
+                if (i < chunk) {
                     const int32_t s = *src++;
                     const uint32_t x = static_cast<uint32_t>(s + 32768) >> 2;
                     residual += (prev + x) >> 1;
-                    const uint32_t w0 = lut[residual >> 10]; residual &= 1023u;
+                    dst[0] = lut[residual >> 10]; residual &= 1023u;
                     residual += x;
-                    const uint32_t w1 = lut[residual >> 10]; residual &= 1023u;
-                    dst[0] = w0; dst[1] = w1;
-                    dst += 2;
+                    dst[1] = lut[residual >> 10]; residual &= 1023u;
                     prev = x;
                 }
             }
@@ -291,7 +308,6 @@ void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_16bit_ring)(const int16_t* samples_q
         // Slave G.994.1 & Slave 552 kHz DMT (552 kHz -> 2.208 MHz words, 35.328 MHz PDM).
         // In DMT mode (!g994_mode_), also populate the 1.104 MHz linear echo reference ring
         // (2 ref samples per 552 kHz TX sample = exact 2 PDM words per ref sample).
-        const bool store_ref = !g994_mode_;
         const int16_t* src = samples_q15;
         size_t rem = count;
         while (rem > 0) {
@@ -476,7 +492,7 @@ size_t SPLDSL_RAM_FUNC(PicoFddHal::exchange_block)(const int16_t* tx_samples_q15
     }
     {
         const uint32_t w0 = time_us_32();
-        expand_pdm_16bit_ring(tx_samples_q15, n_tx);
+        expand_pdm_16bit_ring(tx_samples_q15, n_tx, out_echo_q15 != nullptr && !g994_mode_);
         work_us += time_us_32() - w0;
     }
 

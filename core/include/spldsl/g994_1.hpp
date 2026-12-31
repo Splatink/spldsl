@@ -84,7 +84,7 @@ uint16_t crc16_hdlc(const uint8_t* data, size_t len);
 // Build a G.994.1 message payload (before HDLC flags/stuffing/CRC).
 // Supports CLR, CL, MS (selecting G.992.2 Annex A), and ACK(1).
 size_t build_message(MsgType type, bool supports_g992_2_a, bool supports_rs16,
-                     uint8_t* out, size_t max_len);
+                     uint8_t* out, size_t max_len, bool select_r_ack1 = false);
 
 struct ParsedMessage {
     MsgType type = MsgType::Unknown;
@@ -203,6 +203,7 @@ public:
     bool is_complete() const { return state_ == State::Complete; }
     bool negotiated_g992_2_a() const { return negotiated_g992_2_a_; }
     bool negotiated_rs16() const { return negotiated_rs16_; }
+    bool negotiated_r_ack1() const { return negotiated_r_ack1_; }
     bool peer_is_spldsl() const { return peer_is_spldsl_; }
     uint32_t bauds_in_state() const { return state_bauds_; }
     uint32_t rx_valid_frames() const { return rx_valid_frames_; }
@@ -232,7 +233,12 @@ private:
     uint32_t tx_frames_ = 0;
     bool negotiated_g992_2_a_ = false;
     bool negotiated_rs16_ = false;
+    bool negotiated_r_ack1_ = false;
+    bool peer_supports_r_ack1_ = false;
+    bool peer_supports_r_ack2_ = false;
     bool peer_is_spldsl_ = false;
+    uint32_t cl_ack_wait_ = 0;
+    uint32_t ms_backoff_ = 0;
 
     HdlcDecoder hdlc_;
     uint8_t tx_bits_[1024] = {};
