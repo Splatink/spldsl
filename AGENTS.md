@@ -15,6 +15,14 @@ Keep the ITU-T G.994.1 (A43) handshake and ITU-T G.992.2 (G.lite Annex A) initia
 - Do not break standard G.994.1 A43 signaling, CL/CLR/MS/ACK message framing, standard G.992.2 ATU-C/ATU-R state transitions, REVERB/SEGUE/MEDLEY/RATES/MSG/B&G wire formats, or Showtime DMT/RS/ATM framing to work around Pico-to-Pico issues.
 - Any SPLDSL-specific narrow-band (414 kHz) accommodation for the Pico 2 W remote must be strictly gated on the G.994.1 SPLDSL non-standard capability negotiation so a standards-compliant router talking to the Master gets standard G.992.2 Annex A behavior.
 
+## Dual-core RP2350 architecture (Core 1 PHY / Core 0 upper layers)
+
+Keep a strict real-time separation between the two RP2350 cores:
+
+- **Core 1 owns the DSL PHY and Layer-1 framing**: PIO PDM TX, ADC DMA RX, G.994.1 handshake, G.992.2 DMT/IFFT/FFT/RS/ATM TC (and SPLDSL/CSS PHY). Keep Core 1's hot DSP paths in SRAM (`SPLDSL_RAM_FUNC`) and never block Core 1 on USB, Flash, or upper-layer protocol work so the 246.377 µs DMT symbol deadline stays stall- and slip-free.
+- **Core 0 owns everything above Layer 1**: USB CDC console/CLI, USB networking (ECM/NCM), ATM PVC demux and AAL5 SAR (e.g., OTE VPI 8 / VCI 35), RFC 2684 / LLC-SNAP, PPPoE/PPP, TCP/IP (lwIP/DHCP/routing), flash config persistence, and status LED/audio.
+- Pass data between Core 1 and Core 0 only through lock-free SPSC rings (e.g., raw 53-byte non-idle ATM cell rings, control packets, and atomic telemetry snapshots) and keep SRAM budgets bounded alongside Master's static `C-MEDLEY` cache.
+
 ## Console compatibility
 
 Use Cisco IOS / IOS XE router console behavior as the reference for shared commands. Verify uncertain syntax, prompts and side effects against Cisco documentation or a real device. Keep the SPLDSL identity and describe hardware-specific differences in README.md.
