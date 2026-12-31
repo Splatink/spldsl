@@ -1562,12 +1562,24 @@ bool DslamNet::clamp_tcp_mss(uint8_t* ip_pkt, size_t len, uint8_t ihl, uint16_t 
         const uint8_t opt_len = tcp[pos + 1];
         if (opt_len < 2 || pos + opt_len > data_off) break;
         if (kind == 2 && opt_len == 4) {
-            const uint16_t old_mss = read_be16(tcp + pos + 2);
+            const size_t off = pos + 2;
+            const uint16_t old_mss = read_be16(tcp + off);
             if (old_mss > max_mss) {
-                write_be16(tcp + pos + 2, max_mss);
-                const uint16_t old_csum = read_be16(tcp + 16);
-                const uint16_t new_csum = csum_update_u16(old_csum, old_mss, max_mss);
-                write_be16(tcp + 16, new_csum);
+                uint16_t csum = read_be16(tcp + 16);
+                if ((off & 1u) == 0) {
+                    write_be16(tcp + off, max_mss);
+                    csum = csum_update_u16(csum, old_mss, max_mss);
+                } else {
+                    // Option value spans two 16-bit aligned words (e.g. preceded by NOP).
+                    const uint16_t old_w0 = read_be16(tcp + off - 1);
+                    const uint16_t old_w1 = read_be16(tcp + off + 1);
+                    write_be16(tcp + off, max_mss);
+                    const uint16_t new_w0 = read_be16(tcp + off - 1);
+                    const uint16_t new_w1 = read_be16(tcp + off + 1);
+                    csum = csum_update_u16(csum, old_w0, new_w0);
+                    csum = csum_update_u16(csum, old_w1, new_w1);
+                }
+                write_be16(tcp + 16, csum);
                 ++stats_.mss_clamped;
                 return true;
             }
@@ -1588,6 +1600,33 @@ bool DslamNet::send_ipv4_to_pppoe(const uint8_t* pkt, size_t len) {
         return true;
     }
     return false;
+}
+
+bool DslamNet::send_ipv4_fragmented_to_pppoe(const uint8_t* pkt, size_t len, uint8_t ihl) {
+    if (ppp_state_ != PppState::Up || peer_mru_ < static_cast<uint16_t>(ihl) + 8 || len <= peer_mru_) {
+        return false;
+    }
+    const size_t max_payload = (static_cast<size_t>(peer_mru_ - ihl)) & ~static_cast<size_t>(7u);
+    if (max_payload < 8) return false;
+
+    const size_t data_len = len - ihl;
+    uint8_t frag[1500];
+    size_t offset = 0;
+    while (offset < data_len) {
+        const size_t chunk = std::min<size_t>(max_payload, data_len - offset);
+        const bool more = (offset + chunk < data_len);
+        const size_t flen = static_cast<size_t>(ihl) + chunk;
+        std::memcpy(frag, pkt, ihl);
+        std::memcpy(frag + ihl, pkt + ihl + offset, chunk);
+        write_be16(frag + 2, static_cast<uint16_t>(flen));
+        const uint16_t fflags = static_cast<uint16_t>((more ? 0x2000u : 0x0000u) | ((offset / 8u) & 0x1FFFu));
+        write_be16(frag + 6, fflags);
+        write_be16(frag + 10, 0);
+        write_be16(frag + 10, inet_checksum(frag, ihl));
+        if (!send_ipv4_to_pppoe(frag, flen)) return false;
+        offset += chunk;
+    }
+    return true;
 }
 
 bool DslamNet::send_local_ipv4_to_peer(const uint8_t* ip_pkt, size_t len, uint64_t now_us) {
@@ -1702,11 +1741,13 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
     // Drop link-local / multicast / broadcast / loopback forwarding attempts.
     if (dst_ip == 0 || dst_ip == 0xFFFFFFFFu || ((dst_ip >> 28) == 0xEu) || ((dst_ip >> 24) == 127u)) {
         ++stats_.napt_drops;
+        ++stats_.napt_drop_other;
         return;
     }
 
     if (!wan_.up || wan_.ip == 0 || !wan_tx_fn_) {
         ++stats_.napt_drops;
+        ++stats_.napt_drop_other;
         return;
     }
 
@@ -1721,6 +1762,7 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
     const uint16_t frag_off = read_be16(pkt + 6) & 0x3FFFu;
     if (frag_off != 0) {
         ++stats_.napt_drops;
+        ++stats_.napt_drop_frag;
         return;
     }
 
@@ -1735,19 +1777,20 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
 
     NaptEntry* entry = nullptr;
     if (proto == kIpProtoTcp) {
-        if (total_len < static_cast<size_t>(ihl) + 20) { ++stats_.napt_drops; return; }
+        if (total_len < static_cast<size_t>(ihl) + 20) { ++stats_.napt_drops; ++stats_.napt_drop_other; return; }
         uint8_t* tcp = tx_ip_buf_ + ihl;
         const uint16_t sport = read_be16(tcp);
         const uint16_t dport = read_be16(tcp + 2);
         entry = find_or_alloc_napt_out(proto, src_ip, sport, dst_ip, dport, now_us);
-        if (!entry) { ++stats_.napt_drops; return; }
+        if (!entry) { ++stats_.napt_drops; ++stats_.napt_drop_other; return; }
 
         const uint8_t flags = tcp[13];
         if (flags & 0x05u) entry->tcp_state = 2; // FIN or RST
         else if ((flags & 0x10u) && !(flags & 0x02u)) entry->tcp_state = 1; // ACK (established)
 
-        // Clamp TCP SYN MSS to fit PPPoE MTU (1492 - 40 = 1452).
-        const uint16_t max_mss = (peer_mru_ > 40) ? static_cast<uint16_t>(peer_mru_ - 40) : 536;
+        // Clamp TCP SYN MSS conservatively (peer_mru_ - 80, e.g. 1400 on MRU 1480) to leave
+        // headroom for TCP Timestamp/SACK options and prevent PMTU blackholes on SSH/TLS.
+        const uint16_t max_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
         clamp_tcp_mss(tx_ip_buf_, total_len, ihl, max_mss);
 
         // Rewrite src IP & src port and incrementally update IP + TCP checksums.
@@ -1761,12 +1804,12 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
         tcsum = csum_update_u16(tcsum, sport, entry->mapped_port);
         write_be16(tcp + 16, tcsum);
     } else if (proto == kIpProtoUdp) {
-        if (total_len < static_cast<size_t>(ihl) + 8) { ++stats_.napt_drops; return; }
+        if (total_len < static_cast<size_t>(ihl) + 8) { ++stats_.napt_drops; ++stats_.napt_drop_other; return; }
         uint8_t* udp = tx_ip_buf_ + ihl;
         const uint16_t sport = read_be16(udp);
         const uint16_t dport = read_be16(udp + 2);
         entry = find_or_alloc_napt_out(proto, src_ip, sport, dst_ip, dport, now_us);
-        if (!entry) { ++stats_.napt_drops; return; }
+        if (!entry) { ++stats_.napt_drops; ++stats_.napt_drop_other; return; }
 
         write_be32(tx_ip_buf_ + 12, wan_.ip);
         ip_csum = csum_update_u32(ip_csum, src_ip, wan_.ip);
@@ -1781,12 +1824,12 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
             write_be16(udp + 6, ucsum);
         }
     } else if (proto == kIpProtoIcmp) {
-        if (total_len < static_cast<size_t>(ihl) + 8) { ++stats_.napt_drops; return; }
+        if (total_len < static_cast<size_t>(ihl) + 8) { ++stats_.napt_drops; ++stats_.napt_drop_other; return; }
         uint8_t* icmp = tx_ip_buf_ + ihl;
-        if (icmp[0] != kIcmpEchoRequest) { ++stats_.napt_drops; return; }
+        if (icmp[0] != kIcmpEchoRequest) { ++stats_.napt_drops; ++stats_.napt_drop_other; return; }
         const uint16_t icmp_id = read_be16(icmp + 4);
         entry = find_or_alloc_napt_out(proto, src_ip, icmp_id, dst_ip, 0, now_us);
-        if (!entry) { ++stats_.napt_drops; return; }
+        if (!entry) { ++stats_.napt_drops; ++stats_.napt_drop_other; return; }
 
         write_be32(tx_ip_buf_ + 12, wan_.ip);
         ip_csum = csum_update_u32(ip_csum, src_ip, wan_.ip);
@@ -1798,6 +1841,7 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
         write_be16(icmp + 2, ccsum);
     } else {
         ++stats_.napt_drops;
+        ++stats_.napt_drop_other;
         return;
     }
 
@@ -1807,6 +1851,7 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
         ++stats_.napt_out_pkts;
     } else {
         ++stats_.napt_drops;
+        ++stats_.napt_drop_tx_full;
     }
 }
 
@@ -1880,18 +1925,20 @@ bool DslamNet::on_wan_rx_ipv4(const uint8_t* ip_pkt, size_t len, uint64_t now_us
     const uint8_t ttl = ip_pkt[8];
     if (ttl <= 1) {
         ++stats_.napt_drops;
+        ++stats_.napt_drop_other;
         return true; // Consumed (drop expired forwarded packet).
     }
 
-    // Check PPPoE MTU (1492) before sending downstream.
-    if (total_len > peer_mru_) {
+    const bool oversize = (total_len > peer_mru_);
+    if (oversize) {
         const bool df = (read_be16(ip_pkt + 6) & 0x4000u) != 0;
         if (df) {
             const uint32_t nh = ((src_ip & wan_.netmask) == (wan_.ip & wan_.netmask)) ? src_ip : wan_.gateway;
             send_icmp_frag_needed(ip_pkt, total_len, ihl, peer_mru_, nh);
+            ++stats_.napt_drops;
+            ++stats_.napt_drop_mtu;
+            return true;
         }
-        ++stats_.napt_drops;
-        return true;
     }
 
     std::memcpy(tx_ip_buf_, ip_pkt, total_len);
@@ -1909,7 +1956,7 @@ bool DslamNet::on_wan_rx_ipv4(const uint8_t* ip_pkt, size_t len, uint64_t now_us
         if (flags & 0x05u) entry->tcp_state = 2;
         else if ((flags & 0x12u) == 0x12u) entry->tcp_state = 1; // SYN-ACK
 
-        const uint16_t max_mss = (peer_mru_ > 40) ? static_cast<uint16_t>(peer_mru_ - 40) : 536;
+        const uint16_t max_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
         clamp_tcp_mss(tx_ip_buf_, total_len, ihl, max_mss);
 
         write_be16(tcp + 2, entry->inner_port);
@@ -1952,11 +1999,15 @@ bool DslamNet::on_wan_rx_ipv4(const uint8_t* ip_pkt, size_t len, uint64_t now_us
         write_be16(icmp + 2, inet_checksum(icmp, total_len - ihl));
     }
 
-    if (send_ipv4_to_pppoe(tx_ip_buf_, total_len)) {
+    const bool sent = oversize
+                          ? send_ipv4_fragmented_to_pppoe(tx_ip_buf_, total_len, ihl)
+                          : send_ipv4_to_pppoe(tx_ip_buf_, total_len);
+    if (sent) {
         ++entry->pkts_in;
         ++stats_.napt_in_pkts;
     } else {
         ++stats_.napt_drops;
+        ++stats_.napt_drop_tx_full;
     }
     return true;
 }

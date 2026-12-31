@@ -122,6 +122,10 @@ struct DslamStats {
     uint32_t napt_out_pkts = 0;
     uint32_t napt_in_pkts = 0;
     uint32_t napt_drops = 0;
+    uint32_t napt_drop_mtu = 0;
+    uint32_t napt_drop_frag = 0;
+    uint32_t napt_drop_tx_full = 0;
+    uint32_t napt_drop_other = 0;
     uint32_t napt_active = 0;
     uint32_t mss_clamped = 0;
 
@@ -234,7 +238,7 @@ private:
     static constexpr uint64_t kAuthTimeoutUs = 10000000ULL;     // 10 s
     static constexpr size_t   kCtrlReserveCells = 12;           // reserved for LCP/PPP/Discovery
     static constexpr size_t   kBulkReserveCells = 28;           // extra reserve for small/interactive IPv4
-    static constexpr uint64_t kNaptTcpEstTimeoutUs = 300000000ULL;  // 300 s
+    static constexpr uint64_t kNaptTcpEstTimeoutUs = 1800000000ULL; // 30 min (keeps idle SSH alive)
     static constexpr uint64_t kNaptTcpInitTimeoutUs = 30000000ULL;  // 30 s
     static constexpr uint64_t kNaptUdpTimeoutUs = 60000000ULL;      // 60 s
     static constexpr uint64_t kNaptIcmpTimeoutUs = 30000000ULL;     // 30 s
@@ -281,6 +285,7 @@ private:
     // IPv4 & NAPT
     void handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us);
     bool send_ipv4_to_pppoe(const uint8_t* pkt, size_t len);
+    bool send_ipv4_fragmented_to_pppoe(const uint8_t* pkt, size_t len, uint8_t ihl);
     void handle_local_ipv4(const uint8_t* pkt, size_t len, uint8_t ihl, uint64_t now_us);
     void send_icmp_time_exceeded(const uint8_t* orig_pkt, size_t orig_len, uint8_t orig_ihl);
     void send_icmp_frag_needed(const uint8_t* orig_pkt, size_t orig_len, uint8_t orig_ihl,

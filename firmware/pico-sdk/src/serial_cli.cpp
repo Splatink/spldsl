@@ -2333,11 +2333,15 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             WifiStatus ws{};
             const bool have = net_ops_.get_dslam_stats && net_ops_.get_dslam_stats(dst, br, now_us, net_ops_.user);
             if (net_ops_.get_wifi_status) net_ops_.get_wifi_status(ws, net_ops_.user);
-            write_fmt("NAPT Summary: active=%lu out=%lu in=%lu drops=%lu mss_clamped=%lu\r\n",
+            write_fmt("NAPT Summary: active=%lu out=%lu in=%lu drops=%lu (mtu=%lu frag=%lu tx=%lu other=%lu) mss_clamped=%lu\r\n",
                       static_cast<unsigned long>(dst.napt_active),
                       static_cast<unsigned long>(dst.napt_out_pkts),
                       static_cast<unsigned long>(dst.napt_in_pkts),
                       static_cast<unsigned long>(dst.napt_drops),
+                      static_cast<unsigned long>(dst.napt_drop_mtu),
+                      static_cast<unsigned long>(dst.napt_drop_frag),
+                      static_cast<unsigned long>(dst.napt_drop_tx_full),
+                      static_cast<unsigned long>(dst.napt_drop_other),
                       static_cast<unsigned long>(dst.mss_clamped));
             if (!have || !net_ops_.get_napt_entries) return;
             dslam::NaptEntry entries[24];

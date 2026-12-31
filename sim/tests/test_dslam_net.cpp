@@ -534,14 +534,14 @@ void test_napt_tcp_udp_icmp_and_mss() {
     assert(nat_syn[8] == 63); // TTL decremented
     const uint16_t mapped_port = rd16(&nat_syn[20]);
     assert(mapped_port >= 49152);
-    assert(rd16(&nat_syn[42]) == 1452); // MSS clamped!
+    assert(rd16(&nat_syn[42]) == 1412); // MSS clamped conservatively (1492 - 80)!
     assert(full_csum(nat_syn.data(), 20) == 0);
     assert(l4_csum(nat_syn.data(), nat_syn.size()) == 0);
 
-    // 3. TCP SYN-ACK inbound from 1.1.1.1:443 to wan.ip:mapped_port (MSS=1460 -> clamped to 1452!)
-    std::vector<uint8_t> synack(44, 0);
+    // 3. TCP SYN-ACK inbound from 1.1.1.1:443 with odd-offset MSS (preceded by NOP!) -> clamped to 1412 with exact checksum!
+    std::vector<uint8_t> synack(48, 0);
     synack[0] = 0x45;
-    wr16(&synack[2], 44);
+    wr16(&synack[2], 48);
     synack[8] = 56;
     synack[9] = 6;
     wr32(&synack[12], 0x01010101u);
@@ -549,10 +549,12 @@ void test_napt_tcp_udp_icmp_and_mss() {
     wr16(&synack[10], full_csum(synack.data(), 20));
     wr16(&synack[20], 443);
     wr16(&synack[22], mapped_port);
-    synack[32] = 0x60;
+    synack[32] = 0x70; // 28-byte TCP header
     synack[33] = 0x12; // SYN-ACK
     wr16(&synack[34], 65535);
-    synack[40] = 2; synack[41] = 4; wr16(&synack[42], 1460);
+    synack[40] = 1; // NOP -> shifts MSS to odd offset 21!
+    synack[41] = 2; synack[42] = 4; wr16(&synack[43], 1460);
+    synack[45] = 0; // EOL
     wr16(&synack[36], l4_csum(synack.data(), synack.size()));
 
     h.dslam_sdus.clear();
@@ -562,9 +564,45 @@ void test_napt_tcp_udp_icmp_and_mss() {
     assert(rd32(in_sa + 12) == 0x01010101u);
     assert(rd32(in_sa + 16) == kDefaultPeerIp);
     assert(rd16(in_sa + 22) == 50000);
-    assert(rd16(in_sa + 42) == 1452);
+    assert(rd16(in_sa + 43) == 1412);
     assert(full_csum(in_sa, 20) == 0);
-    assert(l4_csum(in_sa, 44) == 0);
+    assert(l4_csum(in_sa, 48) == 0);
+
+    // 3b. Oversize inbound DF=0 packet (1500 B > MRU 1492) -> fragmented cleanly into 2 valid IPv4 fragments!
+    std::vector<uint8_t> big_df0(1500, 0x5A);
+    big_df0[0] = 0x45; big_df0[1] = 0;
+    wr16(&big_df0[2], 1500);
+    wr16(&big_df0[4], 0x2222);
+    wr16(&big_df0[6], 0x0000); // DF=0
+    big_df0[8] = 56; big_df0[9] = 6;
+    wr16(&big_df0[10], 0);
+    wr32(&big_df0[12], 0x01010101u);
+    wr32(&big_df0[16], wan.ip);
+    wr16(&big_df0[10], full_csum(big_df0.data(), 20));
+    wr16(&big_df0[20], 443);
+    wr16(&big_df0[22], mapped_port);
+    big_df0[32] = 0x50; big_df0[33] = 0x10;
+    wr16(&big_df0[36], 0);
+    wr16(&big_df0[36], l4_csum(big_df0.data(), big_df0.size()));
+    h.dslam_sdus.clear();
+    assert(h.net.on_wan_rx_ipv4(big_df0.data(), big_df0.size(), 4115000ULL) == true);
+    assert(h.dslam_sdus.size() == 2);
+    const uint8_t* f0 = &h.dslam_sdus[0][32];
+    const uint8_t* f1 = &h.dslam_sdus[1][32];
+    assert(full_csum(f0, 20) == 0 && full_csum(f1, 20) == 0);
+    assert((rd16(f0 + 6) & 0x2000u) != 0); // MF=1 on frag 0
+    assert((rd16(f1 + 6) & 0x2000u) == 0 && (rd16(f1 + 6) & 0x1FFFu) > 0); // MF=0, offset>0 on frag 1
+    assert((rd16(f0 + 2) - 20) + (rd16(f1 + 2) - 20) == 1480);
+
+    // 3c. Oversize inbound DF=1 packet -> sends ICMP Frag-Needed and increments napt_drop_mtu!
+    wr16(&big_df0[6], 0x4000); // DF=1
+    wr16(&big_df0[10], 0);
+    wr16(&big_df0[10], full_csum(big_df0.data(), 20));
+    h.wan_tx_pkts.clear();
+    const uint32_t prev_mtu_drops = h.net.stats(4116000ULL).napt_drop_mtu;
+    assert(h.net.on_wan_rx_ipv4(big_df0.data(), big_df0.size(), 4116000ULL) == true);
+    assert(h.net.stats(4116000ULL).napt_drop_mtu == prev_mtu_drops + 1);
+    assert(h.wan_tx_pkts.size() == 1 && h.wan_tx_pkts[0][20] == 3 && h.wan_tx_pkts[0][21] == 4);
 
     // 4. Unmatched WAN packet (e.g. DHCP reply UDP port 68) MUST return false so lwIP handles it!
     std::vector<uint8_t> dhcp(32, 0);
