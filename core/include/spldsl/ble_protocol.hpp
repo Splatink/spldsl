@@ -20,18 +20,19 @@ constexpr const char* kBleCharStatsUuid   = "7e570004-5b1d-4d51-a100-00000000000
 // compatibility, and the receiver must ignore them rather than guess.
 namespace cfgpkt {
 
-constexpr size_t kTotalBytes = 17;
+constexpr size_t kTotalBytes = 18;
 
 constexpr size_t kRole            = 2;  // NodeRole
 constexpr size_t kAdminUp         = 3;  // 0 = administratively down
 constexpr size_t kSnrMarginDb     = 4;  // 0..12 dB
 constexpr size_t kMaxModBits      = 5;  // bits per tone
-constexpr size_t kSraEnabled      = 6;  // legacy TDD-DMT only
-constexpr size_t kToneMask        = 7;  // u32 LE, legacy tone mask
-constexpr size_t kTddSlotMs       = 11; // u16 LE, legacy TDD slot ceiling
+constexpr size_t kSraEnabled      = 6;  // SPLDSL TDD-DMT only
+constexpr size_t kToneMask        = 7;  // u32 LE, SPLDSL TDD-DMT tone mask
+constexpr size_t kTddSlotMs       = 11; // u16 LE, SPLDSL TDD slot ceiling
 constexpr size_t kStatsIntervalMs = 13; // u16 LE, telemetry publish interval
-constexpr size_t kPhyMode         = 15; // legacy PHY selection
+constexpr size_t kPhyMode         = 15; // SPLDSL TDD PHY selection (DMT or CSS)
 constexpr size_t kVoicePolicy     = 16; // voice codec policy
+constexpr size_t kOperatingMode   = 17; // OperatingMode (glite|spldsl|css|auto)
 
 } // namespace cfgpkt
 

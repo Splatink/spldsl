@@ -81,6 +81,19 @@ PhyCounters make_showtime_phy() {
     phy.rx_first_tone = kRxFixtureFirstTone;
     phy.rx_num_tones = kRxFixtureTones;
     phy.rx_pilot_tone = kRxFixturePilot;
+    phy.active_mode = OperatingMode::Glite;
+    phy.g992_init_state = g992::InitState::Showtime;
+    phy.g994_state = g994::State::Complete;
+    phy.g992_narrow = true;
+    phy.g992_atm_sync = true;
+    phy.g992_tx_active_tones = 15;
+    phy.g992_rx_active_tones = 10;
+    phy.g992_k_tx = 6;
+    phy.g992_r_tx = 4;
+    phy.g992_k_rx = 5;
+    phy.g992_r_rx = 4;
+    phy.g992_bits_tx = 80;
+    phy.g992_bits_rx = 72;
     return phy;
 }
 
@@ -126,7 +139,7 @@ void test_ios_workflows() {
     expect("q", "R#");
     expect("term len 0\rsh run | i ^interface\r", "interface DSL0\r\nR#");
     assert(run("sh run | ex ^interface\r").find("interface DSL0") == std::string::npos);
-    expect("sh run | b ^interface DSL0\r", "\r\ninterface DSL0\r\n dsl target-snr-margin");
+    expect("sh run | b ^interface DSL0\r", "\r\ninterface DSL0\r\n dsl operating-mode glite\r\n dsl target-snr-margin");
     expect("sh run int d0\r", "interface DSL0");
     expect("sh run int e0\r", "Invalid input");
     expect("sh history\r", "sh run int d0");
@@ -283,15 +296,25 @@ void test_cisco_cli() {
     h.clear_out();
     feed_str(console, "sh int dsl 0\r", t);
     assert(h.out.find("DSL0 is up, line protocol is up (Showtime") != std::string::npos);
-    assert(h.out.find("Line profile (per board):") != std::string::npos);
+    assert(h.out.find("Line profile     :") != std::string::npos);
+    assert(h.out.find("Operating mode   : glite") != std::string::npos);
     assert(h.out.find("Est. attenuation") != std::string::npos);
-    assert(h.out.find("Est. line length : ~508 m") != std::string::npos);
+    assert(h.out.find("Est. length    : ~508 m") != std::string::npos);
     assert(h.out.find("Signal-to-noise  :") != std::string::npos);
     assert(h.out.find("RX band          : T7-T17 (4312 Hz spacing)") != std::string::npos);
-    // Analog levels are not measured by the G.992.2 transceiver and must be named, not guessed.
-    assert(h.out.find("Not measured") != std::string::npos);
-    assert(h.out.find("Peak-to-peak     :") == std::string::npos);
+    assert(h.out.find("ATM sync       : SYNC") != std::string::npos);
+    // Analog levels are not measured by G.lite and must not be fabricated.
+    assert(h.out.find("Signal Vpp") == std::string::npos);
     assert(h.out.find("Quiet floor") == std::string::npos);
+
+    // Cisco IOS `show dsl interface [DSL0]`
+    h.clear_out();
+    feed_str(console, "sh dsl int dsl 0\r", t);
+    assert(h.out.find("DSL0 (ATU-C / Master)") != std::string::npos);
+    assert(h.out.find("Trained Mode     : ITU-T G.992.2 (G.lite)") != std::string::npos);
+    assert(h.out.find("Init / Handshake : Showtime (G.994.1: Complete)") != std::string::npos);
+    assert(h.out.find("Framing (K, R)   : TX K=6 R=4 / RX K=5 R=4") != std::string::npos);
+    assert(h.out.find("ATM TC           : SYNC") != std::string::npos);
 
     h.clear_out();
     feed_str(console, "sh int br\r", t);
@@ -301,7 +324,7 @@ void test_cisco_cli() {
 
     h.clear_out();
     feed_str(console, "sh int dsl 0 counters\r", t);
-    assert(h.out.find("DSL0 MAC / PHY Counters:") != std::string::npos);
+    assert(h.out.find("MAC / PHY Counters:") != std::string::npos);
 
     phy.adc_overs = 7;
     phy.tx_stalls = 2;
@@ -404,7 +427,7 @@ void test_cisco_cli() {
     // the legacy TDD-DMT modem and must be refused rather than accepted and dropped.
     feed_str(console, "dsl target-snr-margin 6\r", t);
     assert(console.dsl_config().snr_margin_db == 6);
-    assert(!h.tx_packets.empty() && h.tx_packets.back().size() == 17 && h.tx_packets.back()[1] == 2);
+    assert(!h.tx_packets.empty() && h.tx_packets.back().size() == cfgpkt::kTotalBytes && h.tx_packets.back()[1] == 2);
 
     feed_str(console, "dsl max-mod qpsk\r", t);
     assert(console.dsl_config().max_mod_bits == 2);
@@ -548,14 +571,12 @@ void test_cli_diagnostics_and_monitor() {
     // `test line`
     h.clear_out();
     feed_str(console, "test line\r", t);
-    assert(h.out.find("ITU-T G.992.2 Copper Line Qualification Test") != std::string::npos);
+    assert(h.out.find("ITU-T G.992.2 (G.lite) Copper Line Qualification Test") != std::string::npos);
     assert(h.out.find("Est. line length") != std::string::npos);
     assert(h.out.find("~508 m") != std::string::npos);
+    assert(h.out.find("ATM delineation") != std::string::npos);
     assert(h.out.find("Result: PASS") != std::string::npos);
-    // Metrics the transceiver never measures are declared, never printed as readings.
-    assert(h.out.find("Not measured: signal peak-to-peak, DC balance, quiet noise floor")
-           != std::string::npos);
-    assert(h.out.find("Diff peak-to-peak") == std::string::npos);
+    assert(h.out.find("Signal Vpp") == std::string::npos);
     assert(h.out.find("Diff DC balance") == std::string::npos);
     assert(h.out.find("Quiet noise floor") == std::string::npos);
 
@@ -575,7 +596,7 @@ void test_cli_diagnostics_and_monitor() {
     h.clear_out();
     feed_str(console, "test tones\r", t);
     assert(h.out.find("ITU-T G.992.2 Tone Qualification Test") != std::string::npos);
-    assert(h.out.find("RX band         : T7-T17 (10 data tones + pilot T16)") != std::string::npos);
+    assert(h.out.find("RX band          : T7-T17 (10 data tones + pilot T16)") != std::string::npos);
     assert(h.out.find("Result: PASS") != std::string::npos);
 
     // Bench baseline attenuation reports `< 15 m`
@@ -588,7 +609,7 @@ void test_cli_diagnostics_and_monitor() {
         console.on_stats_update(bench, phy, t += 10000);
         h.clear_out();
         feed_str(console, "sh int dsl 0\r", t);
-        assert(h.out.find("Est. line length : < 15 m") != std::string::npos);
+        assert(h.out.find("Est. length    : < 15 m") != std::string::npos);
         // Long line attenuation (14.2 dB -> 9.1 dB excess / 6.5 dB/km = 1.4 km)
         bench.attenuation_db = 14.2f;
         bench.link_state = LinkState::Idle;
@@ -597,7 +618,7 @@ void test_cli_diagnostics_and_monitor() {
         console.on_stats_update(bench, phy, t += 10000);
         h.clear_out();
         feed_str(console, "sh int dsl 0\r", t);
-        assert(h.out.find("Est. line length : ~1.4 km") != std::string::npos);
+        assert(h.out.find("Est. length    : ~1.4 km") != std::string::npos);
         // Restore original showtime snapshot for subsequent assertions
         auto orig = make_showtime_stats();
         orig.link_state = LinkState::Idle;
@@ -748,18 +769,19 @@ void test_slave_profile_honesty_and_flash_persistence() {
     feed_str(slave, "enable\rterminal length 0\r", t);
     hs.clear_out();
     feed_str(slave, "sh int dsl 0\r", t);
-    assert(hs.out.find("Line profile (per board): margin=4dB max-mod=QPSK") != std::string::npos);
-    // The legacy Master-authoritative claim and PHY/SRA/TDD lines are gone.
+    assert(hs.out.find("Line profile     : margin=4dB max-mod=QPSK") != std::string::npos);
+    assert(hs.out.find("Operating mode   : auto") != std::string::npos);
+    // The legacy Master-authoritative claim is gone.
     assert(hs.out.find("Master-authoritative") == std::string::npos);
-    assert(hs.out.find("SRA=") == std::string::npos);
-    assert(hs.out.find("tdd=") == std::string::npos);
 
     feed_str(slave, "conf t\r", t);
     feed_str(slave, "int dsl 0\r", t);
+    // Lock Slave to glite explicitly so SPLDSL-only settings are gated off.
+    feed_str(slave, "dsl operating-mode glite\r", t);
+    assert(slave.dsl_config().operating_mode == OperatingMode::Glite);
     hs.clear_tx();
     hs.clear_out();
     feed_str(slave, "dsl max-modulation qpsk\r", t);
-    // Profile changes apply via an automatic retrain and must announce it; nothing else errors.
     assert(hs.out.find("%DSL-5-PROFILE") != std::string::npos);
     assert(hs.out.find("% Invalid") == std::string::npos);
     assert(hs.out.find("% Unable") == std::string::npos);
@@ -775,7 +797,7 @@ void test_slave_profile_honesty_and_flash_persistence() {
     assert(!hs.tx_packets.empty());
     assert(slave.dsl_config().snr_margin_db == 6);
 
-    // Legacy-only settings stay refused on the Slave too.
+    // SPLDSL-only and removed legacy settings stay refused on Slave in glite mode.
     for (auto cmd : {"no dsl tone 29\r", "dsl phy css\r", "dsl sra\r",
                      "dsl tdd-timeout 100\r", "dsl role master\r"}) {
         hs.clear_out();
@@ -789,14 +811,18 @@ void test_slave_profile_honesty_and_flash_persistence() {
 
     hs.clear_out();
     feed_str(slave, "do sh run\r", t);
+    assert(hs.out.find("dsl operating-mode glite") != std::string::npos);
     assert(hs.out.find("dsl max-modulation qpsk") != std::string::npos);
     assert(hs.out.find("dsl target-snr-margin 6") != std::string::npos);
-    // Running-config must not advertise anything cli_execute_config() would reject.
     assert(hs.out.find("dsl role") == std::string::npos);
     assert(hs.out.find("dsl phy") == std::string::npos);
     assert(hs.out.find("dsl tone") == std::string::npos);
     assert(hs.out.find("dsl sra") == std::string::npos);
     assert(hs.out.find("dsl tdd-timeout") == std::string::npos);
+
+    // `no dsl operating-mode` restores Slave default (`auto`).
+    feed_str(slave, "no dsl operating-mode\r", t);
+    assert(slave.dsl_config().operating_mode == OperatingMode::Auto);
 
     // 2. Master persistence: write memory -> show startup-config -> reload -> erase startup-config
     Harness hm;
@@ -819,13 +845,59 @@ void test_slave_profile_honesty_and_flash_persistence() {
     feed_str(master, "dsl max-mod qpsk\r", t);
     feed_str(master, "dsl target-snr-margin 5\r", t);
 
-    // PHY selection does not exist on the G.992.2 build, so the grammar rejects every form.
-    for (auto cmd : {"dsl phy auto\r", "dsl phy css\r", "dsl phy dmt\r", "dsl phy\r"}) {
+    // Master rejects `auto` operating-mode and legacy `dsl phy`; accepts `spldsl`, `css`, `glite`.
+    for (auto cmd : {"dsl operating-mode auto\r", "dsl phy auto\r", "dsl phy css\r", "dsl phy dmt\r"}) {
         hm.clear_out();
         feed_str(master, cmd, t);
         assert(hm.out.find("Invalid input") != std::string::npos);
     }
+    assert(master.dsl_config().operating_mode == OperatingMode::Glite);
+
+    // Switch Master to SPLDSL mode, configure SPLDSL-specific settings, replay, and return to G.lite.
+    hm.clear_out();
+    hm.clear_tx();
+    feed_str(master, "dsl operating-mode spldsl\r", t);
+    assert(master.dsl_config().operating_mode == OperatingMode::Spldsl);
     assert(master.dsl_config().phy_mode == PhyMode::Dmt);
+    assert(hm.out.find("%DSL-5-MODE") != std::string::npos);
+    assert(!hm.tx_packets.empty() && hm.tx_packets.back().size() == cfgpkt::kTotalBytes);
+    assert(hm.tx_packets.back()[cfgpkt::kOperatingMode] == static_cast<uint8_t>(OperatingMode::Spldsl));
+    feed_str(master, "no dsl sra\rno dsl tone 29\rdsl tdd-timeout 200\r", t);
+    assert(!master.dsl_config().sra_enabled);
+    assert((master.dsl_config().tone_mask & (1u << 29)) == 0);
+    assert(master.dsl_config().tdd_slot_us == 200000);
+    {
+        PhyCounters phy_tdd = make_showtime_phy();
+        phy_tdd.active_mode = OperatingMode::Spldsl;
+        phy_tdd.live_cfg = master.dsl_config();
+        auto snap_tdd = make_showtime_stats();
+        snap_tdd.phy_mode = PhyMode::Dmt;
+        master.on_stats_update(snap_tdd, phy_tdd, t += 1000);
+        hm.clear_out();
+        feed_str(master, "do sh dsl int dsl 0\r", t);
+        assert(hm.out.find("Configured Mode  : spldsl") != std::string::npos);
+        assert(hm.out.find("Trained Mode     : SPLDSL TDD-DMT") != std::string::npos);
+        assert(hm.out.find("Loaded Tones     :") != std::string::npos);
+    }
+    feed_str(master, "dsl operating-mode css\r", t);
+    assert(master.dsl_config().operating_mode == OperatingMode::Css);
+    assert(master.dsl_config().phy_mode == PhyMode::Css);
+    {
+        PhyCounters phy_css = make_showtime_phy();
+        phy_css.active_mode = OperatingMode::Css;
+        phy_css.live_cfg = master.dsl_config();
+        auto snap_css = make_showtime_stats();
+        snap_css.phy_mode = PhyMode::Css;
+        master.on_stats_update(snap_css, phy_css, t += 1000);
+        hm.clear_out();
+        feed_str(master, "do sh dsl int dsl 0\r", t);
+        assert(hm.out.find("Configured Mode  : css") != std::string::npos);
+        assert(hm.out.find("Trained Mode     : SPLDSL CSS (SF4)") != std::string::npos);
+    }
+    feed_str(master, "no dsl operating-mode\r", t);
+    assert(master.dsl_config().operating_mode == OperatingMode::Glite);
+    assert(master.dsl_config().phy_mode == PhyMode::Dmt);
+    master.on_stats_update(snap, phy, t += 1000);
 
     feed_str(master, "end\r", t);
 
@@ -855,34 +927,31 @@ void test_slave_profile_honesty_and_flash_persistence() {
     assert(rebooted.dsl_config().snr_margin_db == 5);
     assert(rebooted.dsl_config().phy_mode == PhyMode::Dmt);
 
-    // A config persisted by an older build must be normalized on load: the stored PHY, SRA,
-    // tone mask and TDD slot have no meaning here, and BPSK is below the G.992.2 minimum.
+    // Persisted config keeps operating_mode and mode-specific parameters, while enforcing build-time role.
     Harness hstale;
     SerialConsole stale("SPLDSL-PICO-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hstale);
     PersistedConfig legacy{};
     legacy.hostname[0] = 'O';
     legacy.role = static_cast<uint8_t>(NodeRole::Master);
-    legacy.max_mod_bits = 1; // BPSK from the legacy TDD-DMT build
+    legacy.operating_mode = static_cast<uint8_t>(OperatingMode::Glite);
+    legacy.max_mod_bits = 1; // BPSK raised to G.lite min when operating_mode == Glite
     legacy.sra_enabled = 0;
-    legacy.phy_mode = static_cast<uint8_t>(PhyMode::Css);
+    legacy.phy_mode = static_cast<uint8_t>(PhyMode::Dmt);
     legacy.tone_mask = 0x00000FFFu;
     legacy.tdd_slot_us = 400000;
     legacy.finalize_crc();
     assert(legacy.is_valid());
     stale.apply_persisted_config(legacy);
-    assert(stale.dsl_config().phy_mode == PhyMode::Dmt);
-    assert(stale.dsl_config().sra_enabled);
-    assert(stale.dsl_config().tone_mask == kDefaultToneMask);
-    assert(stale.dsl_config().tdd_slot_us == 120000);
+    assert(stale.dsl_config().operating_mode == OperatingMode::Glite);
     assert(stale.dsl_config().max_mod_bits == 2);
     assert(stale.dsl_config().role == NodeRole::Slave); // build-time role wins
 
-    // `test line` never reports the analog levels this transceiver does not measure.
+    // `test line` in G.lite reports ATM delineation and never fabricates analog readings.
     hm.clear_out();
     feed_str(master, "test line\r", t);
-    assert(hm.out.find("Diff peak-to-peak") == std::string::npos);
+    assert(hm.out.find("Signal Vpp") == std::string::npos);
     assert(hm.out.find("Quiet noise floor") == std::string::npos);
-    assert(hm.out.find("Not measured") != std::string::npos);
+    assert(hm.out.find("ATM delineation") != std::string::npos);
 
     // Erase startup-config
     hm.clear_out();

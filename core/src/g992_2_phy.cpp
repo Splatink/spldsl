@@ -296,14 +296,12 @@ static inline void ram_copy_i16(int16_t* dst, const int16_t* src, size_t n) { ph
 
 struct NarrowIfftTables {
     // 4-fold quarter-wave packed Q13 (scale 8191) cos/sin tables for narrowband tones:
-    // DS (N=256, Q=64): even {38,40,42,44,46,0}, odd {37,39,41,43,45,47} -> 3 packed pairs each.
-    // US (N=64,  Q=16): even {8,10,12,14,16,0},  odd {7,9,11,13,15,17}   -> 3 packed pairs each.
-    uint32_t ds_e[65][6] = {};
-    uint32_t ds_o[65][6] = {};
-    uint32_t us_ce[17][3] = {};
-    uint32_t us_se[17][3] = {};
-    uint32_t us_co[17][3] = {};
-    uint32_t us_so[17][3] = {};
+    // DS (N=256, Q=64, tones 33..47): even {34,36,38,40,42,44,46,0}, odd {33,35,37,39,41,43,45,47} -> 4 pairs each.
+    // US (N=128, Q=32, tones 7..25):  even {8,10,12,14,16,18,20,22,24,0}, odd {7,9,11,13,15,17,19,21,23,25} -> 5 pairs each.
+    uint32_t ds_e[65][8] = {};
+    uint32_t ds_o[65][8] = {};
+    uint32_t us128_e[33][10] = {};
+    uint32_t us128_o[33][10] = {};
     bool inited = false;
 
     static uint32_t pack2_q13(float a, float b) {
@@ -315,36 +313,36 @@ struct NarrowIfftTables {
 
     void init() {
         if (inited) return;
-        static constexpr int kDsE[6] = {38, 40, 42, 44, 46, 0};
-        static constexpr int kDsO[6] = {37, 39, 41, 43, 45, 47};
+        static constexpr int kDsE[8] = {34, 36, 38, 40, 42, 44, 46, 0};
+        static constexpr int kDsO[8] = {33, 35, 37, 39, 41, 43, 45, 47};
         for (int n = 0; n <= 64; ++n) {
-            for (int p = 0; p < 3; ++p) {
+            for (int p = 0; p < 4; ++p) {
                 const int ke0 = kDsE[2 * p], ke1 = kDsE[2 * p + 1];
                 const float ae0 = kTwoPi * static_cast<float>(ke0 * n) / 256.0f;
                 const float ae1 = kTwoPi * static_cast<float>(ke1 * n) / 256.0f;
                 ds_e[n][p]     = pack2_q13(std::cos(ae0), ke1 ? std::cos(ae1) : 0.0f);
-                ds_e[n][p + 3] = pack2_q13(std::sin(ae0), ke1 ? std::sin(ae1) : 0.0f);
+                ds_e[n][p + 4] = pack2_q13(std::sin(ae0), ke1 ? std::sin(ae1) : 0.0f);
                 const int ko0 = kDsO[2 * p], ko1 = kDsO[2 * p + 1];
                 const float ao0 = kTwoPi * static_cast<float>(ko0 * n) / 256.0f;
                 const float ao1 = kTwoPi * static_cast<float>(ko1 * n) / 256.0f;
                 ds_o[n][p]     = pack2_q13(std::cos(ao0), std::cos(ao1));
-                ds_o[n][p + 3] = pack2_q13(std::sin(ao0), std::sin(ao1));
+                ds_o[n][p + 4] = pack2_q13(std::sin(ao0), std::sin(ao1));
             }
         }
-        static constexpr int kUsE[6] = {8, 10, 12, 14, 16, 0};
-        static constexpr int kUsO[6] = {7, 9, 11, 13, 15, 17};
-        for (int n = 0; n <= 16; ++n) {
-            for (int p = 0; p < 3; ++p) {
+        static constexpr int kUsE[10] = {8, 10, 12, 14, 16, 18, 20, 22, 24, 0};
+        static constexpr int kUsO[10] = {7, 9, 11, 13, 15, 17, 19, 21, 23, 25};
+        for (int n = 0; n <= 32; ++n) {
+            for (int p = 0; p < 5; ++p) {
                 const int ke0 = kUsE[2 * p], ke1 = kUsE[2 * p + 1];
-                const float ae0 = kTwoPi * static_cast<float>(ke0 * n) / 64.0f;
-                const float ae1 = kTwoPi * static_cast<float>(ke1 * n) / 64.0f;
-                us_ce[n][p] = pack2_q13(std::cos(ae0), ke1 ? std::cos(ae1) : 0.0f);
-                us_se[n][p] = pack2_q13(std::sin(ae0), ke1 ? std::sin(ae1) : 0.0f);
+                const float ae0 = kTwoPi * static_cast<float>(ke0 * n) / 128.0f;
+                const float ae1 = kTwoPi * static_cast<float>(ke1 * n) / 128.0f;
+                us128_e[n][p]     = pack2_q13(std::cos(ae0), ke1 ? std::cos(ae1) : 0.0f);
+                us128_e[n][p + 5] = pack2_q13(std::sin(ae0), ke1 ? std::sin(ae1) : 0.0f);
                 const int ko0 = kUsO[2 * p], ko1 = kUsO[2 * p + 1];
-                const float ao0 = kTwoPi * static_cast<float>(ko0 * n) / 64.0f;
-                const float ao1 = kTwoPi * static_cast<float>(ko1 * n) / 64.0f;
-                us_co[n][p] = pack2_q13(std::cos(ao0), std::cos(ao1));
-                us_so[n][p] = pack2_q13(std::sin(ao0), std::sin(ao1));
+                const float ao0 = kTwoPi * static_cast<float>(ko0 * n) / 128.0f;
+                const float ao1 = kTwoPi * static_cast<float>(ko1 * n) / 128.0f;
+                us128_o[n][p]     = pack2_q13(std::cos(ao0), std::cos(ao1));
+                us128_o[n][p + 5] = pack2_q13(std::sin(ao0), std::sin(ao1));
             }
         }
         inited = true;
@@ -374,8 +372,8 @@ static __attribute__((always_inline)) inline uint32_t pack_i16_pair(float a, flo
 
 struct NarrowFft96Tables {
     // 4-fold quarter-wave packed Q12 (scale 4095) cos/sin tables for N=96 (H=48, Q=24 -> 12 pairs/tone).
-    // Covers US narrow tones 7..17 (indices 0..10), pilot alias 32 (index 11), DS narrow tones 37..47 (indices 12..22).
-    static constexpr size_t kNumTones = 23;
+    // Covers US narrow tones 7..25 (indices 0..18), pilot alias 32 (index 19), DS narrow tones 33..47 (indices 20..34).
+    static constexpr size_t kNumTones = 35;
     uint32_t c_tbl[kNumTones][12] = {};
     uint32_t s_tbl[kNumTones][12] = {};
     bool inited = false;
@@ -388,16 +386,18 @@ struct NarrowFft96Tables {
     }
 
     static int tone_to_slot(size_t k) {
-        if (k >= 7u && k <= 17u) return static_cast<int>(k - 7u);
-        if (k == 32u) return 11;
-        if (k >= 37u && k <= 47u) return static_cast<int>(12u + (k - 37u));
+        if (k >= 7u && k <= 25u) return static_cast<int>(k - 7u);
+        if (k == 32u) return 19;
+        if (k >= 33u && k <= 47u) return static_cast<int>(20u + (k - 33u));
         return -1;
     }
 
     void init() {
         if (inited) return;
         static constexpr size_t kTones[kNumTones] = {
-            7,8,9,10,11,12,13,14,15,16,17, 32, 37,38,39,40,41,42,43,44,45,46,47
+            7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,
+            32,
+            33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
         };
         for (size_t idx = 0; idx < kNumTones; ++idx) {
             const size_t k = kTones[idx];
@@ -418,54 +418,193 @@ struct NarrowFft96Tables {
 
 static NarrowFft96Tables SPLDSL_RAM_DATA("narrow_fft96_tbl") g_narrow_fft96;
 
-static __attribute__((always_inline)) inline int32_t dot12_packed(const uint32_t a[12], const uint32_t b[12]) {
 #if defined(__ARM_FEATURE_DSP)
-    int32_t acc = 0;
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[0]),  "r"(b[0]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[1]),  "r"(b[1]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[2]),  "r"(b[2]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[3]),  "r"(b[3]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[4]),  "r"(b[4]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[5]),  "r"(b[5]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[6]),  "r"(b[6]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[7]),  "r"(b[7]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[8]),  "r"(b[8]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[9]),  "r"(b[9]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[10]), "r"(b[10]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[11]), "r"(b[11]));
-    return acc;
-#else
-    int32_t acc = 0;
-    for (int i = 0; i < 12; ++i) {
-        int32_t a0 = static_cast<int16_t>(a[i] & 0xFFFFu);
-        int32_t a1 = static_cast<int16_t>(a[i] >> 16);
-        int32_t b0 = static_cast<int16_t>(b[i] & 0xFFFFu);
-        int32_t b1 = static_cast<int16_t>(b[i] >> 16);
-        acc += a0 * b0 + a1 * b1;
-    }
-    return acc;
-#endif
+__attribute__((naked, noinline)) static void SPLDSL_RAM_FUNC(fft96_tones_asm)(
+    const uint32_t* /*in12*/, const uint32_t* /*tbl_start*/, int32_t* /*out*/, size_t /*count*/) {
+    __asm__ volatile(
+        "push {r4-r11, lr}\n\t"
+        "add r3, r2, r3, lsl #2\n\t"
+        "vmov s0, r3\n\t"
+        "ldmia r0!, {r4-r11}\n\t"
+        "ldr r12, [r0, #0]\n\t"
+        "vmov s1, r12\n\t"
+        "ldr r12, [r0, #4]\n\t"
+        "vmov s2, r12\n\t"
+        "ldr r12, [r0, #8]\n\t"
+        "vmov s3, r12\n\t"
+        "ldr r12, [r0, #12]\n\t"
+        "vmov s4, r12\n\t"
+        "1:\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smuad r12, r4, r0\n\t"
+        "smlad r12, r5, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smlad r12, r6, r0, r12\n\t"
+        "smlad r12, r7, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smlad r12, r8, r0, r12\n\t"
+        "smlad r12, r9, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smlad r12, r10, r0, r12\n\t"
+        "smlad r12, r11, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "vmov lr, s1\n\t"
+        "smlad r12, lr, r0, r12\n\t"
+        "vmov lr, s2\n\t"
+        "smlad r12, lr, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "vmov lr, s3\n\t"
+        "smlad r12, lr, r0, r12\n\t"
+        "vmov lr, s4\n\t"
+        "smlad r12, lr, r3, r12\n\t"
+        "str r12, [r2], #4\n\t"
+        "add r1, r1, #48\n\t"
+        "vmov r0, s0\n\t"
+        "cmp r2, r0\n\t"
+        "bne 1b\n\t"
+        "pop {r4-r11, pc}\n\t"
+    );
 }
 
-static inline int32_t dot3_packed(const uint32_t a[3], const uint32_t b[3]) {
-#if defined(__ARM_FEATURE_DSP)
-    int32_t acc = 0;
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[0]), "r"(b[0]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[1]), "r"(b[1]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a[2]), "r"(b[2]));
-    return acc;
-#else
-    int32_t acc = 0;
-    for (int i = 0; i < 3; ++i) {
-        int32_t a0 = static_cast<int16_t>(a[i] & 0xFFFFu);
-        int32_t a1 = static_cast<int16_t>(a[i] >> 16);
-        int32_t b0 = static_cast<int16_t>(b[i] & 0xFFFFu);
-        int32_t b1 = static_cast<int16_t>(b[i] >> 16);
-        acc += a0 * b0 + a1 * b1;
-    }
-    return acc;
-#endif
+__attribute__((naked, noinline)) static void SPLDSL_RAM_FUNC(ifft_dot4_pair_asm)(
+    const uint32_t* /*ri8*/, const uint32_t* /*tbl*/, uint32_t* /*dst*/, size_t /*count*/) {
+    __asm__ volatile(
+        "push {r4-r11, lr}\n\t"
+        "add lr, r2, r3, lsl #2\n\t"
+        "ldmia r0, {r4-r11}\n\t"
+        "1:\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smuad r12, r4, r0\n\t"
+        "smlad r12, r5, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smlad r12, r6, r0, r12\n\t"
+        "smlad r12, r7, r3, r12\n\t"
+        "asr r12, r12, #12\n\t"
+        "vmov s0, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smuad r12, r8, r0\n\t"
+        "smlad r12, r9, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smlad r12, r10, r0, r12\n\t"
+        "smlad r12, r11, r3, r12\n\t"
+        "asr r12, r12, #12\n\t"
+        "vmov r0, s0\n\t"
+        "add r3, r0, r12\n\t"
+        "sub r0, r0, r12\n\t"
+        "ssat r3, #16, r3\n\t"
+        "ssat r0, #16, r0\n\t"
+        "pkhbt r3, r3, r0, lsl #16\n\t"
+        "str r3, [r2], #4\n\t"
+        "cmp r2, lr\n\t"
+        "bne 1b\n\t"
+        "pop {r4-r11, pc}\n\t"
+    );
 }
+
+__attribute__((naked, noinline)) static void SPLDSL_RAM_FUNC(ifft_dot5_pair_asm)(
+    const uint32_t* /*ri10*/, const uint32_t* /*tbl*/, uint32_t* /*dst*/, size_t /*count*/) {
+    __asm__ volatile(
+        "push {r4-r11, lr}\n\t"
+        "add lr, r2, r3, lsl #2\n\t"
+        "ldmia r0!, {r4-r8}\n\t"
+        "ldmia r0!, {r9-r11}\n\t"
+        "ldmia r0, {r0, r3}\n\t"
+        "vmov s1, r0\n\t"
+        "vmov s2, r3\n\t"
+        "1:\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smuad r12, r4, r0\n\t"
+        "smlad r12, r5, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smlad r12, r6, r0, r12\n\t"
+        "smlad r12, r7, r3, r12\n\t"
+        "ldr r0, [r1], #4\n\t"
+        "smlad r12, r8, r0, r12\n\t"
+        "asr r12, r12, #12\n\t"
+        "vmov s0, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smuad r12, r9, r0\n\t"
+        "smlad r12, r10, r3, r12\n\t"
+        "ldmia r1!, {r0, r3}\n\t"
+        "smlad r12, r11, r0, r12\n\t"
+        "vmov r0, s1\n\t"
+        "smlad r12, r0, r3, r12\n\t"
+        "ldr r3, [r1], #4\n\t"
+        "vmov r0, s2\n\t"
+        "smlad r12, r0, r3, r12\n\t"
+        "asr r12, r12, #12\n\t"
+        "vmov r0, s0\n\t"
+        "add r3, r0, r12\n\t"
+        "sub r0, r0, r12\n\t"
+        "ssat r3, #16, r3\n\t"
+        "ssat r0, #16, r0\n\t"
+        "pkhbt r3, r3, r0, lsl #16\n\t"
+        "str r3, [r2], #4\n\t"
+        "cmp r2, lr\n\t"
+        "bne 1b\n\t"
+        "pop {r4-r11, pc}\n\t"
+    );
+}
+#else
+static void fft96_tones_asm(const uint32_t* in12, const uint32_t* tbl_start, int32_t* out, size_t count) {
+    const uint32_t* tbl = tbl_start;
+    for (size_t t = 0; t < count; ++t, tbl += 24) {
+        int32_t acc = 0;
+        for (int i = 0; i < 12; ++i) {
+            int32_t a0 = static_cast<int16_t>(in12[i] & 0xFFFFu);
+            int32_t a1 = static_cast<int16_t>(in12[i] >> 16);
+            int32_t b0 = static_cast<int16_t>(tbl[i] & 0xFFFFu);
+            int32_t b1 = static_cast<int16_t>(tbl[i] >> 16);
+            acc += a0 * b0 + a1 * b1;
+        }
+        out[t] = acc;
+    }
+}
+
+static void ifft_dot4_pair_asm(const uint32_t* ri8, const uint32_t* tbl, uint32_t* dst, size_t count) {
+    auto dot4 = [](const uint32_t* a, const uint32_t* b) -> int32_t {
+        int32_t acc = 0;
+        for (int i = 0; i < 4; ++i) {
+            int32_t x0 = static_cast<int16_t>(a[i] & 0xFFFFu);
+            int32_t x1 = static_cast<int16_t>(a[i] >> 16);
+            int32_t y0 = static_cast<int16_t>(b[i] & 0xFFFFu);
+            int32_t y1 = static_cast<int16_t>(b[i] >> 16);
+            acc += x0 * y0 + x1 * y1;
+        }
+        return acc;
+    };
+    for (size_t n = 0; n < count; ++n, tbl += 8) {
+        const int32_t ce = dot4(ri8, tbl) >> 12;
+        const int32_t se = dot4(ri8 + 4, tbl + 4) >> 12;
+        const int16_t ep = clamp_i16(ce + se);
+        const int16_t em = clamp_i16(ce - se);
+        dst[n] = static_cast<uint32_t>(static_cast<uint16_t>(ep)) |
+                 (static_cast<uint32_t>(static_cast<uint16_t>(em)) << 16);
+    }
+}
+
+static void ifft_dot5_pair_asm(const uint32_t* ri10, const uint32_t* tbl, uint32_t* dst, size_t count) {
+    auto dot5 = [](const uint32_t* a, const uint32_t* b) -> int32_t {
+        int32_t acc = 0;
+        for (int i = 0; i < 5; ++i) {
+            int32_t x0 = static_cast<int16_t>(a[i] & 0xFFFFu);
+            int32_t x1 = static_cast<int16_t>(a[i] >> 16);
+            int32_t y0 = static_cast<int16_t>(b[i] & 0xFFFFu);
+            int32_t y1 = static_cast<int16_t>(b[i] >> 16);
+            acc += x0 * y0 + x1 * y1;
+        }
+        return acc;
+    };
+    for (size_t n = 0; n < count; ++n, tbl += 10) {
+        const int32_t ce = dot5(ri10, tbl) >> 12;
+        const int32_t se = dot5(ri10 + 5, tbl + 5) >> 12;
+        const int16_t ep = clamp_i16(ce + se);
+        const int16_t em = clamp_i16(ce - se);
+        dst[n] = static_cast<uint32_t>(static_cast<uint16_t>(ep)) |
+                 (static_cast<uint32_t>(static_cast<uint16_t>(em)) << 16);
+    }
+}
+#endif
 
 static Gf256Tables SPLDSL_RAM_DATA("gf256_tbl") g_gf_tables;
 
@@ -570,140 +709,129 @@ void SPLDSL_RAM_FUNC(real_ifft_256)(const ComplexF tones[kDsNumTones], int16_t o
     }
 }
 
-static __attribute__((always_inline)) inline int32_t dot3_reg(uint32_t a0, uint32_t a1, uint32_t a2, const uint32_t* b) {
-#if defined(__ARM_FEATURE_DSP)
-    int32_t acc = 0;
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a0), "r"(b[0]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a1), "r"(b[1]));
-    __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a2), "r"(b[2]));
-    return acc;
-#else
-    const uint32_t a[3] = {a0, a1, a2};
-    return dot3_packed(a, b);
-#endif
-}
-
 void SPLDSL_RAM_FUNC(real_ifft_256_narrow_ds)(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale) {
     if (!g_narrow_ifft.inited) g_narrow_ifft.init();
     const float fac = scale * (1.0f / 256.0f);
     const int32_t pr = static_cast<int32_t>(tones[kDsPilotTone].re * (2.0f * fac));
     const int32_t pi = static_cast<int32_t>(tones[kDsPilotTone].im * (2.0f * fac));
 
-    // Pass 1 (even tones 38,40,42,44,46): keep all 6 tone words in registers, pack (ep, em) into 1 word.
+    const uint32_t ri_e[8] = {
+        pack_i16_pair(tones[34].re * fac, tones[36].re * fac),
+        pack_i16_pair(tones[38].re * fac, tones[40].re * fac),
+        pack_i16_pair(tones[42].re * fac, tones[44].re * fac),
+        pack_i16_pair(tones[46].re * fac, 0.0f),
+        pack_i16_pair(-tones[34].im * fac, -tones[36].im * fac),
+        pack_i16_pair(-tones[38].im * fac, -tones[40].im * fac),
+        pack_i16_pair(-tones[42].im * fac, -tones[44].im * fac),
+        pack_i16_pair(-tones[46].im * fac, 0.0f),
+    };
+    const uint32_t ri_o[8] = {
+        pack_i16_pair(tones[33].re * fac, tones[35].re * fac),
+        pack_i16_pair(tones[37].re * fac, tones[39].re * fac),
+        pack_i16_pair(tones[41].re * fac, tones[43].re * fac),
+        pack_i16_pair(tones[45].re * fac, tones[47].re * fac),
+        pack_i16_pair(-tones[33].im * fac, -tones[35].im * fac),
+        pack_i16_pair(-tones[37].im * fac, -tones[39].im * fac),
+        pack_i16_pair(-tones[41].im * fac, -tones[43].im * fac),
+        pack_i16_pair(-tones[45].im * fac, -tones[47].im * fac),
+    };
     uint32_t ep_em[65];
+    uint32_t op_om[65];
+    ifft_dot4_pair_asm(ri_e, &g_narrow_ifft.ds_e[0][0], ep_em, 65u);
+    ifft_dot4_pair_asm(ri_o, &g_narrow_ifft.ds_o[0][0], op_om, 65u);
+
     {
-        const uint32_t r0 = pack_i16_pair(tones[38].re * fac, tones[40].re * fac);
-        const uint32_t r1 = pack_i16_pair(tones[42].re * fac, tones[44].re * fac);
-        const uint32_t r2 = pack_i16_pair(tones[46].re * fac, 0.0f);
-        const uint32_t i0 = pack_i16_pair(-tones[38].im * fac, -tones[40].im * fac);
-        const uint32_t i1 = pack_i16_pair(-tones[42].im * fac, -tones[44].im * fac);
-        const uint32_t i2 = pack_i16_pair(-tones[46].im * fac, 0.0f);
-        const uint32_t* tbl = &g_narrow_ifft.ds_e[0][0];
-        for (size_t n = 0; n <= 64; ++n, tbl += 6) {
-            const int32_t ce = dot3_reg(r0, r1, r2, tbl) >> 12;
-            const int32_t se = dot3_reg(i0, i1, i2, tbl + 3) >> 12;
-            const int16_t ep = clamp_i16(ce + se);
-            const int16_t em = clamp_i16(ce - se);
-            ep_em[n] = static_cast<uint32_t>(static_cast<uint16_t>(ep)) |
-                       (static_cast<uint32_t>(static_cast<uint16_t>(em)) << 16);
-        }
+        const int32_t ep0 = static_cast<int16_t>(ep_em[0] & 0xFFFFu);
+        const int32_t op0 = static_cast<int16_t>(op_om[0] & 0xFFFFu);
+        out_time[0]   = clamp_i16(ep0 + op0 + pr);
+        out_time[128] = clamp_i16(ep0 - op0 + pr);
+        const int32_t epq = static_cast<int16_t>(ep_em[64] & 0xFFFFu);
+        const int32_t opq = static_cast<int16_t>(op_om[64] & 0xFFFFu);
+        out_time[64]  = clamp_i16(epq + opq + pr);
+        out_time[192] = clamp_i16(epq - opq + pr);
     }
-    // Pass 2 (odd tones 37,39,41,43,45,47): all 6 tone words in registers, 4-way unrolled pilot phase!
+    auto emit_q = [&](size_t n, int32_t pn, int32_t pm) __attribute__((always_inline)) {
+        const uint32_t ee = ep_em[n];
+        const uint32_t oo = op_om[n];
+        const int32_t ep = static_cast<int16_t>(ee & 0xFFFFu);
+        const int32_t em = static_cast<int16_t>(ee >> 16);
+        const int32_t op = static_cast<int16_t>(oo & 0xFFFFu);
+        const int32_t om = static_cast<int16_t>(oo >> 16);
+        out_time[n]        = clamp_i16(ep + op + pn);
+        out_time[128u - n] = clamp_i16(em - om + pm);
+        out_time[128u + n] = clamp_i16(ep - op + pn);
+        out_time[256u - n] = clamp_i16(em + om + pm);
+    };
+    const int32_t mpi = -pi, mpr = -pr;
+    emit_q(1, mpi, pi);
+    emit_q(2, mpr, mpr);
+    emit_q(3, pi,  mpi);
+    for (size_t n = 4; n < 64; n += 4) {
+        emit_q(n,      pr,  pr);
+        emit_q(n + 1u, mpi, pi);
+        emit_q(n + 2u, mpr, mpr);
+        emit_q(n + 3u, pi,  mpi);
+    }
+}
+
+void SPLDSL_RAM_FUNC(real_ifft_128_narrow_us)(const ComplexF tones[kUsNumTones], int16_t out_time[kUs552FftN], float scale) {
+    if (!g_narrow_ifft.inited) g_narrow_ifft.init();
+    const float fac = scale * (1.0f / 128.0f);
+    const uint32_t ri_e[10] = {
+        pack_i16_pair(tones[8].re * fac,  tones[10].re * fac),
+        pack_i16_pair(tones[12].re * fac, tones[14].re * fac),
+        pack_i16_pair(tones[16].re * fac, tones[18].re * fac),
+        pack_i16_pair(tones[20].re * fac, tones[22].re * fac),
+        pack_i16_pair(tones[24].re * fac, 0.0f),
+        pack_i16_pair(-tones[8].im * fac,  -tones[10].im * fac),
+        pack_i16_pair(-tones[12].im * fac, -tones[14].im * fac),
+        pack_i16_pair(-tones[16].im * fac, -tones[18].im * fac),
+        pack_i16_pair(-tones[20].im * fac, -tones[22].im * fac),
+        pack_i16_pair(-tones[24].im * fac, 0.0f),
+    };
+    const uint32_t ri_o[10] = {
+        pack_i16_pair(tones[7].re * fac,  tones[9].re * fac),
+        pack_i16_pair(tones[11].re * fac, tones[13].re * fac),
+        pack_i16_pair(tones[15].re * fac, tones[17].re * fac),
+        pack_i16_pair(tones[19].re * fac, tones[21].re * fac),
+        pack_i16_pair(tones[23].re * fac, tones[25].re * fac),
+        pack_i16_pair(-tones[7].im * fac,  -tones[9].im * fac),
+        pack_i16_pair(-tones[11].im * fac, -tones[13].im * fac),
+        pack_i16_pair(-tones[15].im * fac, -tones[17].im * fac),
+        pack_i16_pair(-tones[19].im * fac, -tones[21].im * fac),
+        pack_i16_pair(-tones[23].im * fac, -tones[25].im * fac),
+    };
+    uint32_t ep_em[33];
+    uint32_t op_om[33];
+    ifft_dot5_pair_asm(ri_e, &g_narrow_ifft.us128_e[0][0], ep_em, 33u);
+    ifft_dot5_pair_asm(ri_o, &g_narrow_ifft.us128_o[0][0], op_om, 33u);
+
     {
-        const uint32_t r0 = pack_i16_pair(tones[37].re * fac, tones[39].re * fac);
-        const uint32_t r1 = pack_i16_pair(tones[41].re * fac, tones[43].re * fac);
-        const uint32_t r2 = pack_i16_pair(tones[45].re * fac, tones[47].re * fac);
-        const uint32_t i0 = pack_i16_pair(-tones[37].im * fac, -tones[39].im * fac);
-        const uint32_t i1 = pack_i16_pair(-tones[41].im * fac, -tones[43].im * fac);
-        const uint32_t i2 = pack_i16_pair(-tones[45].im * fac, -tones[47].im * fac);
-        {
-            const int32_t ep0 = static_cast<int16_t>(ep_em[0] & 0xFFFFu);
-            const int32_t co0 = dot3_reg(r0, r1, r2, g_narrow_ifft.ds_o[0]) >> 12;
-            out_time[0]   = clamp_i16(ep0 + co0 + pr);
-            out_time[128] = clamp_i16(ep0 - co0 + pr);
-            const int32_t epq = static_cast<int16_t>(ep_em[64] & 0xFFFFu);
-            const int32_t coq = dot3_reg(r0, r1, r2, g_narrow_ifft.ds_o[64]) >> 12;
-            const int32_t soq = dot3_reg(i0, i1, i2, g_narrow_ifft.ds_o[64] + 3) >> 12;
-            out_time[64]  = clamp_i16(epq + coq + soq + pr);
-            out_time[192] = clamp_i16(epq - coq - soq + pr);
-        }
-        // Unroll Pass 2 by 4 so pilot phase {+pr, -pi, -pr, +pi} stays in registers
-        // with zero stack array loads or modulo indexing.
-        const uint32_t* tbl = &g_narrow_ifft.ds_o[1][0];
-        auto emit_quad = [&](size_t n, int32_t pn, int32_t pm, const uint32_t* t) __attribute__((always_inline)) {
-            const int32_t co = dot3_reg(r0, r1, r2, t) >> 12;
-            const int32_t so = dot3_reg(i0, i1, i2, t + 3) >> 12;
-            const uint32_t ee = ep_em[n];
-            const int32_t ep = static_cast<int16_t>(ee & 0xFFFFu);
-            const int32_t em = static_cast<int16_t>(ee >> 16);
-            const int32_t op = co + so, om = co - so;
-            out_time[n]        = clamp_i16(ep + op + pn);
-            out_time[128u - n] = clamp_i16(em - om + pm);
-            out_time[128u + n] = clamp_i16(ep - op + pn);
-            out_time[256u - n] = clamp_i16(em + om + pm);
-        };
-        const int32_t mpi = -pi, mpr = -pr;
-        // n = 1, 2, 3
-        emit_quad(1, mpi, pi,  tbl);      tbl += 6;
-        emit_quad(2, mpr, mpr, tbl);      tbl += 6;
-        emit_quad(3, pi,  mpi, tbl);      tbl += 6;
-        // n = 4..63 (15 groups of 4: n%4 = 0,1,2,3 -> (128-n)%4 = 0,3,2,1)
-        for (size_t n = 4; n < 64; n += 4, tbl += 24) {
-            emit_quad(n,      pr,  pr,  tbl);
-            emit_quad(n + 1u, mpi, pi,  tbl + 6);
-            emit_quad(n + 2u, mpr, mpr, tbl + 12);
-            emit_quad(n + 3u, pi,  mpi, tbl + 18);
-        }
+        const int32_t ep0 = static_cast<int16_t>(ep_em[0] & 0xFFFFu);
+        const int32_t op0 = static_cast<int16_t>(op_om[0] & 0xFFFFu);
+        out_time[0]  = clamp_i16(ep0 + op0);
+        out_time[64] = clamp_i16(ep0 - op0);
+        const int32_t epq = static_cast<int16_t>(ep_em[32] & 0xFFFFu);
+        const int32_t opq = static_cast<int16_t>(op_om[32] & 0xFFFFu);
+        out_time[32] = clamp_i16(epq + opq);
+        out_time[96] = clamp_i16(epq - opq);
+    }
+    for (size_t n = 1; n < 32; ++n) {
+        const uint32_t ee = ep_em[n];
+        const uint32_t oo = op_om[n];
+        const int32_t ep = static_cast<int16_t>(ee & 0xFFFFu);
+        const int32_t em = static_cast<int16_t>(ee >> 16);
+        const int32_t op = static_cast<int16_t>(oo & 0xFFFFu);
+        const int32_t om = static_cast<int16_t>(oo >> 16);
+        out_time[n]        = clamp_i16(ep + op);
+        out_time[64u - n]  = clamp_i16(em - om);
+        out_time[64u + n]  = clamp_i16(ep - op);
+        out_time[128u - n] = clamp_i16(em + om);
     }
 }
 
 void SPLDSL_RAM_FUNC(real_ifft_64_narrow_us)(const ComplexF tones[kUsNumTones], int16_t out_time[kUsFftN], float scale) {
-    if (!g_narrow_ifft.inited) g_narrow_ifft.init();
-    const float fac = scale * (1.0f / 64.0f);
-    const uint32_t re_e[3] = {
-        pack_i16_pair(tones[8].re * fac, tones[10].re * fac),
-        pack_i16_pair(tones[12].re * fac, tones[14].re * fac),
-        pack_i16_pair(tones[16].re * fac, 0.0f)
-    };
-    const uint32_t im_e[3] = {
-        pack_i16_pair(-tones[8].im * fac, -tones[10].im * fac),
-        pack_i16_pair(-tones[12].im * fac, -tones[14].im * fac),
-        pack_i16_pair(-tones[16].im * fac, 0.0f)
-    };
-    const uint32_t re_o[3] = {
-        pack_i16_pair(tones[7].re * fac, tones[9].re * fac),
-        pack_i16_pair(tones[11].re * fac, tones[13].re * fac),
-        pack_i16_pair(tones[15].re * fac, tones[17].re * fac)
-    };
-    const uint32_t im_o[3] = {
-        pack_i16_pair(-tones[7].im * fac, -tones[9].im * fac),
-        pack_i16_pair(-tones[11].im * fac, -tones[13].im * fac),
-        pack_i16_pair(-tones[15].im * fac, -tones[17].im * fac)
-    };
-    {
-        const int32_t ce0 = dot3_packed(re_e, g_narrow_ifft.us_ce[0]) >> 12;
-        const int32_t co0 = dot3_packed(re_o, g_narrow_ifft.us_co[0]) >> 12;
-        out_time[0]  = clamp_i16(ce0 + co0);
-        out_time[32] = clamp_i16(ce0 - co0);
-        const int32_t ceq = dot3_packed(re_e, g_narrow_ifft.us_ce[16]) >> 12;
-        const int32_t seq = dot3_packed(im_e, g_narrow_ifft.us_se[16]) >> 12;
-        const int32_t coq = dot3_packed(re_o, g_narrow_ifft.us_co[16]) >> 12;
-        const int32_t soq = dot3_packed(im_o, g_narrow_ifft.us_so[16]) >> 12;
-        out_time[16] = clamp_i16(ceq + seq + coq + soq);
-        out_time[48] = clamp_i16(ceq + seq - coq - soq);
-    }
-    for (size_t n = 1; n < 16; ++n) {
-        const int32_t ce = dot3_packed(re_e, g_narrow_ifft.us_ce[n]) >> 12;
-        const int32_t se = dot3_packed(im_e, g_narrow_ifft.us_se[n]) >> 12;
-        const int32_t co = dot3_packed(re_o, g_narrow_ifft.us_co[n]) >> 12;
-        const int32_t so = dot3_packed(im_o, g_narrow_ifft.us_so[n]) >> 12;
-        const int32_t ep = ce + se, em = ce - se;
-        const int32_t op = co + so, om = co - so;
-        out_time[n]       = clamp_i16(ep + op);
-        out_time[32u - n] = clamp_i16(em - om);
-        out_time[32u + n] = clamp_i16(ep - op);
-        out_time[64u - n] = clamp_i16(em + om);
-    }
+    real_ifft_64(tones, out_time, scale);
 }
 
 void SPLDSL_RAM_FUNC(complex_fft64_q15)(int32_t re[64], int32_t im[64]) {
@@ -959,8 +1087,7 @@ void SPLDSL_RAM_FUNC(complex_fft16_q15)(int32_t re[16], int32_t im[16]) {
 
 void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF tones[kRx414NumTones],
                                     size_t first, size_t last, size_t extra_tone) {
-    // Fast 4-fold quarter-wave SMLAD DFT path for narrowband US (7..17) and DS (37..47 + pilot 32):
-    // ~10 us instead of ~52 us for full 96-pt FFT, with >60 dB Q12 precision and zero overflow risk.
+    // Fast 4-fold quarter-wave LDMIA+SMLAD DFT for narrowband US (7..25) and DS (33..47 + pilot 32).
     const bool fast_us = (first == kUsFirstTone && last == kRx414UsLastTone && extra_tone == 0u);
     const bool fast_ds = (first == kRx414DsFirstTone && last == kRx414DsLastTone &&
                           (extra_tone == 0u || extra_tone == 32u));
@@ -1003,22 +1130,57 @@ void SPLDSL_RAM_FUNC(real_fft_96)(const int16_t in_time[kRx414FftN], ComplexF to
             im_o32[p] = pack2(-(am0 + bm0), -(am1 + bm1));
         }
         constexpr float kScale = 8.0f / 4095.0f;
-        auto eval_tone = [&](size_t k) {
-            const int slot = NarrowFft96Tables::tone_to_slot(k);
-            if ((k & 1u) == 0u) {
-                const float re_base = static_cast<float>(dot12_packed(re_e32, g_narrow_fft96.c_tbl[slot])) * kScale;
-                tones[k].re = re_base + (((k & 3u) == 0u) ? re_e24_f : -re_e24_f);
-                tones[k].im = static_cast<float>(dot12_packed(im_e32, g_narrow_fft96.s_tbl[slot])) * kScale;
-            } else {
-                tones[k].re = static_cast<float>(dot12_packed(re_o32, g_narrow_fft96.c_tbl[slot])) * kScale;
-                tones[k].im = static_cast<float>(dot12_packed(im_o32, g_narrow_fft96.s_tbl[slot])) * kScale;
+        int32_t acc_re[10], acc_im[10];
+        if (fast_us) {
+            // Even tones 8,10,...,24 -> slots 1,3,...,17 (9 tones, stride 2 slots = 96 B).
+            fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[1], acc_re, 9u);
+            fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[1], acc_im, 9u);
+            for (size_t i = 0; i < 9u; ++i) {
+                const size_t k = 8u + 2u * i;
+                tones[k].re = static_cast<float>(acc_re[i]) * kScale + (((k & 3u) == 0u) ? re_e24_f : -re_e24_f);
+                tones[k].im = static_cast<float>(acc_im[i]) * kScale;
             }
-        };
-        for (size_t k = first; k <= last; ++k) eval_tone(k);
-        if (extra_tone == 32u) eval_tone(32u);
+            // Odd tones 7,9,...,25 -> slots 0,2,...,18 (10 tones, stride 2 slots).
+            fft96_tones_asm(re_o32, g_narrow_fft96.c_tbl[0], acc_re, 10u);
+            fft96_tones_asm(im_o32, g_narrow_fft96.s_tbl[0], acc_im, 10u);
+            for (size_t i = 0; i < 10u; ++i) {
+                const size_t k = 7u + 2u * i;
+                tones[k].re = static_cast<float>(acc_re[i]) * kScale;
+                tones[k].im = static_cast<float>(acc_im[i]) * kScale;
+            }
+        } else {
+            // DS even tones 34,36,...,46 -> slots 21,23,...,33 (7 tones); slot 19 is tone 32!
+            // Notice slots 19, 21, 23, 25, 27, 29, 31, 33 are ALREADY stride-2 contiguous!
+            if (extra_tone == 32u) {
+                fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[19], acc_re, 8u);
+                fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[19], acc_im, 8u);
+                tones[32].re = static_cast<float>(acc_re[0]) * kScale + re_e24_f;
+                tones[32].im = static_cast<float>(acc_im[0]) * kScale;
+                for (size_t i = 0; i < 7u; ++i) {
+                    const size_t k = 34u + 2u * i;
+                    tones[k].re = static_cast<float>(acc_re[i + 1u]) * kScale + (((k & 3u) == 0u) ? re_e24_f : -re_e24_f);
+                    tones[k].im = static_cast<float>(acc_im[i + 1u]) * kScale;
+                }
+            } else {
+                fft96_tones_asm(re_e32, g_narrow_fft96.c_tbl[21], acc_re, 7u);
+                fft96_tones_asm(im_e32, g_narrow_fft96.s_tbl[21], acc_im, 7u);
+                for (size_t i = 0; i < 7u; ++i) {
+                    const size_t k = 34u + 2u * i;
+                    tones[k].re = static_cast<float>(acc_re[i]) * kScale + (((k & 3u) == 0u) ? re_e24_f : -re_e24_f);
+                    tones[k].im = static_cast<float>(acc_im[i]) * kScale;
+                }
+            }
+            // DS odd tones 33,35,...,47 -> slots 20,22,...,34 (8 tones, stride 2 slots).
+            fft96_tones_asm(re_o32, g_narrow_fft96.c_tbl[20], acc_re, 8u);
+            fft96_tones_asm(im_o32, g_narrow_fft96.s_tbl[20], acc_im, 8u);
+            for (size_t i = 0; i < 8u; ++i) {
+                const size_t k = 33u + 2u * i;
+                tones[k].re = static_cast<float>(acc_re[i]) * kScale;
+                tones[k].im = static_cast<float>(acc_im[i]) * kScale;
+            }
+        }
         return;
     }
-
     if (!g_twiddles.inited) g_twiddles.init();
     int32_t ar[16], ai[16], br[16], bi[16], cr[16], ci[16];
     for (size_t m = 0; m < 16; ++m) {
@@ -1420,9 +1582,10 @@ void init_phy_tables() {
     g_odd_qam_luts.init();
 }
 
-uint16_t SPLDSL_RAM_FUNC(qam_decode)(uint8_t num_bits, ComplexF pt, float* out_err_sq) {
+uint16_t SPLDSL_RAM_FUNC(qam_decode)(uint8_t num_bits, ComplexF pt, float* out_err_sq, ComplexF* out_ref) {
     if (num_bits < 2 || num_bits > 8) {
         if (out_err_sq) *out_err_sq = 0.0f;
+        if (out_ref) *out_ref = {0.0f, 0.0f};
         return 0;
     }
     uint16_t best_bits = 0;
@@ -1440,6 +1603,12 @@ uint16_t SPLDSL_RAM_FUNC(qam_decode)(uint8_t num_bits, ComplexF pt, float* out_e
             if ((uy >> p) & 1u) b |= static_cast<uint16_t>(1u << (2 * p - 2));
         }
         best_bits = b;
+        if (out_ref) *out_ref = {static_cast<float>(x), static_cast<float>(y)};
+        if (out_err_sq) {
+            float dr = pt.re - static_cast<float>(x), di = pt.im - static_cast<float>(y);
+            *out_err_sq = dr * dr + di * di;
+        }
+        return best_bits;
     } else {
         // O(1) cross-QAM slicing via SRAM lookup table (avoids 32/128-point brute-force search).
         if (!g_odd_qam_luts.inited) g_odd_qam_luts.init();
@@ -1451,10 +1620,13 @@ uint16_t SPLDSL_RAM_FUNC(qam_decode)(uint8_t num_bits, ComplexF pt, float* out_e
         else if (num_bits == 5) best_bits = g_odd_qam_luts.lut5[(gx << 3) | gy];
         else                    best_bits = g_odd_qam_luts.lut7[(gx << 4) | gy];
     }
-    if (out_err_sq) {
+    if (out_err_sq || out_ref) {
         ComplexF ref = qam_encode(num_bits, best_bits);
-        float dr = pt.re - ref.re, di = pt.im - ref.im;
-        *out_err_sq = dr * dr + di * di;
+        if (out_ref) *out_ref = ref;
+        if (out_err_sq) {
+            float dr = pt.re - ref.re, di = pt.im - ref.im;
+            *out_err_sq = dr * dr + di * di;
+        }
     }
     return best_bits;
 }
@@ -1466,6 +1638,7 @@ bool SPLDSL_RAM_FUNC(ReedSolomon::encode)(const uint8_t* data, size_t k, size_t 
 
     const auto& g = gf();
     static uint8_t SPLDSL_RAM_DATA("rs_gen") cached_gen[kMaxParity + 1] = {};
+    static uint8_t SPLDSL_RAM_DATA("rs_gen_log") cached_gen_log[kMaxParity + 1] = {};
     static size_t SPLDSL_RAM_DATA("rs_r") cached_r = 0;
     if (cached_r != r) {
         ram_zero_u8(cached_gen, sizeof(cached_gen));
@@ -1477,17 +1650,30 @@ bool SPLDSL_RAM_FUNC(ReedSolomon::encode)(const uint8_t* data, size_t k, size_t 
             }
             cached_gen[0] = g.mul(cached_gen[0], root);
         }
+        for (size_t j = 0; j < r; ++j) {
+            cached_gen_log[j] = cached_gen[j] ? g.log[cached_gen[j]] : 0xFFu;
+        }
         cached_r = r;
     }
 
     uint8_t parity[kMaxParity];
     ram_zero_u8(parity, r);
+    const uint8_t* exp_tbl = g.exp;
+    const uint8_t* log_tbl = g.log;
     for (size_t i = 0; i < k; ++i) {
-        uint8_t fb = static_cast<uint8_t>(data[i] ^ parity[r - 1]);
-        for (size_t j = r - 1; j > 0; --j) {
-            parity[j] = static_cast<uint8_t>(parity[j - 1] ^ g.mul(fb, cached_gen[j]));
+        const uint8_t fb = static_cast<uint8_t>(data[i] ^ parity[r - 1]);
+        if (fb != 0) {
+            const uint8_t* exp_fb = exp_tbl + log_tbl[fb];
+            for (size_t j = r - 1; j > 0; --j) {
+                const uint8_t gl = cached_gen_log[j];
+                parity[j] = static_cast<uint8_t>(parity[j - 1] ^ (gl != 0xFFu ? exp_fb[gl] : 0u));
+            }
+            const uint8_t gl0 = cached_gen_log[0];
+            parity[0] = (gl0 != 0xFFu) ? exp_fb[gl0] : 0u;
+        } else {
+            for (size_t j = r - 1; j > 0; --j) parity[j] = parity[j - 1];
+            parity[0] = 0;
         }
-        parity[0] = g.mul(fb, cached_gen[0]);
     }
 
     for (size_t i = 0; i < r; ++i) {
@@ -1501,26 +1687,53 @@ int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) 
     if (r == 0) return 0;
 
     const auto& g = gf();
-    // 1. Compute syndromes S[0..r-1] = C(alpha^i).
+    // 1. Compute syndromes S[0..r-1] = C(alpha^i). S[0] (root=1) is a pure XOR;
+    // for i >= 1, log[alpha^i] == i, avoiding 2/3 of the table lookups on clean symbols.
     uint8_t syn[kMaxParity];
-    ram_zero_u8(syn, r);
     bool has_error = false;
-    for (size_t i = 0; i < r; ++i) {
+    {
+        uint8_t s0 = 0;
+        for (size_t j = 0; j < n; ++j) s0 ^= codeword[j];
+        syn[0] = s0;
+        if (s0 != 0) has_error = true;
+    }
+    const uint8_t* exp_tbl = g.exp;
+    const uint8_t* log_tbl = g.log;
+    for (size_t i = 1; i < r; ++i) {
         uint8_t eval = 0;
-        uint8_t root = g.exp[i];
+        const uint8_t* exp_i = exp_tbl + i;
         for (size_t j = 0; j < n; ++j) {
-            eval = static_cast<uint8_t>(g.mul(eval, root) ^ codeword[j]);
+            eval = static_cast<uint8_t>((eval ? exp_i[log_tbl[eval]] : 0u) ^ codeword[j]);
         }
         syn[i] = eval;
         if (eval != 0) has_error = true;
     }
     if (!has_error) return 0;
 
+    // 1b. Fast O(1) single-error solver (handles >99% of live RS corrections in ~1 us).
+    if (syn[0] != 0 && r >= 2 && syn[1] != 0) {
+        int pwr = static_cast<int>(log_tbl[syn[1]]) - static_cast<int>(log_tbl[syn[0]]);
+        if (pwr < 0) pwr += 255;
+        if (static_cast<size_t>(pwr) < n) {
+            const uint8_t e = syn[0];
+            const int log_e = log_tbl[e];
+            bool ok = true;
+            for (size_t i = 2; i < r; ++i) {
+                const int exp_idx = (log_e + static_cast<int>(i) * pwr) % 255;
+                if (syn[i] != exp_tbl[exp_idx]) { ok = false; break; }
+            }
+            if (ok) {
+                codeword[n - 1u - static_cast<size_t>(pwr)] ^= e;
+                return 1;
+            }
+        }
+    }
+
     // 2. Berlekamp-Massey algorithm to find error locator polynomial lambda(x).
     uint8_t C[kMaxParity + 1];
     uint8_t B[kMaxParity + 1];
-    ram_zero_u8(C, sizeof(C));
-    ram_zero_u8(B, sizeof(B));
+    ram_zero_u8(C, r + 1u);
+    ram_zero_u8(B, r + 1u);
     C[0] = 1;
     B[0] = 1;
     size_t L = 0;
@@ -1536,14 +1749,14 @@ int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) 
             ++m;
         } else {
             uint8_t T[kMaxParity + 1];
-            ram_copy_u8(T, C, sizeof(T));
+            ram_copy_u8(T, C, r + 1u);
             uint8_t coef = g.div(d, b);
             for (size_t i = 0; i + m <= r; ++i) {
                 C[i + m] ^= g.mul(coef, B[i]);
             }
             if (2 * L <= step) {
                 L = step + 1 - L;
-                ram_copy_u8(B, T, sizeof(B));
+                ram_copy_u8(B, T, r + 1u);
                 b = d;
                 m = 1;
             } else {
@@ -1555,18 +1768,19 @@ int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) 
     if (L == 0 || L > r / 2) return -1;
 
     // 3. Chien search for roots of lambda(x) -> error positions.
-    size_t err_pos[kMaxParity] = {};
-    uint8_t err_xinv[kMaxParity] = {};
+    size_t err_pos[kMaxParity];
+    uint8_t err_xinv[kMaxParity];
     size_t found = 0;
     for (size_t i = 0; i < n; ++i) {
         // Codeword byte at index i corresponds to X = alpha^(n - 1 - i), X^-1 = alpha^(255 - (n - 1 - i)).
-        int power = static_cast<int>(n - 1 - i);
-        uint8_t xinv = g.exp[(255 - power) % 255];
+        const int power = static_cast<int>(n - 1 - i);
+        const uint8_t xinv = exp_tbl[(power == 0) ? 0 : (255 - power)];
+        const int log_xinv = log_tbl[xinv];
         uint8_t sum = C[0];
         uint8_t xp = 1;
         for (size_t j = 1; j <= L; ++j) {
-            xp = g.mul(xp, xinv);
-            sum ^= g.mul(C[j], xp);
+            xp = exp_tbl[static_cast<int>(log_tbl[xp]) + log_xinv];
+            if (C[j] != 0) sum ^= exp_tbl[static_cast<int>(log_tbl[C[j]]) + static_cast<int>(log_tbl[xp])];
         }
         if (sum == 0) {
             if (found >= L) return -1;
@@ -1578,7 +1792,7 @@ int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) 
     if (found != L) return -1;
 
     // 4. Forney algorithm: compute error evaluator omega(x) = S(x)*lambda(x) mod x^r.
-    uint8_t omega[kMaxParity] = {};
+    uint8_t omega[kMaxParity];
     for (size_t i = 0; i < r; ++i) {
         uint8_t acc = 0;
         for (size_t j = 0; j <= i && j <= L; ++j) {
@@ -1612,11 +1826,16 @@ int SPLDSL_RAM_FUNC(ReedSolomon::decode)(uint8_t* codeword, size_t n, size_t r) 
     }
 
     // Verify all syndromes are now zero.
-    for (size_t i = 0; i < r; ++i) {
+    {
+        uint8_t s0 = 0;
+        for (size_t j = 0; j < n; ++j) s0 ^= codeword[j];
+        if (s0 != 0) return -1;
+    }
+    for (size_t i = 1; i < r; ++i) {
         uint8_t eval = 0;
-        uint8_t root = g.exp[i];
+        const uint8_t* exp_i = exp_tbl + i;
         for (size_t j = 0; j < n; ++j) {
-            eval = static_cast<uint8_t>(g.mul(eval, root) ^ codeword[j]);
+            eval = static_cast<uint8_t>((eval ? exp_i[log_tbl[eval]] : 0u) ^ codeword[j]);
         }
         if (eval != 0) return -1;
     }

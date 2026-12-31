@@ -52,6 +52,7 @@ PicoFddHal::PicoFddHal(bool is_atu_c, uint tx_pos_gpio, uint tx_neg_gpio, uint r
       adc_input_(rx_pos_gpio - 26) {}
 
 bool PicoFddHal::init() {
+    if (inited_) return true;
     pio_offset_ = pio_add_program(pio_, &line_tx_program);
     sm_ = pio_claim_unused_sm(pio_, true);
 
@@ -61,7 +62,7 @@ bool PicoFddHal::init() {
     sm_config_set_out_shift(&c, true, true, 32); // Shift right, autopull at 32 bits (16 pairs/word)
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
 
-    // 138.0 MHz system clock: div 3.90625 -> 35.328 MHz (G.994.1), div 1.953125 -> 70.656 MHz (DMT).
+    // 138.0 MHz system clock: div 3.90625 -> 35.328 MHz PDM (2.208 MHz words).
     sm_config_set_clkdiv(&c, 3.90625f);
     pio_sm_init(pio_, sm_, pio_offset_, &c);
 
@@ -73,8 +74,25 @@ bool PicoFddHal::init() {
     tx_dma_chan_ = dma_claim_unused_channel(true);
     rx_dma_chan_ = dma_claim_unused_channel(true);
 
+    inited_ = true;
     set_offline();
     return true;
+}
+
+void PicoFddHal::deinit() {
+    if (!inited_) return;
+    set_offline();
+    if (tx_dma_chan_ >= 0) {
+        dma_channel_unclaim(tx_dma_chan_);
+        tx_dma_chan_ = -1;
+    }
+    if (rx_dma_chan_ >= 0) {
+        dma_channel_unclaim(rx_dma_chan_);
+        rx_dma_chan_ = -1;
+    }
+    pio_sm_unclaim(pio_, sm_);
+    pio_remove_program(pio_, &line_tx_program, pio_offset_);
+    inited_ = false;
 }
 
 void PicoFddHal::set_offline() {
@@ -101,8 +119,9 @@ void SPLDSL_RAM_FUNC(PicoFddHal::set_block_sizes)(size_t tx_samples, size_t rx_s
         // TX and RX share the same crystal clock domain in DMT mode; always match
         // the HAL RX block duration exactly to the TX block duration so mismatched
         // tx_cp_/rx_cp_ transitions never overflow the RX ring or stall TX DMA.
+        // ATU-C TX is 1.104 MHz (272/256 -> *3/8 = 102/96); ATU-R TX is 552 kHz (136/128 -> *3/4 = 102/96).
         rx_block_samples_ = is_atu_c_ ? (tx_block_samples_ * 3u / 8u)
-                                      : (tx_block_samples_ * 3u / 2u);
+                                      : (tx_block_samples_ * 3u / 4u);
     } else if (rx_samples > 0) {
         rx_block_samples_ = rx_samples;
     }
@@ -117,9 +136,9 @@ void PicoFddHal::configure_phase(bool g994_mode) {
         words_per_sample_ = is_atu_c_ ? 2u : 4u; // 35.328 MHz PDM (2.208 MHz words) on both endpoints
         rx_block_samples_ = g994::kRxBlock;
     } else {
-        tx_block_samples_ = is_atu_c_ ? g992::kDsSymLen : g992::kUsSymLen; // 272 / 68 samples
-        words_per_sample_ = is_atu_c_ ? 2u : 8u;  // 35.328 MHz PDM (2.208 MHz words) on both endpoints
-        rx_block_samples_ = g992::kRx414SymLen;   // 102 samples @ 414 kHz (Zone-1 FDD)
+        tx_block_samples_ = is_atu_c_ ? g992::kDsSymLen : g992::kUs552SymLen; // 272 @ 1.104 MHz / 136 @ 552 kHz
+        words_per_sample_ = is_atu_c_ ? 2u : 4u; // 35.328 MHz PDM (2.208 MHz words) on both endpoints
+        rx_block_samples_ = g992::kRx414SymLen;  // 102 samples @ 414 kHz (Zone-1 FDD)
     }
 
     // 138.000 MHz system clock (125 * 1.104 MHz, 0 ppm exact):
@@ -221,12 +240,12 @@ void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_16bit_ring)(const int16_t* samples_q
             size_t i = 0;
             if (store_ref) {
                 for (; i + 1u < chunk; i += 2u) {
-                    const int32_t s0 = src[0];
-                    const int32_t s1 = src[1];
+                    const uint32_t spair = *reinterpret_cast<const uint32_t*>(src);
                     src += 2;
-                    rdst[0] = static_cast<int16_t>(s0);
-                    rdst[1] = static_cast<int16_t>(s1);
+                    *reinterpret_cast<uint32_t*>(rdst) = spair;
                     rdst += 2;
+                    const int32_t s0 = static_cast<int16_t>(spair & 0xFFFFu);
+                    const int32_t s1 = static_cast<int16_t>(spair >> 16);
                     const uint32_t x0 = static_cast<uint32_t>(s0 + 32768) >> 2;
                     const uint32_t x1 = static_cast<uint32_t>(s1 + 32768) >> 2;
                     residual += (prev + x0) >> 1;
@@ -269,24 +288,52 @@ void SPLDSL_RAM_FUNC(PicoFddHal::expand_pdm_16bit_ring)(const int16_t* samples_q
             rem -= chunk;
         }
     } else if (wps == 4u) {
-        // Slave G.994.1 (552 kHz -> 2.208 MHz words, 35.328 MHz PDM).
+        // Slave G.994.1 & Slave 552 kHz DMT (552 kHz -> 2.208 MHz words, 35.328 MHz PDM).
+        // In DMT mode (!g994_mode_), also populate the 1.104 MHz linear echo reference ring
+        // (2 ref samples per 552 kHz TX sample = exact 2 PDM words per ref sample).
+        const bool store_ref = !g994_mode_;
         const int16_t* src = samples_q15;
         size_t rem = count;
         while (rem > 0) {
             size_t chunk = (kTxRingWords - wr) >> 2;
+            if (store_ref) {
+                const size_t ref_chunk = (kTxRefSamples - ref_wr) >> 1;
+                if (ref_chunk < chunk) chunk = ref_chunk;
+            }
             if (chunk > rem) chunk = rem;
             uint32_t* dst = &tx_ring_[wr];
-            for (size_t i = 0; i < chunk; ++i) {
-                const int32_t s = *src++;
-                const uint32_t x = static_cast<uint32_t>(s + 32768) >> 2;
-                const uint32_t m = (prev + x) >> 1;
-                residual += m; const uint32_t w0 = lut[residual >> 10]; residual &= 1023u;
-                residual += m; const uint32_t w1 = lut[residual >> 10]; residual &= 1023u;
-                residual += x; const uint32_t w2 = lut[residual >> 10]; residual &= 1023u;
-                residual += x; const uint32_t w3 = lut[residual >> 10]; residual &= 1023u;
-                dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
-                dst += 4;
-                prev = x;
+            if (store_ref) {
+                int16_t* rdst = &tx_ref_ring_[ref_wr];
+                for (size_t i = 0; i < chunk; ++i) {
+                    const int32_t s = *src++;
+                    rdst[0] = static_cast<int16_t>((prev_s + s) >> 1);
+                    rdst[1] = static_cast<int16_t>(s);
+                    rdst += 2;
+                    prev_s = s;
+                    const uint32_t x = static_cast<uint32_t>(s + 32768) >> 2;
+                    const uint32_t m = (prev + x) >> 1;
+                    residual += m; const uint32_t w0 = lut[residual >> 10]; residual &= 1023u;
+                    residual += m; const uint32_t w1 = lut[residual >> 10]; residual &= 1023u;
+                    residual += x; const uint32_t w2 = lut[residual >> 10]; residual &= 1023u;
+                    residual += x; const uint32_t w3 = lut[residual >> 10]; residual &= 1023u;
+                    dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+                    dst += 4;
+                    prev = x;
+                }
+                ref_wr = (ref_wr + (chunk << 1)) & (kTxRefSamples - 1u);
+            } else {
+                for (size_t i = 0; i < chunk; ++i) {
+                    const int32_t s = *src++;
+                    const uint32_t x = static_cast<uint32_t>(s + 32768) >> 2;
+                    const uint32_t m = (prev + x) >> 1;
+                    residual += m; const uint32_t w0 = lut[residual >> 10]; residual &= 1023u;
+                    residual += m; const uint32_t w1 = lut[residual >> 10]; residual &= 1023u;
+                    residual += x; const uint32_t w2 = lut[residual >> 10]; residual &= 1023u;
+                    residual += x; const uint32_t w3 = lut[residual >> 10]; residual &= 1023u;
+                    dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+                    dst += 4;
+                    prev = x;
+                }
             }
             wr = (wr + (chunk << 2)) & (kTxRingWords - 1u);
             rem -= chunk;

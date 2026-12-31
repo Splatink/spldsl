@@ -95,6 +95,8 @@ void MacTdd::reset_to_dialing(ResetReason reason, uint64_t now_us) {
     showtime_since_us_ = 0;
     if (cfg_.role != NodeRole::Slave) {
         phy_mode_ = cfg_.phy_mode;
+    } else if (cfg_.operating_mode == OperatingMode::Css) {
+        phy_mode_ = PhyMode::Css;
     } else {
         phy_mode_ = PhyMode::Dmt;
     }
@@ -172,7 +174,8 @@ bool MacTdd::set_config(const ModemConfig& cfg) {
                          (cfg.snr_margin_db != cfg_.snr_margin_db) ||
                          (cfg.max_mod_bits != cfg_.max_mod_bits) ||
                          (cfg.tone_mask != cfg_.tone_mask) ||
-                         (cfg.phy_mode != cfg_.phy_mode);
+                         (cfg.phy_mode != cfg_.phy_mode) ||
+                         (cfg.operating_mode != cfg_.operating_mode);
     bool voice_changed = (cfg.voice_codec_policy != cfg_.voice_codec_policy);
     cfg_ = cfg;
     if (needs_retrain) {

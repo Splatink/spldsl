@@ -9,7 +9,7 @@ namespace spldsl {
 
 struct PersistedConfig {
     static constexpr uint32_t kMagic = 0x53504C43u; // "SPLC"
-    static constexpr uint16_t kVersion = 5;
+    static constexpr uint16_t kVersion = 6;
     static constexpr size_t kHostnameBytes = 25;
 
     uint32_t magic = kMagic;
@@ -22,7 +22,7 @@ struct PersistedConfig {
     uint8_t max_mod_bits = 6;
     uint8_t sra_enabled = 1;
     uint8_t phy_mode = static_cast<uint8_t>(PhyMode::Dmt);
-    uint8_t padding = 0; // Deterministic padding for CRC comparisons.
+    uint8_t operating_mode = static_cast<uint8_t>(OperatingMode::Glite);
     uint32_t tone_mask = kDefaultToneMask;
     uint32_t tdd_slot_us = 120000;
     uint32_t stats_interval_us = 250000;
@@ -43,7 +43,6 @@ struct PersistedConfig {
         magic = kMagic;
         version = kVersion;
         reserved = 0;
-        padding = 0;
         hostname[kHostnameBytes - 1] = '\0';
         crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
     }
@@ -54,8 +53,9 @@ struct PersistedConfig {
             return false;
         }
         if (snr_margin_db > 12) return false;
-        if (max_mod_bits != 1 && max_mod_bits != 2 && max_mod_bits != 4 && max_mod_bits != 6) return false;
+        if (max_mod_bits < 1 || max_mod_bits > 8) return false;
         if (phy_mode > static_cast<uint8_t>(PhyMode::Css)) return false;
+        if (operating_mode > static_cast<uint8_t>(OperatingMode::Auto)) return false;
         if (tdd_slot_us < 50000 || tdd_slot_us > 500000) return false;
         if (stats_interval_us < 100000 || stats_interval_us > 2000000) return false;
         uint32_t expected = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
@@ -70,6 +70,7 @@ struct PersistedConfig {
         cfg.max_mod_bits = max_mod_bits;
         cfg.sra_enabled = (sra_enabled != 0);
         cfg.phy_mode = static_cast<PhyMode>(phy_mode);
+        cfg.operating_mode = static_cast<OperatingMode>(operating_mode);
         cfg.tone_mask = tone_mask & kDefaultToneMask;
         cfg.tdd_slot_us = tdd_slot_us;
         cfg.stats_interval_us = stats_interval_us;
@@ -88,6 +89,7 @@ struct PersistedConfig {
         out.max_mod_bits = cfg.max_mod_bits;
         out.sra_enabled = cfg.sra_enabled ? 1 : 0;
         out.phy_mode = static_cast<uint8_t>(cfg.phy_mode);
+        out.operating_mode = static_cast<uint8_t>(cfg.operating_mode);
         out.tone_mask = cfg.tone_mask & kDefaultToneMask;
         out.tdd_slot_us = cfg.tdd_slot_us;
         out.stats_interval_us = cfg.stats_interval_us;

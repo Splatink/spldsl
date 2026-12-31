@@ -75,6 +75,33 @@ enum class PhyMode : uint8_t {
     Css = 1,     // Chirp Spread Spectrum (extreme-condition PHY)
 };
 
+enum class OperatingMode : uint8_t {
+    Glite  = 0,  // ITU-T G.994.1 + G.992.2 (G.lite Annex A) full-duplex DMT
+    Spldsl = 1,  // SPLDSL custom TDD-DMT / OFDM (250 kHz, 26 tones)
+    Css    = 2,  // SPLDSL Chirp Spread Spectrum (SF4)
+    Auto   = 3,  // Slave-only: auto-detect between G.lite and SPLDSL/CSS
+};
+
+inline const char* operating_mode_cli_name(OperatingMode m) {
+    switch (m) {
+        case OperatingMode::Glite:  return "glite";
+        case OperatingMode::Spldsl: return "spldsl";
+        case OperatingMode::Css:    return "css";
+        case OperatingMode::Auto:   return "auto";
+        default:                    return "glite";
+    }
+}
+
+inline const char* operating_mode_display_name(OperatingMode m) {
+    switch (m) {
+        case OperatingMode::Glite:  return "ITU-T G.992.2 (G.lite)";
+        case OperatingMode::Spldsl: return "SPLDSL TDD-DMT";
+        case OperatingMode::Css:    return "SPLDSL CSS (SF4)";
+        case OperatingMode::Auto:   return "Auto";
+        default:                    return "ITU-T G.992.2 (G.lite)";
+    }
+}
+
 inline const char* phy_mode_cli_name(PhyMode m) {
     switch (m) {
         case PhyMode::Dmt:     return "dmt";
@@ -167,7 +194,8 @@ struct ModemConfig {
     uint8_t max_mod_bits = 6;            // Max constellation order per tone (1, 2, 4, 6)
     bool sra_enabled = true;             // Showtime Seamless Rate Adaptation (bit-swapping)
     uint32_t tone_mask = kDefaultToneMask; // Allowed data tone bitmask (bits 2..29)
-    PhyMode phy_mode = PhyMode::Dmt;        // Master-selected PHY mode (default: DMT)
+    PhyMode phy_mode = PhyMode::Dmt;        // Master-selected TDD PHY mode (DMT or CSS)
+    OperatingMode operating_mode = OperatingMode::Glite; // Active line operating mode (glite|spldsl|css|auto)
     VoiceCodecPolicy voice_codec_policy = VoiceCodecPolicy::Auto; // Master-authoritative voice codec
 };
 

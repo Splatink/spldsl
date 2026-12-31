@@ -66,11 +66,23 @@ enum class AtmUserTag : uint8_t {
     SpeedCtl  = 0x06,
 };
 
+enum class DropReason : uint8_t {
+    None = 0,
+    SyncLoss = 1,
+    AtmNoSync = 2,
+    InitTimeout = 3,
+    BadParams = 4,
+    UserRetrain = 5,
+};
+
+const char* drop_reason_name(DropReason r);
+
 struct G992Config {
     bool is_atu_c = true;
     int16_t* medley_cache = nullptr;
     size_t medley_capacity = 0;
     bool rx_414k = false;
+    bool tx_552k = false; // 2x oversampled ATU-R TX (552 kHz, 128-pt IFFT) to eliminate 276 kHz image
     bool admin_up = true;
     uint8_t target_snr_margin_db = 6;
     uint8_t max_bits_per_tone = 6;
@@ -84,13 +96,22 @@ struct G992Telemetry {
     g994::State g994_state = g994::State::Idle;
     LinkState link_state = LinkState::Idle;
     bool is_atu_c = true;
+    bool narrow_profile = false;
     uint32_t tx_bitrate_bps = 0;
     uint32_t rx_bitrate_bps = 0;
     uint8_t tx_active_tones = 0;
     uint8_t rx_active_tones = 0;
     uint8_t max_mod_bits = 0;
+    uint8_t k_tx = 0;
+    uint8_t r_tx = 0;
+    uint8_t k_rx = 0;
+    uint8_t r_rx = 0;
+    uint16_t bits_per_sym_tx = 0;
+    uint16_t bits_per_sym_rx = 0;
     float snr_db = 0.0f;
     float attenuation_db = 0.0f;
+    uint8_t peer_att_db = 0;
+    uint8_t peer_margin_db = 0;
     uint32_t superframes_tx = 0;
     uint32_t superframes_rx = 0;
     uint32_t crc8_errors = 0;
@@ -100,6 +121,8 @@ struct G992Telemetry {
     uint32_t atm_idle_cells = 0;
     uint32_t atm_hec_errors = 0;
     bool atm_sync = false;
+    uint32_t rx_sync_fails = 0;
+    DropReason last_drop_reason = DropReason::None;
     uint8_t bits_tx[kDsNumTones] = {};
     uint8_t bits_rx[kDsNumTones] = {};
     uint8_t snr_per_tone_q2[kDsNumTones] = {};
@@ -140,14 +163,22 @@ public:
     uint32_t prof_us(size_t idx) const { return idx < 4 ? prof_us_[idx] : 0; }
     uint8_t init_crc_pass() const { return init_crc_pass_; }
     uint8_t init_crc_fail() const { return init_crc_fail_; }
-    uint8_t diag_bits_tx() const { return bits_per_sym_tx_; }
-    uint8_t diag_bits_rx() const { return bits_per_sym_rx_; }
+    uint16_t diag_bits_tx() const { return bits_per_sym_tx_; }
+    uint16_t diag_bits_rx() const { return bits_per_sym_rx_; }
     float diag_corr() const { return diag_corr_; }
     uint32_t diag_preamble_ok() const { return diag_preamble_ok_; }
     uint32_t diag_rms_pre() const { return diag_rms_pre_; }
     uint32_t diag_rms_post() const { return diag_rms_post_; }
     int8_t diag_echo_lag() const { return diag_echo_lag_; }
     uint16_t diag_echo_rms() const { return diag_echo_rms_; }
+
+    // Status LED and auto-mode probing hooks
+    uint64_t showtime_since_us() const { return showtime_since_us_; }
+    uint8_t last_failure_code() const { return last_failure_code_; }
+    uint32_t last_failure_seq() const { return last_failure_seq_; }
+    uint64_t last_data_activity_us() const { return last_data_activity_us_; }
+    DropReason last_drop_reason() const { return last_drop_reason_; }
+    bool has_peer_activity() const;
 
     void on_host_tx_write(const uint8_t* data, size_t len, uint64_t now_us = 0);
     void tick(uint64_t now_us);
@@ -161,6 +192,7 @@ public:
 
     G992Telemetry telemetry() const;
     StatsSnapshot to_stats_snapshot() const;
+    StatsSnapshot to_stats_snapshot(const G992Telemetry& t) const;
     const uint8_t* tx_bits_table() const { return bits_tx_; }
     const uint8_t* rx_bits_table() const { return bits_rx_; }
     const g994::HandshakeSession& g994_session() const { return g994_session_; }
@@ -288,7 +320,9 @@ private:
     int16_t tx_cache_[kDsSymLen] = {};
     int16_t reverb_cache_[2][kDsSymLen] = {};
     bool reverb_cache_valid_[2] = {};
-    int8_t tx_sync_sign_ = 0; // +1 = +reverb, -1 = -reverb, 0 = normal synthesis
+    int16_t showtime_sync_cache_[kDsSymLen] = {};
+    bool showtime_sync_cache_valid_ = false;
+    int8_t tx_sync_sign_ = 0; // +1 = +reverb, -1 = -reverb, 2 = showtime sync, 0 = normal synthesis
     uint8_t tx_cache_kind_ = 0;
     bool tx_cache_cp_ = false;
     uint64_t (*prof_now_us_)() = nullptr;
@@ -331,6 +365,7 @@ private:
     bool cp_track_init_ = false;
     int16_t cleaned_buf_[kDsSymLen] = {};
     ComplexF h_est_[kDsNumTones] = {};
+    float h_ref_m2_[kDsNumTones] = {};
     ComplexF feq_[kDsNumTones] = {};
     ComplexF feq_showtime_[kDsNumTones] = {};
     float snr_acc_sig_[kDsNumTones] = {};
@@ -364,6 +399,7 @@ private:
     uint32_t r_phase_syms_ = 0;
     uint32_t tx_syms_ = 0;
     uint32_t rx_syms_ = 0;
+    uint32_t init_total_syms_ = 0;
     RPhase r_rx_phase_ = RPhase::None;
     uint32_t r_rx_syms_ = 0;
     uint8_t c_segue_confirm_ = 0;
@@ -425,14 +461,26 @@ private:
     uint8_t bits_rx_[kDsNumTones] = {};
     uint16_t gain_tx_[kDsNumTones] = {};
     uint16_t gain_rx_[kDsNumTones] = {};
+    float gain_tx_f_[kDsNumTones] = {};
     float inv_gain_rx_[kDsNumTones] = {};
     uint16_t gsync_tx_ = kNominalGainQ11;
     uint16_t gsync_rx_ = kNominalGainQ11;
+    void record_drop(DropReason reason);
+    void retrain_with_reason(DropReason reason);
+    void update_rate_options_ra();
+
     uint8_t k_tx_ = 1, k_rx_ = 1;
     uint8_t r_tx_ = 4, r_rx_ = 4;
-    uint8_t bits_per_sym_tx_ = 0, bits_per_sym_rx_ = 0;
+    uint16_t bits_per_sym_tx_ = 0, bits_per_sym_rx_ = 0;
     uint8_t bytes_per_sym_tx_ = 0, bytes_per_sym_rx_ = 0;
     bool tx_params_ready_ = false, rx_params_ready_ = false;
+    uint64_t now_us_ = 0;
+    uint64_t showtime_since_us_ = 0;
+    uint64_t last_data_activity_us_ = 0;
+    uint8_t last_failure_code_ = 0;
+    uint32_t last_failure_seq_ = 0;
+    DropReason last_drop_reason_ = DropReason::None;
+    bool g994_heard_peer_ = false;
 
     // Showtime framing
     uint8_t sf_sym_tx_ = 0;
@@ -489,6 +537,7 @@ private:
     // Telemetry & link-loss tracking
     uint32_t sf_tx_total_ = 0;
     uint32_t unsynced_frames_ = 0;
+    uint32_t showtime_acq_syms_ = 0;
     uint32_t sf_rx_total_ = 0;
     uint32_t crc8_errors_ = 0;
     uint32_t rs_corrected_ = 0;

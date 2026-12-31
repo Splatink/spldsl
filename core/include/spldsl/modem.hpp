@@ -84,6 +84,9 @@ private:
     uint32_t last_tx_dur_us_ = 0;
     uint32_t last_demod_us_ = 0;
     SpeedTestState last_reported_st_state_ = SpeedTestState::Idle;
+    bool pending_ping_active_ = false;
+    uint16_t pending_ping_seq_ = 0;
+    uint8_t pending_ping_id_ = 0;
 };
 
 } // namespace spldsl

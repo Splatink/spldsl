@@ -60,6 +60,7 @@ void PicoLineHal::set_rx_window_samples(size_t samples) {
 }
 
 bool PicoLineHal::init() {
+    if (inited_) return true;
     pio_offset_ = pio_add_program(pio_, &line_tx_program);
     sm_ = pio_claim_unused_sm(pio_, true);
     pio_sm_config c = line_tx_program_get_default_config(pio_offset_);
@@ -84,8 +85,26 @@ bool PicoLineHal::init() {
     // Claim unused DMA channels for ADC RX and PIO1 Differential Sigma-Delta TX.
     dma_chan_ = dma_claim_unused_channel(true);
     tx_dma_chan_ = dma_claim_unused_channel(true);
+    inited_ = true;
     set_line_high_z();
     return true;
+}
+
+void PicoLineHal::deinit() {
+    if (!inited_) return;
+    set_line_high_z();
+    if (tx_dma_chan_ >= 0) {
+        dma_channel_abort(tx_dma_chan_);
+        dma_channel_unclaim(tx_dma_chan_);
+        tx_dma_chan_ = -1;
+    }
+    if (dma_chan_ >= 0) {
+        dma_channel_unclaim(dma_chan_);
+        dma_chan_ = -1;
+    }
+    pio_sm_unclaim(pio_, sm_);
+    pio_remove_program(pio_, &line_tx_program, pio_offset_);
+    inited_ = false;
 }
 
 void PicoLineHal::start_adc_dma() {

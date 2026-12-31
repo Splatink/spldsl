@@ -84,6 +84,12 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
                         data[cfgpkt::kVoicePolicy] <= static_cast<uint8_t>(VoiceCodecPolicy::Codec2_450)) {
                         cfg.voice_codec_policy = static_cast<VoiceCodecPolicy>(data[cfgpkt::kVoicePolicy]);
                     }
+                    if (len >= cfgpkt::kOperatingMode + 1 &&
+                        data[cfgpkt::kOperatingMode] <= static_cast<uint8_t>(OperatingMode::Auto)) {
+                        cfg.operating_mode = static_cast<OperatingMode>(data[cfgpkt::kOperatingMode]);
+                        if (cfg.operating_mode == OperatingMode::Css) cfg.phy_mode = PhyMode::Css;
+                        else if (cfg.operating_mode == OperatingMode::Spldsl) cfg.phy_mode = PhyMode::Dmt;
+                    }
                     set_config(cfg);
                 } else if (action <= 1) {
                     if (data[2] == 1 || data[2] == 2) {
@@ -95,6 +101,18 @@ void Modem::on_ble_tx_write(const uint8_t* data, size_t len) {
                         retrain();
                     }
                 }
+            }
+            break;
+        }
+        case BleMsgType::Ping: {
+            if (len >= 2) {
+                uint8_t id = data[1];
+                uint16_t seq = static_cast<uint16_t>(0x0180u | (id & 0x7Fu));
+                uint8_t pay[5] = {0x05u, 'P', 'I', 'N', id};
+                pending_ping_active_ = true;
+                pending_ping_seq_ = seq;
+                pending_ping_id_ = id;
+                mac_.enqueue_text(seq, pay, sizeof(pay));
             }
             break;
         }
@@ -223,8 +241,11 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
         }
     }
     const bool is_master = (mac_.config().role != NodeRole::Slave);
+    const bool slave_auto_phy = !is_master &&
+                                (mac_.config().operating_mode == OperatingMode::Auto ||
+                                 mac_.config().operating_mode == OperatingMode::Glite);
     const bool css_possible = (mac_.phy_mode() == PhyMode::Css) ||
-                              (!is_master && mac_.link_state() != LinkState::Showtime);
+                              (slave_auto_phy && mac_.link_state() != LinkState::Showtime);
     const uint32_t min_vpp = css_possible ? 32u : 100u;
     const uint32_t min_slope = css_possible ? 2u : 4u;
     if (static_cast<uint32_t>(max_v - min_v) < min_vpp || sum_abs_diff < (count - 1) * min_slope) {
@@ -331,7 +352,7 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
 
     const bool css_first = cur_phy == PhyMode::Css;
     const bool decoded = css_first ? try_css() : try_dmt();
-    if (!decoded && !is_master &&
+    if (!decoded && slave_auto_phy &&
         (fail_stage <= 2 || mac_.link_state() == LinkState::Idle ||
          mac_.link_state() == LinkState::Dialing)) {
         // An unsuccessful probe must not replace the active decoder's CRC
@@ -366,10 +387,20 @@ bool Modem::process_rx_adc(const uint16_t* adc_samples, size_t count) {
     bool accepted = mac_.on_rx_frame(
         rx_payload, rx_payload_len, snr_tone_ptr, now_us,
         [this](uint16_t seq, const uint8_t* txt, size_t tlen) {
+            // Internal TDD ping probe: ARQ ACK handles the echo reply; never show as chat text.
+            if (tlen == 5 && txt[0] == 0x05u && txt[1] == 'P' && txt[2] == 'I' && txt[3] == 'N') {
+                return;
+            }
             size_t n = make_ble_text_packet(seq, txt, tlen, host_pkt_buf_, sizeof(host_pkt_buf_));
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         },
         [this](uint16_t seq) {
+            if (pending_ping_active_ && seq == pending_ping_seq_) {
+                pending_ping_active_ = false;
+                uint8_t pkt[2] = {static_cast<uint8_t>(BleMsgType::Ping), pending_ping_id_};
+                ble_hal_.send_rx_notification(pkt, sizeof(pkt));
+                return;
+            }
             size_t n = make_ble_text_ack_packet(seq, host_pkt_buf_, sizeof(host_pkt_buf_));
             if (n > 0) ble_hal_.send_rx_notification(host_pkt_buf_, n);
         },

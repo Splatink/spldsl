@@ -24,6 +24,7 @@ public:
                         uint rx_pos_gpio = 26);
 
     bool init();
+    void deinit();
 
     // Switch between G.994.1 (539.0625 baud) and G.992.2 DMT (4058.8235 sym/s, 246.377 us).
     void configure_phase(bool g994_mode);
@@ -57,6 +58,7 @@ private:
     bool is_atu_c_ = true;
     bool g994_mode_ = true;
     bool running_ = false;
+    bool inited_ = false;
 
     uint tx_pos_gpio_;
     uint tx_neg_gpio_;

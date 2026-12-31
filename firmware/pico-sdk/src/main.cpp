@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
 #include "hardware/pwm.h"
@@ -26,13 +27,18 @@ namespace {
 
 constexpr uint kStatusLedGpio = 15;
 constexpr uint kBuzzerGpio = 14;
+constexpr uint32_t kTddSysClockKhz = 128000;
+constexpr uint64_t kAutoProbeDwellUs = 4500000ULL; // 4.5 s per engine when Slave is in Auto mode
 
 #if SPLDSL_IS_MASTER
 // 1 MHz PWM tick gives exact 50% square waves from ~16 Hz to 20 kHz with a 16-bit wrap.
-// A square wave drives the passive piezo much louder than a shaped sine, so the
-// tone callback only reprograms wrap/level — no ISR or LUT needed.
 uint g_buzzer_slice = 0;
 uint g_buzzer_chan = 0;
+
+void update_buzzer_clkdiv() {
+    float clkdiv = static_cast<float>(clock_get_hz(clk_sys)) / 1000000.0f;
+    pwm_set_clkdiv(g_buzzer_slice, clkdiv);
+}
 
 void init_buzzer_pwm() {
     gpio_set_function(kBuzzerGpio, GPIO_FUNC_PWM);
@@ -99,30 +105,35 @@ private:
     volatile size_t tail_ = 0;
 };
 
-// Lock-free double-buffered latest-stats mailbox (producer = Core 1, consumer = Core 0).
-class StatsMailbox {
+struct TelemetryBundle {
+    spldsl::StatsSnapshot snap = {};
+    spldsl::PhyCounters phy = {};
+};
+
+// Lock-free double-buffered latest-telemetry mailbox (producer = Core 1, consumer = Core 0).
+class TelemetryMailbox {
 public:
-    void publish(const spldsl::StatsSnapshot& snap) {
+    void publish(const TelemetryBundle& bundle) {
         uint32_t next_idx = active_idx_ ^ 1u;
-        snap_[next_idx] = snap;
+        buf_[next_idx] = bundle;
         __dmb();
         active_idx_ = next_idx;
         ++seq_;
     }
 
-    bool consume(spldsl::StatsSnapshot& out_snap, uint32_t& last_seq) const {
+    bool consume(TelemetryBundle& out, uint32_t& last_seq) const {
         uint32_t s = seq_;
         if (s == last_seq) return false;
         __dmb();
         uint32_t idx = active_idx_;
-        out_snap = snap_[idx];
+        out = buf_[idx];
         __dmb();
         last_seq = s;
         return true;
     }
 
 private:
-    spldsl::StatsSnapshot snap_[2] = {};
+    TelemetryBundle buf_[2] = {};
     volatile uint32_t active_idx_ = 0;
     volatile uint32_t seq_ = 0;
 };
@@ -131,104 +142,350 @@ private:
 static uint32_t g_core1_stack[6144]; // 24,576 bytes
 
 spldsl::pico::PicoClockHal g_clock_hal;
-spldsl::pico::PicoFddHal g_fdd_hal(SPLDSL_IS_MASTER != 0, 20, 21, 26);
 
 // Control/CLI SPSC rings (Core 0 <-> Core 1).
 SpscPacketRing<8, 256> g_c0_to_c1_tx;
 SpscPacketRing<8, 256> g_c1_to_c0_rx;
+TelemetryMailbox g_c1_to_c0_telemetry;
 
-StatsMailbox g_c1_to_c0_stats;
-volatile uint8_t g_live_link_state = 0; // LinkState::Idle
-volatile uint32_t g_showtime_since_ms = 0;   // Showtime entry time in ms (0 when not in Showtime)
-volatile uint8_t g_failure_code = 0;         // Last link failure code for the status LED (0 = none)
-volatile uint32_t g_failure_seq = 0;         // Incremented by Core 1 on every new failure
-volatile uint32_t g_data_activity_ms = 0;    // Last Showtime payload TX/RX in ms (0 = never)
-volatile uint32_t g_fail_stages[7] = {};
-volatile uint32_t g_g994_pwr[4] = {};
-volatile uint32_t g_adc_overs = 0;
-volatile uint32_t g_tx_stalls = 0;
-volatile uint32_t g_tx_dur_us = 0;
-volatile uint32_t g_demod_us = 0;
-volatile uint32_t g_demod_max_us = 0;
-volatile uint32_t g_rx_slips = 0;
-volatile uint8_t g_active_snr_margin = 2;
-volatile uint8_t g_active_max_mod = 6;
-volatile uint32_t g_active_tone_mask = spldsl::kDefaultToneMask;
-// Active RX band behind the packed per-tone telemetry, published by Core 1 so that Core 0
-// never reads modem state directly. Slot i of the snapshot is tone (rx_first_tone + i).
-volatile uint32_t g_rx_sample_rate_hz = 0;
-volatile uint32_t g_rx_fft_n = 0;
-volatile uint16_t g_rx_first_tone = 0;
-volatile uint16_t g_rx_num_tones = 0;
-volatile uint16_t g_rx_pilot_tone = 0;
+// Live StatusLed values published by Core 1 for Core 0's GPIO15 LED driver.
+volatile uint8_t g_live_link_state = 0;
+volatile uint32_t g_showtime_since_ms = 0;
+volatile uint8_t g_failure_code = 0;
+volatile uint32_t g_failure_seq = 0;
+volatile uint32_t g_data_activity_ms = 0;
+
+// Lock-free clk_sys switch handshake (Core 1 requests new kHz -> Core 0 applies and clears to 0).
+volatile uint32_t g_clk_req_khz = 0;
+volatile uint32_t g_current_clk_khz = spldsl::pico::kG992SysClockKhz;
+
 spldsl::ModemConfig g_boot_modem_cfg = {};
-// Telemetry publish interval, updated from the CLI while running.
-volatile uint32_t g_stats_interval_us = 250000;
 
 void core1_host_rx_cb(const uint8_t* data, size_t len, void* /*user*/) {
     g_c1_to_c0_rx.push(data, len);
 }
 
-// Apply one extended line-config packet built by SerialConsole::action_apply_config().
-// Field offsets come from spldsl::cfgpkt so both sides of the wire format stay aligned.
-// Only fields the ITU-T G.992.2 transceiver actually models are applied here. That build is
-// full-duplex with a profile-negotiated band and a build-time role, so the legacy
-// sra_enabled, tone_mask, tdd_slot_ms, phy_mode and voice_codec_policy fields are
-// deliberately ignored; the CLI grammar does not offer those commands.
-void apply_extended_config(spldsl::g992::G992Modem& modem, const uint8_t* pkt, size_t len) {
-    if (len < spldsl::cfgpkt::kVoicePolicy + 1) return;
-
-    auto c = modem.config();
-
-    const bool admin_up = (pkt[spldsl::cfgpkt::kAdminUp] != 0);
-    if (admin_up != c.admin_up) c.admin_up = admin_up;
-
-    c.target_snr_margin_db = std::min<uint8_t>(pkt[spldsl::cfgpkt::kSnrMarginDb], 12);
-
-    // G.992.2 loads 2..8 bits/tone. The CLI only offers values inside that range on this
-    // build, so anything else is refused instead of being substituted.
-    const uint8_t mb = pkt[spldsl::cfgpkt::kMaxModBits];
-    if (mb >= spldsl::g992::kMinToneBits && mb <= spldsl::g992::kMaxToneBits) {
-        c.max_bits_per_tone = mb;
+// Host proxy for SPLDSL TDD/CSS Modem -> Core 0 SPSC rings and TelemetryMailbox.
+class Core1HostProxy : public spldsl::IBleHal {
+public:
+    bool send_rx_notification(const uint8_t* data, size_t len) override {
+        return g_c1_to_c0_rx.push(data, len);
     }
-    modem.set_config(c);
+    bool send_stats_notification(const uint8_t* /*data*/, size_t /*len*/) override {
+        has_new_snap = true;
+        return true;
+    }
+    bool has_new_snap = false;
+};
 
-    // stats_interval_ms drives the Core 0 -> CLI telemetry publish rate.
-    const uint16_t st_ms = static_cast<uint16_t>(pkt[spldsl::cfgpkt::kStatsIntervalMs]) |
-                           (static_cast<uint16_t>(pkt[spldsl::cfgpkt::kStatsIntervalMs + 1]) << 8);
-    g_stats_interval_us = std::clamp<uint32_t>(st_ms, 100u, 2000u) * 1000u;
-}
-
-// Core 1: Dedicated real-time ITU-T G.994.1 + G.992.2 (G.lite Annex A) full-duplex modem.
-void SPLDSL_RAM_FUNC(core1_entry)() {
-    multicore_lockout_victim_init();
-    g_fdd_hal.init();
-
-    spldsl::g992::G992Config gcfg{};
-    gcfg.is_atu_c = (SPLDSL_IS_MASTER != 0);
-    static int16_t training[SPLDSL_IS_MASTER ? (511 * spldsl::g992::kDsFftN) : (63 * spldsl::g992::kUsFftN)];
-    gcfg.medley_cache = training;
-    gcfg.medley_capacity = sizeof(training) / sizeof(training[0]);
-    gcfg.rx_414k = true;
-    gcfg.admin_up = g_boot_modem_cfg.admin_up;
-    gcfg.target_snr_margin_db = std::min<uint8_t>(g_boot_modem_cfg.snr_margin_db, 12);
-    gcfg.max_bits_per_tone = (g_boot_modem_cfg.max_mod_bits >= 2 && g_boot_modem_cfg.max_mod_bits <= 8)
-                                 ? g_boot_modem_cfg.max_mod_bits : 6;
-    gcfg.rs_parity_bytes = 4;
-    gcfg.echo_cancel_enabled = true;
-
-    static spldsl::g992::G992Modem modem;
-    modem.init(gcfg, core1_host_rx_cb, nullptr);
-    modem.set_profile_clock(time_us_64);
-
+// Mutually-exclusive Core 1 runtime containers (G.lite FDD vs SPLDSL/CSS TDD).
+// Sharing one 16 KB-aligned buffer keeps RP2350 SRAM usage bounded to max(Glite, Tdd).
+struct GliteRuntime {
+    spldsl::pico::PicoFddHal hal;
+    spldsl::g992::G992Modem modem;
+    int16_t tx_q15[spldsl::g992::kDsSymLen + 8] = {};
+    int16_t rx_q15[spldsl::g992::kDsSymLen + 8] = {};
+    size_t next_tx_len = 0;
     bool hal_active = false;
     bool hal_in_g994 = true;
+    uint32_t tx_dur_us = 0;
+    uint32_t demod_us = 0;
+    uint32_t demod_max_us = 0;
     uint64_t last_stats_us = 0;
 
+    explicit GliteRuntime(const spldsl::ModemConfig& cfg)
+        : hal(SPLDSL_IS_MASTER != 0, 20, 21, 26) {
+        hal.init();
+        spldsl::g992::G992Config gcfg{};
+        gcfg.is_atu_c = (SPLDSL_IS_MASTER != 0);
+        gcfg.medley_cache = nullptr;
+        gcfg.medley_capacity = 0;
+        gcfg.rx_414k = true;
+        gcfg.tx_552k = (SPLDSL_IS_MASTER == 0);
+        gcfg.admin_up = cfg.admin_up;
+        gcfg.target_snr_margin_db = std::min<uint8_t>(cfg.snr_margin_db, 12);
+        gcfg.max_bits_per_tone = (cfg.max_mod_bits >= spldsl::g992::kMinToneBits &&
+                                  cfg.max_mod_bits <= spldsl::g992::kMaxToneBits)
+                                     ? cfg.max_mod_bits : 6;
+        gcfg.rs_parity_bytes = 4;
+        gcfg.echo_cancel_enabled = true;
+        modem.init(gcfg, core1_host_rx_cb, nullptr);
+        modem.set_profile_clock(time_us_64);
+        next_tx_len = gcfg.is_atu_c ? spldsl::g994::kDsBlock : spldsl::g994::kUsBlock;
+    }
+
+    ~GliteRuntime() {
+        hal.deinit();
+    }
+};
+
+struct TddRuntime {
+    spldsl::pico::PicoLineHal hal;
+    Core1HostProxy host;
+    spldsl::Modem modem;
+    uint64_t last_stats_us = 0;
+
+    explicit TddRuntime(const spldsl::ModemConfig& cfg)
+        : hal(20, 21, 26, 27),
+          modem(hal, host, g_clock_hal, cfg) {
+        hal.init();
+    }
+
+    ~TddRuntime() {
+        hal.deinit();
+    }
+};
+
+constexpr size_t kEngineBytes = (sizeof(GliteRuntime) > sizeof(TddRuntime))
+                                    ? sizeof(GliteRuntime)
+                                    : sizeof(TddRuntime);
+alignas(16384) static uint8_t g_engine_storage[kEngineBytes];
+
+enum class EngineKind : uint8_t {
+    None = 0,
+    Glite = 1,
+    Tdd = 2,
+};
+
+void request_clk_sys_khz(uint32_t target_khz) {
+    if (g_current_clk_khz == target_khz) return;
+    __dmb();
+    g_clk_req_khz = target_khz;
+    __dmb();
+    while (g_clk_req_khz != 0) {
+        tight_loop_contents();
+    }
+    __dmb();
+}
+
+void decode_extended_config(spldsl::ModemConfig& cfg, const uint8_t* pkt, size_t len) {
+    if (len < spldsl::cfgpkt::kVoicePolicy + 1) return;
+    cfg.admin_up = (pkt[spldsl::cfgpkt::kAdminUp] != 0);
+    cfg.snr_margin_db = std::min<uint8_t>(pkt[spldsl::cfgpkt::kSnrMarginDb], 12);
+    const uint8_t mb = pkt[spldsl::cfgpkt::kMaxModBits];
+    if (mb >= 1 && mb <= 8) cfg.max_mod_bits = mb;
+    cfg.sra_enabled = (pkt[spldsl::cfgpkt::kSraEnabled] != 0);
+    uint32_t mask = static_cast<uint32_t>(pkt[spldsl::cfgpkt::kToneMask]) |
+                    (static_cast<uint32_t>(pkt[spldsl::cfgpkt::kToneMask + 1]) << 8) |
+                    (static_cast<uint32_t>(pkt[spldsl::cfgpkt::kToneMask + 2]) << 16) |
+                    (static_cast<uint32_t>(pkt[spldsl::cfgpkt::kToneMask + 3]) << 24);
+    cfg.tone_mask = mask & spldsl::kDefaultToneMask;
+    uint16_t tdd_ms = static_cast<uint16_t>(pkt[spldsl::cfgpkt::kTddSlotMs]) |
+                      (static_cast<uint16_t>(pkt[spldsl::cfgpkt::kTddSlotMs + 1]) << 8);
+    uint16_t st_ms = static_cast<uint16_t>(pkt[spldsl::cfgpkt::kStatsIntervalMs]) |
+                     (static_cast<uint16_t>(pkt[spldsl::cfgpkt::kStatsIntervalMs + 1]) << 8);
+    cfg.tdd_slot_us = static_cast<uint32_t>(std::clamp<uint16_t>(tdd_ms, 50, 500)) * 1000u;
+    cfg.stats_interval_us = static_cast<uint32_t>(std::clamp<uint16_t>(st_ms, 100, 2000)) * 1000u;
+    if (len >= spldsl::cfgpkt::kPhyMode + 1 &&
+        pkt[spldsl::cfgpkt::kPhyMode] <= static_cast<uint8_t>(spldsl::PhyMode::Css)) {
+        cfg.phy_mode = static_cast<spldsl::PhyMode>(pkt[spldsl::cfgpkt::kPhyMode]);
+    }
+    if (len >= spldsl::cfgpkt::kVoicePolicy + 1 &&
+        pkt[spldsl::cfgpkt::kVoicePolicy] <= static_cast<uint8_t>(spldsl::VoiceCodecPolicy::Codec2_450)) {
+        cfg.voice_codec_policy = static_cast<spldsl::VoiceCodecPolicy>(pkt[spldsl::cfgpkt::kVoicePolicy]);
+    }
+    if (len >= spldsl::cfgpkt::kOperatingMode + 1 &&
+        pkt[spldsl::cfgpkt::kOperatingMode] <= static_cast<uint8_t>(spldsl::OperatingMode::Auto)) {
+        cfg.operating_mode = static_cast<spldsl::OperatingMode>(pkt[spldsl::cfgpkt::kOperatingMode]);
+#if SPLDSL_IS_MASTER
+        if (cfg.operating_mode == spldsl::OperatingMode::Auto) {
+            cfg.operating_mode = spldsl::OperatingMode::Glite;
+        }
+#endif
+        if (cfg.operating_mode == spldsl::OperatingMode::Css) {
+            cfg.phy_mode = spldsl::PhyMode::Css;
+        } else if (cfg.operating_mode == spldsl::OperatingMode::Spldsl) {
+            cfg.phy_mode = spldsl::PhyMode::Dmt;
+        }
+    }
+}
+
+void apply_glite_config(spldsl::g992::G992Modem& modem, const spldsl::ModemConfig& cfg) {
+    auto c = modem.config();
+    c.admin_up = cfg.admin_up;
+    c.target_snr_margin_db = std::min<uint8_t>(cfg.snr_margin_db, 12);
+    if (cfg.max_mod_bits >= spldsl::g992::kMinToneBits &&
+        cfg.max_mod_bits <= spldsl::g992::kMaxToneBits) {
+        c.max_bits_per_tone = cfg.max_mod_bits;
+    }
+    modem.set_config(c);
+}
+
+spldsl::ModemConfig make_tdd_config(const spldsl::ModemConfig& cfg) {
+    spldsl::ModemConfig tc = cfg;
+    tc.role = SPLDSL_IS_MASTER ? spldsl::NodeRole::Master : spldsl::NodeRole::Slave;
+    if (tc.max_mod_bits > 6) tc.max_mod_bits = 6;
+    if (tc.max_mod_bits == 3) tc.max_mod_bits = 2;
+    if (tc.max_mod_bits == 5) tc.max_mod_bits = 4;
+    if (tc.operating_mode == spldsl::OperatingMode::Css) {
+        tc.phy_mode = spldsl::PhyMode::Css;
+    } else if (tc.operating_mode == spldsl::OperatingMode::Spldsl) {
+        tc.phy_mode = spldsl::PhyMode::Dmt;
+    }
+    return tc;
+}
+
+void SPLDSL_RAM_FUNC(publish_glite_telemetry)(GliteRuntime& rt, const spldsl::ModemConfig& live_cfg) {
+    TelemetryBundle b{};
+    const auto tel = rt.modem.telemetry();
+    const auto band = rt.modem.rx_band();
+    b.snap = rt.modem.to_stats_snapshot(tel);
+
+    b.phy.active_mode = spldsl::OperatingMode::Glite;
+    b.phy.live_cfg = live_cfg;
+    b.phy.live_cfg.snr_margin_db = rt.modem.config().target_snr_margin_db;
+    b.phy.live_cfg.max_mod_bits = rt.modem.config().max_bits_per_tone;
+    b.phy.adc_overs = rt.hal.adc_over_count();
+    b.phy.tx_stalls = rt.hal.tx_stall_count();
+    b.phy.rx_slips = rt.hal.rx_slip_count();
+    b.phy.tx_dur_us = rt.tx_dur_us;
+    b.phy.demod_us = rt.demod_us;
+    b.phy.demod_max_us = rt.demod_max_us;
+    b.phy.rx_sample_rate_hz = band.sample_rate_hz;
+    b.phy.rx_fft_n = band.fft_n;
+    b.phy.rx_first_tone = band.first_tone;
+    b.phy.rx_num_tones = band.num_tones;
+    b.phy.rx_pilot_tone = band.pilot_tone;
+
+    b.phy.g992_init_state = tel.init_state;
+    b.phy.g994_state = tel.g994_state;
+    b.phy.g992_narrow = tel.narrow_profile;
+    b.phy.g992_atm_sync = tel.atm_sync;
+    b.phy.g992_tx_active_tones = tel.tx_active_tones;
+    b.phy.g992_rx_active_tones = tel.rx_active_tones;
+    b.phy.g992_k_tx = tel.k_tx;
+    b.phy.g992_r_tx = tel.r_tx;
+    b.phy.g992_k_rx = tel.k_rx;
+    b.phy.g992_r_rx = tel.r_rx;
+    b.phy.g992_bits_tx = tel.bits_per_sym_tx;
+    b.phy.g992_bits_rx = tel.bits_per_sym_rx;
+    b.phy.g992_peer_att_db = tel.peer_att_db;
+    b.phy.g992_peer_margin_db = tel.peer_margin_db;
+    b.phy.g992_crc8_errors = tel.crc8_errors;
+    b.phy.g992_rs_corrected = tel.rs_corrected_bytes;
+    b.phy.g992_rs_uncorrectable = tel.rs_uncorrectable;
+    b.phy.g992_atm_rx_cells = tel.atm_rx_cells;
+    b.phy.g992_atm_idle_cells = tel.atm_idle_cells;
+    b.phy.g992_atm_hec_errors = tel.atm_hec_errors;
+    b.phy.g992_rx_sync_fails = tel.rx_sync_fails;
+    b.phy.g992_echo_rms_pre = rt.modem.diag_rms_pre();
+    b.phy.g992_echo_rms_post = rt.modem.diag_rms_post();
+    b.phy.g992_echo_drift_words = rt.hal.echo_drift_words();
+    b.phy.g992_drop_reason = tel.last_drop_reason;
+
+    b.phy.fail_stages[1] = static_cast<uint32_t>(tel.init_state);
+    b.phy.fail_stages[2] = static_cast<uint32_t>(tel.g994_state);
+    if (rt.modem.in_g994_phase()) {
+        b.phy.fail_stages[3] = rt.modem.g994_session().rx_flag_count();
+        b.phy.fail_stages[4] = rt.modem.g994_session().rx_galf_count();
+        b.phy.fail_stages[5] = rt.modem.g994_session().rx_valid_frames();
+        b.phy.fail_stages[6] = rt.modem.g994_session().rx_crc_errors();
+        b.phy.g994_pwr[0] = rt.modem.g994_demod().last_power();
+        b.phy.g994_pwr[1] = rt.modem.g994_demod().last_carrier_power(0);
+        b.phy.g994_pwr[2] = rt.modem.g994_demod().last_carrier_power(1);
+        b.phy.g994_pwr[3] = rt.modem.g994_demod().last_carrier_power(2);
+    } else {
+        b.phy.fail_stages[3] = tel.atm_rx_cells;
+        b.phy.fail_stages[4] = tel.atm_hec_errors;
+        b.phy.fail_stages[5] = tel.rs_corrected_bytes;
+        b.phy.fail_stages[6] = tel.rs_uncorrectable;
+    }
+
+    g_c1_to_c0_telemetry.publish(b);
+    g_live_link_state = static_cast<uint8_t>(b.snap.link_state);
+    g_showtime_since_ms = (b.snap.link_state == spldsl::LinkState::Showtime)
+                              ? static_cast<uint32_t>(rt.modem.showtime_since_us() / 1000ULL)
+                              : 0;
+    g_failure_code = rt.modem.last_failure_code();
+    g_failure_seq = rt.modem.last_failure_seq();
+    g_data_activity_ms = static_cast<uint32_t>(rt.modem.last_data_activity_us() / 1000ULL);
+}
+
+void publish_tdd_telemetry(TddRuntime& rt, const spldsl::ModemConfig& live_cfg) {
+    TelemetryBundle b{};
+    b.snap = rt.modem.stats();
+    b.phy.active_mode = (b.snap.phy_mode == spldsl::PhyMode::Css)
+                            ? spldsl::OperatingMode::Css
+                            : spldsl::OperatingMode::Spldsl;
+    b.phy.live_cfg = live_cfg;
+    b.phy.live_cfg.snr_margin_db = rt.modem.active_snr_margin_db();
+    b.phy.live_cfg.max_mod_bits = rt.modem.active_max_mod_bits();
+    b.phy.live_cfg.tone_mask = rt.modem.active_tone_mask();
+    for (size_t i = 1; i < 7; ++i) b.phy.fail_stages[i] = rt.modem.fail_stage_count(i);
+    b.phy.adc_overs = rt.hal.adc_over_count();
+    b.phy.tx_stalls = rt.hal.tx_stall_count();
+    b.phy.tx_dur_us = rt.modem.last_tx_dur_us();
+    b.phy.demod_us = rt.modem.last_demod_us();
+
+    g_c1_to_c0_telemetry.publish(b);
+    g_live_link_state = static_cast<uint8_t>(b.snap.link_state);
+    g_showtime_since_ms = (b.snap.link_state == spldsl::LinkState::Showtime)
+                              ? static_cast<uint32_t>(rt.modem.showtime_since_us() / 1000ULL)
+                              : 0;
+    g_failure_code = rt.modem.last_failure_code();
+    g_failure_seq = rt.modem.last_failure_seq();
+    g_data_activity_ms = static_cast<uint32_t>(rt.modem.last_data_activity_us() / 1000ULL);
+}
+
+// Core 1: Dedicated real-time multi-mode modem engine (G.lite FDD + SPLDSL/CSS TDD).
+void SPLDSL_RAM_FUNC(core1_entry)() {
+    multicore_lockout_victim_init();
+
+    spldsl::ModemConfig live_cfg = g_boot_modem_cfg;
+    EngineKind active_engine = EngineKind::None;
+    GliteRuntime* glite = nullptr;
+    TddRuntime* tdd = nullptr;
+    uint64_t auto_idle_since_us = time_us_64();
+
+    auto teardown_engine = [&]() {
+        if (active_engine == EngineKind::Glite && glite) {
+            glite->~GliteRuntime();
+            glite = nullptr;
+        } else if (active_engine == EngineKind::Tdd && tdd) {
+            tdd->~TddRuntime();
+            tdd = nullptr;
+        }
+        active_engine = EngineKind::None;
+    };
+
+    auto start_engine = [&](EngineKind want) {
+        if (active_engine == want) return;
+        teardown_engine();
+        const uint32_t want_khz = (want == EngineKind::Glite)
+                                      ? spldsl::pico::kG992SysClockKhz
+                                      : kTddSysClockKhz;
+        request_clk_sys_khz(want_khz);
+        if (want == EngineKind::Glite) {
+            glite = new (g_engine_storage) GliteRuntime(live_cfg);
+        } else if (want == EngineKind::Tdd) {
+            tdd = new (g_engine_storage) TddRuntime(make_tdd_config(live_cfg));
+        }
+        active_engine = want;
+        auto_idle_since_us = time_us_64();
+        g_live_link_state = 0;
+        g_showtime_since_ms = 0;
+        if (active_engine == EngineKind::Glite && glite) {
+            publish_glite_telemetry(*glite, live_cfg);
+        } else if (active_engine == EngineKind::Tdd && tdd) {
+            publish_tdd_telemetry(*tdd, live_cfg);
+        }
+    };
+
+    auto desired_engine_for_mode = [](spldsl::OperatingMode mode) -> EngineKind {
+        switch (mode) {
+            case spldsl::OperatingMode::Spldsl:
+            case spldsl::OperatingMode::Css:
+                return EngineKind::Tdd;
+            case spldsl::OperatingMode::Glite:
+            case spldsl::OperatingMode::Auto:
+            default:
+                return EngineKind::Glite;
+        }
+    };
+
+    start_engine(desired_engine_for_mode(live_cfg.operating_mode));
+
     static uint8_t host_tx_buf[256];
-    static int16_t tx_q15[spldsl::g992::kDsSymLen + 8] = {};
-    static int16_t rx_q15[spldsl::g992::kDsSymLen + 8] = {};
-    size_t next_tx_len = gcfg.is_atu_c ? spldsl::g994::kDsBlock : spldsl::g994::kUsBlock;
 
     while (true) {
         uint64_t now_us = time_us_64();
@@ -238,132 +495,141 @@ void SPLDSL_RAM_FUNC(core1_entry)() {
         while (g_c0_to_c1_tx.pop(host_tx_buf, sizeof(host_tx_buf), len)) {
             if (len >= 2 && host_tx_buf[0] == static_cast<uint8_t>(spldsl::BleMsgType::Config) &&
                 host_tx_buf[1] == 2) {
-                apply_extended_config(modem, host_tx_buf, len);
-            } else {
-                modem.on_host_tx_write(host_tx_buf, len, now_us);
+                const auto prev_mode = live_cfg.operating_mode;
+                decode_extended_config(live_cfg, host_tx_buf, len);
+                const EngineKind want = (live_cfg.operating_mode == spldsl::OperatingMode::Auto)
+                                            ? ((prev_mode == spldsl::OperatingMode::Auto && active_engine != EngineKind::None)
+                                                   ? active_engine
+                                                   : EngineKind::Glite)
+                                            : desired_engine_for_mode(live_cfg.operating_mode);
+                if (want != active_engine) {
+                    start_engine(want);
+                } else if (active_engine == EngineKind::Glite && glite) {
+                    apply_glite_config(glite->modem, live_cfg);
+                } else if (active_engine == EngineKind::Tdd && tdd) {
+                    tdd->modem.set_config(make_tdd_config(live_cfg));
+                }
+            } else if (active_engine == EngineKind::Glite && glite) {
+                glite->modem.on_host_tx_write(host_tx_buf, len, now_us);
+            } else if (active_engine == EngineKind::Tdd && tdd) {
+                tdd->modem.on_ble_tx_write(host_tx_buf, len);
             }
         }
 
-        if (modem.state() == spldsl::g992::InitState::Offline) {
-            if (hal_active) {
-                g_fdd_hal.set_offline();
-                hal_active = false;
-            }
-            sleep_us(500);
-        } else {
-            bool want_g994 = modem.in_g994_phase();
-            if (!hal_active || hal_in_g994 != want_g994) {
-                g_fdd_hal.configure_phase(want_g994);
-                hal_active = true;
-                hal_in_g994 = want_g994;
-                if (!want_g994)
-                    g_fdd_hal.set_block_sizes(modem.tx_symbol_samples(), modem.rx_symbol_samples());
-                next_tx_len = g_fdd_hal.tx_block_samples();
-                std::memset(tx_q15, 0, next_tx_len * sizeof(int16_t));
-            }
-
-            int16_t echo_ref_q15[128];
-            uint32_t t0 = time_us_32();
-            size_t n_rx = g_fdd_hal.exchange_block(tx_q15, next_tx_len, rx_q15, sizeof(rx_q15) / sizeof(rx_q15[0]),
-                                                   want_g994 ? nullptr : echo_ref_q15);
-            uint32_t t1 = time_us_32();
-            if (want_g994) {
-                next_tx_len = modem.step_g994_block(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
+        if (active_engine == EngineKind::Glite && glite) {
+            if (glite->modem.state() == spldsl::g992::InitState::Offline) {
+                if (glite->hal_active) {
+                    glite->hal.set_offline();
+                    glite->hal_active = false;
+                }
+                sleep_us(500);
             } else {
-                modem.set_echo_reference(echo_ref_q15, n_rx);
-                next_tx_len = modem.step_dmt_symbol(rx_q15, n_rx, tx_q15, sizeof(tx_q15) / sizeof(tx_q15[0]));
-                g_fdd_hal.set_block_sizes(modem.tx_symbol_samples(), modem.rx_symbol_samples());
-            }
-            uint32_t t2 = time_us_32();
-            g_tx_dur_us = want_g994 ? (t1 - t0) : g_fdd_hal.hal_work_us();
-            g_demod_us = t2 - t1;
-            // Worst-case per-symbol DMT processing against the 246.377 us DMT symbol budget.
-            if (!want_g994 && !modem.in_g994_phase() && (t2 - t1) > g_demod_max_us) g_demod_max_us = t2 - t1;
-        }
+                bool want_g994 = glite->modem.in_g994_phase();
+                if (!glite->hal_active || glite->hal_in_g994 != want_g994) {
+                    glite->hal.configure_phase(want_g994);
+                    glite->hal_active = true;
+                    glite->hal_in_g994 = want_g994;
+                    if (!want_g994) {
+                        glite->hal.set_block_sizes(glite->modem.tx_symbol_samples(),
+                                                   glite->modem.rx_symbol_samples());
+                    }
+                    glite->next_tx_len = glite->hal.tx_block_samples();
+                    std::memset(glite->tx_q15, 0, glite->next_tx_len * sizeof(int16_t));
+                }
 
-        // Host-facing services (ARQ text retransmissions, bandwidth-test duration & reports).
-        modem.tick(now_us);
-
-        // Publish telemetry snapshot to Core 0 at 4 Hz.
-        if (now_us - last_stats_us >= g_stats_interval_us) {
-            last_stats_us = now_us;
-            auto snap = modem.to_stats_snapshot();
-            g_c1_to_c0_stats.publish(snap);
-            g_live_link_state = static_cast<uint8_t>(snap.link_state);
-            g_fail_stages[1] = static_cast<uint32_t>(modem.state());
-            g_fail_stages[2] = static_cast<uint32_t>(modem.g994_session().state());
-            if (modem.in_g994_phase()) {
-                g_fail_stages[3] = modem.g994_session().rx_flag_count();
-                g_fail_stages[4] = modem.g994_session().rx_galf_count();
-                g_fail_stages[5] = modem.g994_session().rx_valid_frames();
-                g_fail_stages[6] = modem.g994_session().rx_crc_errors();
-                g_g994_pwr[0] = modem.g994_demod().last_power();
-                g_g994_pwr[1] = modem.g994_demod().last_carrier_power(0);
-                g_g994_pwr[2] = modem.g994_demod().last_carrier_power(1);
-                g_g994_pwr[3] = modem.g994_demod().last_carrier_power(2);
-            } else if (modem.is_showtime()) {
-                auto tel = modem.telemetry();
-                g_fail_stages[3] = tel.atm_rx_cells;
-                g_fail_stages[4] = tel.atm_hec_errors;
-                g_fail_stages[5] = tel.rs_corrected_bytes;
-                g_fail_stages[6] = tel.rs_uncorrectable;
-                g_g994_pwr[0] = (modem.diag_rms_pre() << 16) | (modem.diag_rms_post() & 0xFFFFu);
-                g_g994_pwr[1] = (static_cast<uint32_t>(static_cast<uint16_t>(g_fdd_hal.echo_drift_words())) << 16) |
-                                (modem.diag_cp_offset & 0xFFFFu);
-                float qc = modem.diag_corr(); if (qc < 0.0f) qc = -qc;
-                uint32_t qcorr = static_cast<uint32_t>(qc * 1000.0f);
-                g_g994_pwr[2] = ((qcorr & 0xFFFFu) << 16) | (modem.diag_preamble_ok() & 0xFFFFu);
-                g_g994_pwr[3] = (static_cast<uint32_t>(modem.init_crc_pass()) << 8) | modem.init_crc_fail();
-            } else {
-                auto packw = [](int32_t a, int32_t b) -> uint32_t {
-                    return (static_cast<uint32_t>(static_cast<uint16_t>(a)) << 16) |
-                           static_cast<uint32_t>(static_cast<uint16_t>(b));
-                };
-                g_fail_stages[3] = packw(modem.tdec().weight_q15(0), modem.tdec().weight_q15(1));
-                g_fail_stages[4] = packw(modem.tdec().weight_q15(2), modem.tdec().weight_q15(3));
-                g_fail_stages[5] = packw(modem.prof_us(0), modem.prof_us(2));
-                g_fail_stages[6] = packw(modem.prof_us(3), g_fdd_hal.hal_work_us());
-                g_g994_pwr[0] = (modem.diag_rms_pre() << 16) | (modem.diag_rms_post() & 0xFFFFu);
-                g_g994_pwr[1] = (static_cast<uint32_t>(static_cast<uint16_t>(g_fdd_hal.echo_drift_words())) << 16) |
-                                (modem.diag_cp_offset & 0xFFFFu);
-                float qc = modem.diag_corr(); if (qc < 0.0f) qc = -qc;
-                uint32_t qcorr = static_cast<uint32_t>(qc * 1000.0f);
-                g_g994_pwr[2] = ((qcorr & 0xFFFFu) << 16) | (modem.diag_preamble_ok() & 0xFFFFu);
-                g_g994_pwr[3] = (static_cast<uint32_t>(modem.init_crc_pass()) << 8) | modem.init_crc_fail();
+                int16_t echo_ref_q15[128];
+                uint32_t t0 = time_us_32();
+                size_t n_rx = glite->hal.exchange_block(
+                    glite->tx_q15, glite->next_tx_len,
+                    glite->rx_q15, sizeof(glite->rx_q15) / sizeof(glite->rx_q15[0]),
+                    want_g994 ? nullptr : echo_ref_q15);
+                uint32_t t1 = time_us_32();
+                if (want_g994) {
+                    glite->next_tx_len = glite->modem.step_g994_block(
+                        glite->rx_q15, n_rx, glite->tx_q15,
+                        sizeof(glite->tx_q15) / sizeof(glite->tx_q15[0]));
+                } else {
+                    glite->modem.set_echo_reference(echo_ref_q15, n_rx);
+                    glite->next_tx_len = glite->modem.step_dmt_symbol(
+                        glite->rx_q15, n_rx, glite->tx_q15,
+                        sizeof(glite->tx_q15) / sizeof(glite->tx_q15[0]));
+                    glite->hal.set_block_sizes(glite->modem.tx_symbol_samples(),
+                                               glite->modem.rx_symbol_samples());
+                }
+                uint32_t t2 = time_us_32();
+                glite->tx_dur_us = want_g994 ? (t1 - t0) : glite->hal.hal_work_us();
+                glite->demod_us = t2 - t1;
+                if (!want_g994 && !glite->modem.in_g994_phase() && (t2 - t1) > glite->demod_max_us) {
+                    glite->demod_max_us = t2 - t1;
+                }
             }
-            g_adc_overs = g_fdd_hal.adc_over_count();
-            g_tx_stalls = g_fdd_hal.tx_stall_count();
-            g_rx_slips = g_fdd_hal.rx_slip_count();
-            g_active_snr_margin = modem.config().target_snr_margin_db;
-            g_active_max_mod = modem.config().max_bits_per_tone;
-            const auto band = modem.rx_band();
-            g_rx_sample_rate_hz = band.sample_rate_hz;
-            g_rx_fft_n = band.fft_n;
-            g_rx_first_tone = band.first_tone;
-            g_rx_num_tones = band.num_tones;
-            g_rx_pilot_tone = band.pilot_tone;
+
+            glite->modem.tick(now_us);
+
+            const uint32_t sym_total_us = glite->demod_us + glite->tx_dur_us;
+            if (now_us - glite->last_stats_us >= live_cfg.stats_interval_us &&
+                (sym_total_us < 195u || now_us - glite->last_stats_us >= 1000000ULL)) {
+                glite->last_stats_us = now_us;
+                publish_glite_telemetry(*glite, live_cfg);
+            }
+
+#if !SPLDSL_IS_MASTER
+            if (live_cfg.operating_mode == spldsl::OperatingMode::Auto && live_cfg.admin_up) {
+                if (glite->modem.has_peer_activity()) {
+                    auto_idle_since_us = now_us;
+                } else if (now_us - auto_idle_since_us >= kAutoProbeDwellUs) {
+                    start_engine(EngineKind::Tdd);
+                }
+            }
+#endif
+        } else if (active_engine == EngineKind::Tdd && tdd) {
+            tdd->modem.tick();
+            const auto live_state = tdd->modem.stats().link_state;
+            g_live_link_state = static_cast<uint8_t>(live_state);
+            g_showtime_since_ms = (live_state == spldsl::LinkState::Showtime)
+                                      ? static_cast<uint32_t>(tdd->modem.showtime_since_us() / 1000ULL)
+                                      : 0;
+            g_failure_code = tdd->modem.last_failure_code();
+            g_failure_seq = tdd->modem.last_failure_seq();
+            g_data_activity_ms = static_cast<uint32_t>(tdd->modem.last_data_activity_us() / 1000ULL);
+
+            if (tdd->host.has_new_snap || (now_us - tdd->last_stats_us >= live_cfg.stats_interval_us)) {
+                tdd->host.has_new_snap = false;
+                tdd->last_stats_us = now_us;
+                publish_tdd_telemetry(*tdd, live_cfg);
+            }
+
+#if !SPLDSL_IS_MASTER
+            if (live_cfg.operating_mode == spldsl::OperatingMode::Auto && live_cfg.admin_up) {
+                if (live_state != spldsl::LinkState::Idle) {
+                    auto_idle_since_us = now_us;
+                } else if (now_us - auto_idle_since_us >= kAutoProbeDwellUs) {
+                    start_engine(EngineKind::Glite);
+                }
+            }
+#endif
+            tight_loop_contents();
         }
     }
 }
 
-// Status LED display engine (Core 0). Core 1 keeps retrying the link independently,
-// so showing the live state or a failure code never delays a sync attempt.
+// Status LED display engine (Core 0).
 spldsl::StatusLed g_status_led;
 
 void update_status_led(uint64_t now_us) {
     spldsl::StatusLed::Inputs in;
     in.state = static_cast<spldsl::LinkState>(g_live_link_state);
-    in.showtime_since_us = static_cast<uint64_t>(g_showtime_since_ms) * 1000;
+    in.showtime_since_us = static_cast<uint64_t>(g_showtime_since_ms) * 1000ULL;
     in.failure_code = g_failure_code;
     in.failure_seq = g_failure_seq;
-    in.data_activity_us = static_cast<uint64_t>(g_data_activity_ms) * 1000;
+    in.data_activity_us = static_cast<uint64_t>(g_data_activity_ms) * 1000ULL;
     gpio_put(kStatusLedGpio, g_status_led.update(in, now_us) ? 1 : 0);
 }
 
 void usb_output_cb(const uint8_t* data, size_t len, void* /*user*/) {
     if (!tud_cdc_n_connected(0) || !data || len == 0) return;
     size_t sent = 0;
-    uint64_t deadline = g_clock_hal.now_us() + 25000ULL; // 25 ms per write chunk
+    uint64_t deadline = g_clock_hal.now_us() + 25000ULL;
     while (sent < len && g_clock_hal.now_us() < deadline) {
         uint32_t avail = tud_cdc_n_write_available(0);
         if (avail > 0) {
@@ -393,49 +659,51 @@ void hardware_reboot_cb(void* /*user*/) {
     }
 }
 
-spldsl::PhyCounters snapshot_phy_counters() {
-    spldsl::PhyCounters phy;
-    for (size_t i = 1; i < 7; ++i) phy.fail_stages[i] = g_fail_stages[i];
-    for (size_t i = 0; i < 4; ++i) phy.g994_pwr[i] = g_g994_pwr[i];
-    phy.adc_overs = g_adc_overs;
-    phy.tx_stalls = g_tx_stalls;
-    phy.tx_dur_us = g_tx_dur_us;
-    phy.demod_us = g_demod_us;
-    phy.demod_max_us = g_demod_max_us;
-    phy.rx_slips = g_rx_slips;
-    phy.live_cfg.snr_margin_db = g_active_snr_margin;
-    phy.live_cfg.max_mod_bits = g_active_max_mod;
-    phy.live_cfg.tone_mask = g_active_tone_mask;
-    // Describe the RX band behind the packed per-tone telemetry so the CLI can label tones.
-    phy.rx_sample_rate_hz = g_rx_sample_rate_hz;
-    phy.rx_fft_n = g_rx_fft_n;
-    phy.rx_first_tone = g_rx_first_tone;
-    phy.rx_num_tones = g_rx_num_tones;
-    phy.rx_pilot_tone = g_rx_pilot_tone;
-    return phy;
-}
-
 } // namespace
 
 volatile bool g_want_bootsel = false;
 
 // Standard 1200-baud CDC touch enters USB BOOTSEL for iterative firmware flashing.
-// Defer the actual reboot until after tud_task() completes the SET_LINE_CODING ACK.
 extern "C" void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const* p_line_coding) {
     if (itf == 0 && p_line_coding && p_line_coding->bit_rate == 1200) {
         g_want_bootsel = true;
     }
 }
 
-// Core 0: Single-threaded TinyUSB (CDC-ACM CLI) and GPIO15 LED.
+// Core 0: Single-threaded TinyUSB (CDC-ACM CLI), GPIO15 LED, buzzer PWM, and clk_sys switches.
 int main() {
-    // PIO1 uses clk_sys divided by 3.90625/1.953125 in G.992.2 (138 MHz).
-    // ADC0 and USB remain on the 48 MHz USB PLL.
-    set_sys_clock_khz(spldsl::pico::kG992SysClockKhz, true);
+    // Load startup-config from flash before selecting initial clk_sys and launching Core 1.
+#if SPLDSL_IS_MASTER
+    g_boot_modem_cfg.role = spldsl::NodeRole::Master;
+    g_boot_modem_cfg.operating_mode = spldsl::OperatingMode::Glite;
+#else
+    g_boot_modem_cfg.role = spldsl::NodeRole::Slave;
+    g_boot_modem_cfg.operating_mode = spldsl::OperatingMode::Auto;
+#endif
+    g_boot_modem_cfg.stats_interval_us = 250000;
+
+    spldsl::PersistedConfig saved_cfg{};
+    bool has_saved_cfg = spldsl::pico::flash_config_load(saved_cfg);
+    if (has_saved_cfg) {
+        g_boot_modem_cfg = saved_cfg.to_modem_config();
+#if SPLDSL_IS_MASTER
+        g_boot_modem_cfg.role = spldsl::NodeRole::Master;
+        if (g_boot_modem_cfg.operating_mode == spldsl::OperatingMode::Auto) {
+            g_boot_modem_cfg.operating_mode = spldsl::OperatingMode::Glite;
+        }
+#else
+        g_boot_modem_cfg.role = spldsl::NodeRole::Slave;
+#endif
+    }
+
+    const uint32_t init_khz = (g_boot_modem_cfg.operating_mode == spldsl::OperatingMode::Spldsl ||
+                               g_boot_modem_cfg.operating_mode == spldsl::OperatingMode::Css)
+                                  ? kTddSysClockKhz
+                                  : spldsl::pico::kG992SysClockKhz;
+    set_sys_clock_khz(init_khz, true);
+    g_current_clk_khz = init_khz;
 
 #ifdef CYW43_WL_GPIO_SMPS_PIN
-    // Force onboard SMPS regulator into low-ripple PWM mode (WL_GPIO1 = 1) to lower ADC noise floor.
-    // Run before tusb_init() so CYW43 firmware upload does not delay USB enumeration.
     if (cyw43_arch_init() == 0) {
         cyw43_arch_gpio_put(CYW43_WL_GPIO_SMPS_PIN, 1);
     }
@@ -450,23 +718,11 @@ int main() {
     init_buzzer_pwm();
 #endif
 
-    // Load startup-config from flash (if present) before launching Core 1.
-#if SPLDSL_IS_MASTER
-    g_boot_modem_cfg.role = spldsl::NodeRole::Master;
-#else
-    g_boot_modem_cfg.role = spldsl::NodeRole::Slave;
-#endif
-    g_boot_modem_cfg.stats_interval_us = 250000;
+    // Pre-initialize all G.992.2 SRAM DSP tables before launching Core 1 so the first
+    // DMT symbol never stalls Core 1 with lazy trig initialization.
+    spldsl::g992::init_phy_tables();
 
-    spldsl::PersistedConfig saved_cfg{};
-    bool has_saved_cfg = spldsl::pico::flash_config_load(saved_cfg);
-    if (has_saved_cfg) {
-        g_boot_modem_cfg = saved_cfg.to_modem_config();
-    }
-    // Seed the live telemetry interval from the resolved boot configuration.
-    g_stats_interval_us = g_boot_modem_cfg.stats_interval_us;
-
-    // Launch real-time modem on Core 1 with explicit 24 KB static stack.
+    // Launch real-time multi-mode modem engine on Core 1 with explicit 24 KB static stack.
     multicore_launch_core1_with_stack(core1_entry, g_core1_stack, sizeof(g_core1_stack));
 
     static spldsl::SerialConsole console(
@@ -487,7 +743,7 @@ int main() {
     }
 
     static uint8_t pkt_buf[256];
-    static spldsl::StatsSnapshot latest_stats;
+    static TelemetryBundle latest_telemetry;
     uint32_t last_stats_seq = 0;
 
     while (true) {
@@ -498,6 +754,20 @@ int main() {
             multicore_reset_core1();
             reset_usb_boot(0, 0);
         }
+
+        // Handle Core 1 live clk_sys change requests (138 MHz G.lite <-> 128 MHz SPLDSL/CSS).
+        uint32_t req_khz = g_clk_req_khz;
+        if (req_khz != 0) {
+            set_sys_clock_khz(req_khz, true);
+            g_current_clk_khz = req_khz;
+#if SPLDSL_IS_MASTER
+            update_buzzer_clkdiv();
+#endif
+            __dmb();
+            g_clk_req_khz = 0;
+            __dmb();
+        }
+
         bool did_work = false;
         uint64_t now = g_clock_hal.now_us();
 
@@ -509,17 +779,17 @@ int main() {
             console.on_rx_byte(ch, now);
         }
 
-        // 2. Forward Core 1 decoded control/text/speedtest packets -> SerialConsole.
+        // 2. Forward Core 1 decoded control/text/ping/speedtest packets -> SerialConsole.
         size_t len = 0;
         while (g_c1_to_c0_rx.pop(pkt_buf, sizeof(pkt_buf), len)) {
             did_work = true;
             console.on_rx_packet(pkt_buf, len, now);
         }
 
-        // 3. Forward Core 1 telemetry snapshot -> SerialConsole.
-        if (g_c1_to_c0_stats.consume(latest_stats, last_stats_seq)) {
+        // 3. Forward Core 1 atomic telemetry bundle -> SerialConsole.
+        if (g_c1_to_c0_telemetry.consume(latest_telemetry, last_stats_seq)) {
             did_work = true;
-            console.on_stats_update(latest_stats, snapshot_phy_counters(), now);
+            console.on_stats_update(latest_telemetry.snap, latest_telemetry.phy, now);
         }
 
         // 4. Update GPIO15 status LED and periodic console tick.

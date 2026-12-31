@@ -49,7 +49,12 @@ SerialConsole::SerialConsole(const char* default_node_name, NodeRole default_rol
     std::snprintf(default_node_name_, sizeof(default_node_name_), "%s", name);
     std::snprintf(hostname_, sizeof(hostname_), "%s", name);
     dsl_cfg_.role = default_role;
+    dsl_cfg_.operating_mode = (default_role == NodeRole::Slave)
+                                  ? OperatingMode::Auto
+                                  : OperatingMode::Glite;
+    dsl_cfg_.phy_mode = PhyMode::Dmt;
     phy_.live_cfg = dsl_cfg_;
+    phy_.active_mode = OperatingMode::Glite;
     saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_).crc32;
 }
 
@@ -59,19 +64,23 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
         std::snprintf(hostname_, sizeof(hostname_), "%s", cfg.hostname);
     }
     dsl_cfg_ = cfg.to_modem_config();
-    // The ITU-T G.992.2 (G.lite) build is full-duplex with a training-negotiated tone band,
-    // no PHY selection and no rate adaptation, and the node role is fixed per board at build
-    // time. Normalize settings an older firmware may have persisted so that
-    // `show running-config` and the banner cannot report values this transceiver never uses.
+    // Node role is fixed per board at build time.
     dsl_cfg_.role = default_role_;
-    dsl_cfg_.phy_mode = PhyMode::Dmt;
-    const ModemConfig defaults{};
-    dsl_cfg_.sra_enabled = defaults.sra_enabled;
-    dsl_cfg_.tone_mask = defaults.tone_mask;
-    dsl_cfg_.tdd_slot_us = defaults.tdd_slot_us;
-    // G.992.2 loads at least 2 bits/tone; an older build may have stored the BPSK value.
-    if (dsl_cfg_.max_mod_bits < 2) dsl_cfg_.max_mod_bits = 2;
+    if (default_role_ == NodeRole::Master && dsl_cfg_.operating_mode == OperatingMode::Auto) {
+        dsl_cfg_.operating_mode = OperatingMode::Glite;
+    }
+    if (dsl_cfg_.operating_mode == OperatingMode::Css) {
+        dsl_cfg_.phy_mode = PhyMode::Css;
+    } else if (dsl_cfg_.operating_mode == OperatingMode::Spldsl) {
+        dsl_cfg_.phy_mode = PhyMode::Dmt;
+    }
+    if (dsl_cfg_.operating_mode == OperatingMode::Glite && dsl_cfg_.max_mod_bits < 2) {
+        dsl_cfg_.max_mod_bits = 2;
+    }
     phy_.live_cfg = dsl_cfg_;
+    phy_.active_mode = (dsl_cfg_.operating_mode == OperatingMode::Auto)
+                           ? OperatingMode::Glite
+                           : dsl_cfg_.operating_mode;
     saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_).crc32;
 }
 
@@ -94,7 +103,7 @@ void SerialConsole::write_str(const char* s) {
 }
 
 void SerialConsole::write_fmt(const char* fmt, ...) {
-    char buf[512];
+    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -121,8 +130,12 @@ const char* SerialConsole::modulation_name(uint8_t max_bits) {
         case 0: return "Off";
         case 1: return "BPSK";
         case 2: return "QPSK";
+        case 3: return "8-QAM";
         case 4: return "16-QAM";
+        case 5: return "32-QAM";
         case 6: return "64-QAM";
+        case 7: return "128-QAM";
+        case 8: return "256-QAM";
         default: return "--";
     }
 }
@@ -252,6 +265,7 @@ bool SerialConsole::action_apply_config(uint64_t now_us, const char* log_reason)
     pkt[cfgpkt::kStatsIntervalMs + 1] = static_cast<uint8_t>((st_ms >> 8) & 0xFFu);
     pkt[cfgpkt::kPhyMode] = static_cast<uint8_t>(dsl_cfg_.phy_mode);
     pkt[cfgpkt::kVoicePolicy] = static_cast<uint8_t>(dsl_cfg_.voice_codec_policy);
+    pkt[cfgpkt::kOperatingMode] = static_cast<uint8_t>(dsl_cfg_.operating_mode);
     bool ok = tx_fn_ ? tx_fn_(pkt, sizeof(pkt), user_) : false;
     if (ok && log_reason) {
         add_log(now_us, "%s", log_reason);
@@ -271,7 +285,9 @@ bool SerialConsole::action_speedtest(bool start, uint64_t now_us) {
         st_running_ = true;
         st_has_report_ = true;
         st_latest_ = {0, 0, 0, 0, 0, 0, SpeedTestState::Running};
-        add_log(now_us, "Bandwidth test started (6s TX + 6s RX)");
+        add_log(now_us, phy_.active_mode == OperatingMode::Glite
+                            ? "Bandwidth test started (12s full-duplex)"
+                            : "Bandwidth test started (6s TX + 6s RX)");
     } else if (!start && ok) {
         st_running_ = false;
         add_log(now_us, "Bandwidth test stop requested");

@@ -377,11 +377,12 @@ void test_fft96() {
     assert(std::fabs(out[47].im) < 1500);
 }
 
-void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, bool lose_table = false) {
+void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label,
+                       bool lose_table = false, bool tx_552k = false) {
     G992Config cfg_c{};
     cfg_c.is_atu_c = true;
-    std::vector<int16_t> ds_cache(511 * kDsFftN), us_cache(511 * kUsFftN);
-    if (delay_samples) {
+    std::vector<int16_t> ds_cache(511 * kDsFftN), us_cache(511 * (tx_552k ? kUs552FftN : kUsFftN));
+    if (delay_samples && !tx_552k) {
         cfg_c.medley_cache = ds_cache.data();
         cfg_c.medley_capacity = ds_cache.size();
     }
@@ -392,11 +393,12 @@ void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, boo
 
     G992Config cfg_r{};
     cfg_r.is_atu_c = false;
-    if (delay_samples) {
+    if (delay_samples && !tx_552k) {
         cfg_r.medley_cache = us_cache.data();
         cfg_r.medley_capacity = us_cache.size();
     }
     cfg_r.rx_414k = true;
+    cfg_r.tx_552k = tx_552k;
     cfg_r.target_snr_margin_db = 6;
     cfg_r.max_bits_per_tone = 6;
     cfg_r.rs_parity_bytes = 4;
@@ -432,7 +434,7 @@ void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, boo
         return static_cast<float>(sum / norm);
     };
 
-    int16_t tx_c[kDsSymLen] = {}, tx_r[kUsSymLen] = {};
+    int16_t tx_c[kDsSymLen] = {}, tx_r[kUs552SymLen] = {};
     int16_t rx_c[kRx414SymLen] = {}, rx_r[kRx414SymLen] = {};
     int dmt_syms = 0, showtime_syms = 0;
     bool sent_user = false;
@@ -441,7 +443,7 @@ void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, boo
         const size_t clen = atu_c.tx_symbol_samples();
         const size_t rlen = atu_r.tx_symbol_samples();
         const size_t nc414 = clen * 3 / 8; // 272->102, 256->96
-        const size_t nr414 = rlen * 3 / 2; // 68->102, 64->96
+        const size_t nr414 = tx_552k ? (rlen * 3 / 4) : (rlen * 3 / 2); // 136->102 or 68->102
         // Resample continuous stream to 414 kHz.
         for (size_t i = 0; i < nc414; ++i) {
             double fc = static_cast<double>(i) * (static_cast<double>(clen) / nc414);
@@ -482,7 +484,7 @@ void run_e2e_414k_test(int delay_samples, double sco_ppm, const char* label, boo
         if (lose_table && atu_c.rx_state() == InitState::BG)
             std::memset(rx_c, 0, sizeof(rx_c));
         atu_c.step_dmt_symbol(rx_c, nrx_c, tx_c, kDsSymLen);
-        atu_r.step_dmt_symbol(rx_r, nrx_r, tx_r, kUsSymLen);
+        atu_r.step_dmt_symbol(rx_r, nrx_r, tx_r, tx_552k ? kUs552SymLen : kUsSymLen);
         sim_us += 246;
         atu_c.tick(sim_us);
         atu_r.tick(sim_us);
@@ -981,6 +983,7 @@ int main() {
     run_e2e_414k_test(0,  0.0,  "aligned+0ppm");
     run_e2e_414k_test(37, 0.0,  "delayed37+0ppm");
     run_e2e_414k_test(37, 30.0, "delayed37+30ppm");
+    run_e2e_414k_test(37, 30.0, "delayed37+30ppm+552k", false, true);
     run_e2e_414k_test(71, -30.0, "delayed71-30ppm");
     test_arq_text_fragmentation();
     test_arq_survives_retrain();

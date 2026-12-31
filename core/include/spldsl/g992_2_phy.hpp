@@ -30,9 +30,20 @@ constexpr size_t kUsFirstTone  = 7;    // 30.1875 kHz (above POTS voice band)
 constexpr size_t kUsLastTone   = 31;   // 133.6875 kHz
 constexpr size_t kNoPilotTone  = 0xFF; // G.992.2 has no upstream pilot tone
 
-// The Pico pair uses a guard band to reduce local leakage and interpolation images.
-constexpr size_t kRx414UsLastTone = 17;
-constexpr size_t kRx414DsFirstTone = 37;
+// 2x oversampled ATU-R upstream TX (552 kHz, 128-pt IFFT + 8-sample CP = 136 samples).
+// Synthesizes the exact ITU-T G.992.2 Annex A upstream tones without the 276 kHz
+// sampling image at 203..246 kHz that otherwise aliases into the 414 kHz DS RX band.
+constexpr uint32_t kUs552SampleRateHz = 552000;
+constexpr size_t   kUs552FftN         = 128;
+constexpr size_t   kUs552Cp           = 8;
+constexpr size_t   kUs552SymLen       = kUs552FftN + kUs552Cp; // 136 samples = 246.3768 us exact
+
+// SPLDSL-peer-gated 414 kHz narrow-band tone plan (strictly gated on G.994.1 SPLDSL peer):
+// - Upstream:   T7..T25  (19 tones, 30.19 .. 107.81 kHz)
+// - Guard band: T26..T32 (includes bin 32 where DS pilot tone 64 aliases at 414 kHz)
+// - Downstream: T33..T47 (15 tones, 142.31 .. 202.69 kHz)
+constexpr size_t kRx414UsLastTone  = 25;
+constexpr size_t kRx414DsFirstTone = 33;
 constexpr uint32_t kRx414SampleRateHz = 414000;
 constexpr size_t   kRx414FftN         = 96;
 constexpr size_t   kRx414Cp           = 6;
@@ -66,6 +77,7 @@ void init_phy_tables();
 void real_ifft_256(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale = 1.0f);
 void real_ifft_256_narrow_ds(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale = 1.0f);
 void real_ifft_128(const ComplexF tones[64], int16_t out_time[128], float scale = 1.0f);
+void real_ifft_128_narrow_us(const ComplexF tones[kUsNumTones], int16_t out_time[kUs552FftN], float scale = 1.0f);
 void real_fft_256(const int16_t in_time[kDsFftN], ComplexF tones[kDsNumTones]);
 
 void real_ifft_64(const ComplexF tones[kUsNumTones], int16_t out_time[kUsFftN], float scale = 1.0f);
@@ -122,7 +134,7 @@ private:
 // Maps `bits` (2..8 bits, LSB first) to a normalized QAM constellation point (unit average energy = 1.0).
 ComplexF qam_encode(uint8_t num_bits, uint16_t bits);
 // Hard-decision QAM demapper (input is FEQ-equalized point at unit average energy = 1.0).
-uint16_t qam_decode(uint8_t num_bits, ComplexF pt, float* out_err_sq = nullptr);
+uint16_t qam_decode(uint8_t num_bits, ComplexF pt, float* out_err_sq = nullptr, ComplexF* out_ref = nullptr);
 
 // ======================== ITU-T G.992.2 Reed-Solomon FEC (GF(2^8), 0x11D) ========================
 class ReedSolomon {

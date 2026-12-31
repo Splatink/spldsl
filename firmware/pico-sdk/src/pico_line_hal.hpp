@@ -18,6 +18,7 @@ public:
     explicit PicoLineHal(uint tx_pos_gpio = 20, uint tx_neg_gpio = 21,
                          uint rx_pos_gpio = 26, uint rx_neg_gpio = 27);
     bool init();
+    void deinit();
 
     bool transmit_analog(const int16_t* samples_q15, size_t count) override;
     bool transmit_analog_stream(size_t total_samples, TxSampleProducer producer, void* ctx) override;
@@ -49,6 +50,7 @@ private:
     int dma_chan_ = -1;
     int tx_dma_chan_ = -1;
     bool dma_active_ = false;
+    bool inited_ = false;
     uint64_t blank_until_us_ = 0;
     uint64_t last_rx_end_us_ = 0;
     size_t last_checked_written_ = 0;

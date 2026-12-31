@@ -80,32 +80,92 @@ constexpr CmdHelp kConfigIfCmds[] = {
     {"hostname", "Set system network name"},
     {"default",  "Restore all dsl 0 line settings to defaults"},
     {"do",       "Run an EXEC command from interface configuration mode"},
-    {"dsl",      "Configure SPLDSL line parameters (margin, modulation cap, stats interval)"},
+    {"dsl",      "Configure DSL line parameters (operating-mode, margin, modulation, ...)"},
     {"end",      "Exit configuration mode to EXEC"},
     {"exit",     "Exit interface configuration mode"},
-    {"no",       "Negate a setting (no shutdown)"},
+    {"no",       "Negate a setting (no shutdown, no dsl operating-mode, ...)"},
     {"shutdown", "Administratively shut down interface dsl 0 (High-Z)"},
 };
 
 constexpr CmdHelp kConfigIfNoCmds[] = {
     {"hostname", "Restore default system network name"},
+    {"dsl",      "Negate a DSL parameter (no dsl operating-mode | sra | tone)"},
     {"shutdown", "Administratively bring up interface dsl 0"},
 };
 
-// Settings the ITU-T G.992.2 (G.lite) transceiver actually applies. PHY selection, node role,
-// rate adaptation, tone masking and the TDD timeout belong to the legacy TDD-DMT modem; they
-// have no effect on this full-duplex transceiver and are refused by cli_execute_config().
-constexpr CmdHelp kDslSubCmds[] = {
-    {"max-modulation",    "Cap max constellation per tone (qpsk|16qam|64qam)"},
+constexpr CmdHelp kConfigIfNoDslBasic[] = {
+    {"operating-mode", "Restore default DSL operating mode"},
+};
+
+constexpr CmdHelp kConfigIfNoDslSlave[] = {
+    {"operating-mode", "Restore default DSL operating mode (auto)"},
+    {"sra",            "Disable Showtime Seamless Rate Adaptation (SPLDSL)"},
+};
+
+constexpr CmdHelp kConfigIfNoDslSpldslMaster[] = {
+    {"operating-mode", "Restore default DSL operating mode (glite)"},
+    {"sra",            "Disable Showtime Seamless Rate Adaptation (bit-swap)"},
+    {"tone",           "Mask out a SPLDSL DMT data tone (2-29)"},
+};
+
+constexpr CmdHelp kDslSubCmdsGlite[] = {
+    {"max-modulation",    "Cap max constellation per tone (qpsk..256qam)"},
+    {"operating-mode",    "Select DSL modulation standard (glite|spldsl|css|auto)"},
     {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
     {"target-snr-margin", "Set target SNR margin in dB (0-12)"},
+};
+
+constexpr CmdHelp kDslSubCmdsSpldslMaster[] = {
+    {"max-modulation",    "Cap max constellation per tone (bpsk|qpsk|16qam|64qam)"},
+    {"operating-mode",    "Select DSL modulation standard (glite|spldsl|css)"},
+    {"sra",               "Enable Showtime Seamless Rate Adaptation (bit-swap)"},
+    {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
+    {"target-snr-margin", "Set target SNR margin in dB (0-12)"},
+    {"tdd-timeout",       "Set TDD retry timeout ceiling in ms (50-500)"},
+    {"tone",              "Enable a tone or all tones (2-29|all)"},
+    {"tone-range",        "Set active DMT tone band (<first 2-29> <last 2-29>)"},
+};
+
+constexpr CmdHelp kDslSubCmdsSpldslSlave[] = {
+    {"operating-mode",    "Select DSL modulation standard (auto|glite|spldsl|css)"},
+    {"sra",               "Enable Showtime Seamless Rate Adaptation (bit-swap)"},
+    {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
+    {"tdd-timeout",       "Set TDD retry timeout ceiling in ms (50-500)"},
+};
+
+constexpr CmdHelp kDslSubCmdsAutoSlave[] = {
+    {"max-modulation",    "Cap max constellation per tone in G.lite (qpsk..256qam)"},
+    {"operating-mode",    "Select DSL modulation standard (auto|glite|spldsl|css)"},
+    {"sra",               "Enable Showtime Seamless Rate Adaptation (SPLDSL)"},
+    {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
+    {"target-snr-margin", "Set target SNR margin in dB for G.lite (0-12)"},
+    {"tdd-timeout",       "Set TDD retry timeout ceiling in ms (50-500)"},
+};
+
+constexpr CmdHelp kDslSubCmdsCss[] = {
+    {"operating-mode",    "Select DSL modulation standard (glite|spldsl|css|auto)"},
+    {"stats-interval",    "Set telemetry update interval in ms (100-2000)"},
+    {"tdd-timeout",       "Set TDD retry timeout ceiling in ms (50-500)"},
+};
+
+constexpr CmdHelp kOpModeMaster[] = {
+    {"css",    "SPLDSL Chirp Spread Spectrum (SF4)"},
+    {"glite",  "ITU-T G.992.2 Annex A full-duplex G.lite (default)"},
+    {"spldsl", "SPLDSL custom TDD-DMT / OFDM (250 kHz)"},
+};
+
+constexpr CmdHelp kOpModeSlave[] = {
+    {"auto",   "Auto-detect G.lite or SPLDSL/CSS from Master (default)"},
+    {"css",    "Lock to SPLDSL Chirp Spread Spectrum (SF4)"},
+    {"glite",  "Lock to ITU-T G.992.2 Annex A G.lite"},
+    {"spldsl", "Lock to SPLDSL custom TDD-DMT / OFDM (250 kHz)"},
 };
 
 constexpr CmdHelp kShowSubCmds[] = {
     {"history", "Display the session command history"},
     {"terminal", "Display terminal settings"},
     {"bandwidth",      "Show Pico-to-Pico wire bandwidth test status"},
-    {"dsl",            "Show DMT physical layer (tones|scope|spectrum)"},
+    {"dsl",            "Show DSL physical layer (interface|tones|scope|spectrum)"},
     {"interfaces",     "Show interface status, brief summary, or counters"},
     {"logging",        "Show session syslog buffer (brief|csv)"},
     {"messages",       "Show ARQ text message history (brief)"},
@@ -127,9 +187,10 @@ constexpr CmdHelp kShowIfDslOptCmds[] = {
 };
 
 constexpr CmdHelp kShowDslSubCmds[] = {
-    {"scope",    "Show wire voltage capture waveform (16|32|64 samples)"},
-    {"spectrum", "Show 32-bin baseband frequency spectrum (brief)"},
-    {"tones",    "Show per-tone SNR (dB) and bit-loading table (brief)"},
+    {"interface", "Show Layer-1 DSL status, framing, margins and error counters"},
+    {"scope",     "Show wire voltage capture waveform (16|32|64 samples)"},
+    {"spectrum",  "Show baseband frequency spectrum (brief)"},
+    {"tones",     "Show per-tone SNR (dB) and bit-loading table (brief)"},
 };
 
 constexpr CmdHelp kBriefOptCmds[] = {
@@ -240,12 +301,29 @@ int parse_iface_name(const char* const* toks, size_t ntoks, size_t& consumed) {
 }
 
 const char* mod_cli_name(uint8_t max_bits) {
-    // G.992.2 loads a minimum of 2 bits/tone, so BPSK is not a selectable cap here.
     switch (max_bits) {
+        case 1: return "bpsk";
         case 2: return "qpsk";
+        case 3: return "8qam";
         case 4: return "16qam";
+        case 5: return "32qam";
+        case 6: return "64qam";
+        case 7: return "128qam";
+        case 8: return "256qam";
         default: return "64qam";
     }
+}
+
+uint8_t parse_mod_cli_bits(const char* s) {
+    if (iequals(s, "bpsk"))   return 1;
+    if (iequals(s, "qpsk"))   return 2;
+    if (iequals(s, "8qam"))   return 3;
+    if (iequals(s, "16qam"))  return 4;
+    if (iequals(s, "32qam"))  return 5;
+    if (iequals(s, "64qam"))  return 6;
+    if (iequals(s, "128qam")) return 7;
+    if (iequals(s, "256qam")) return 8;
+    return 6;
 }
 
 void fmt1(char* out, size_t n, float v) {
@@ -652,8 +730,18 @@ constexpr CmdHelp kProbe[] = {{"ping", "Send echo probes to the DSL peer"}};
 constexpr CmdHelp kCount[] = {{"<1-20>", "Repeat count (default 5)"}};
 constexpr CmdHelp kHost[] = {{"WORD", "This system's network name (1-24 characters)"}};
 constexpr CmdHelp kNumber[] = {{"0", "Interface number"}};
-constexpr CmdHelp kMod[] = {{"qpsk", "2 bits"}, {"16qam", "4 bits"}, {"64qam", "6 bits"}};
+constexpr CmdHelp kModGlite[] = {
+    {"qpsk", "2 bits/tone"}, {"8qam", "3 bits/tone"}, {"16qam", "4 bits/tone"},
+    {"32qam", "5 bits/tone"}, {"64qam", "6 bits/tone"}, {"128qam", "7 bits/tone"},
+    {"256qam", "8 bits/tone"},
+};
+constexpr CmdHelp kModSpldsl[] = {
+    {"bpsk", "1 bit/tone"}, {"qpsk", "2 bits/tone"}, {"16qam", "4 bits/tone"}, {"64qam", "6 bits/tone"},
+};
 constexpr CmdHelp kMargin[] = {{"<0-12>", "Target margin in dB"}};
+constexpr CmdHelp kTddTimeout[] = {{"<50-500>", "TDD retry timeout ceiling in ms"}};
+constexpr CmdHelp kToneOrAll[] = {{"<2-29>", "DMT tone index"}, {"all", "Enable all 26 data tones"}};
+constexpr CmdHelp kToneIdx[] = {{"<2-29>", "DMT tone index (2-29)"}};
 constexpr CmdHelp kInterval[] = {{"<100-2000>", "Statistics interval in milliseconds"}};
 constexpr CmdHelp kScope[] = {{"16", "16 samples"}, {"32", "32 samples"}, {"64", "64 samples"}};
 constexpr CmdHelp kMessage[] = {{"LINE", "Peer text (1-64 bytes)"}};
@@ -701,6 +789,8 @@ bool valid_argument(const CmdHelp* list, const char* word) {
     if (list == kLength) return numeric(word, 0, 255);
     if (list == kCount) return numeric(word, 1, 20);
     if (list == kMargin) return numeric(word, 0, 12);
+    if (list == kTddTimeout) return numeric(word, 50, 500);
+    if (list == kToneOrAll || list == kToneIdx) return numeric(word, 2, 29);
     if (list == kInterval) return numeric(word, 100, 2000);
     return false;
 }
@@ -729,6 +819,15 @@ Choices show_choices(const char* const* t, size_t n, bool user) {
             (n == 3 && iequals(t[2], "0"))) return {kShowIfDslOptCmds, true};
     } else if (iequals(cmd, "dsl")) {
         if (n == 1) return kShowDslSubCmds;
+        if (iequals(t[1], "interface")) {
+            if (n == 2) {
+                Choices c(kInterfaceSubCmds, true);
+                c.interfaces = true;
+                return c;
+            }
+            if (n == 3 && iequals(t[2], "dsl")) return kNumber;
+            return {};
+        }
         if (n == 2) return iequals(t[1], "scope") ? Choices(kScope, true) : Choices(kBriefOptCmds, true);
     } else if (n == 1) {
         if (iequals(cmd, "logging")) return {kShowLogSubCmds, true};
@@ -774,7 +873,7 @@ Choices exec_choices(const char* const* t, size_t n, Mode mode) {
     return {};
 }
 
-Choices choices(Mode mode, const char* const* t, size_t n) {
+Choices choices(Mode mode, NodeRole role, OperatingMode op_mode, const char* const* t, size_t n) {
     if (mode == Mode::Exec || mode == Mode::User) return exec_choices(t, n, mode);
     if (!n) {
         if (mode == Mode::ConfigIf) return kConfigIfCmds;
@@ -801,13 +900,38 @@ Choices choices(Mode mode, const char* const* t, size_t n) {
         --n;
     }
     if (iequals(t[0], "dsl")) {
-        // `no dsl <setting>` has no legal argument on the G.992.2 build.
-        if (n == 1) return neg ? Choices{} : Choices(kDslSubCmds);
+        const bool is_master = (role != NodeRole::Slave);
+        if (n == 1) {
+            if (neg) {
+                if (op_mode == OperatingMode::Spldsl && is_master) return kConfigIfNoDslSpldslMaster;
+                if (op_mode == OperatingMode::Spldsl || op_mode == OperatingMode::Auto) return kConfigIfNoDslSlave;
+                return kConfigIfNoDslBasic;
+            }
+            if (op_mode == OperatingMode::Css) return kDslSubCmdsCss;
+            if (op_mode == OperatingMode::Spldsl) {
+                return is_master ? Choices(kDslSubCmdsSpldslMaster) : Choices(kDslSubCmdsSpldslSlave);
+            }
+            if (op_mode == OperatingMode::Auto && !is_master) return kDslSubCmdsAutoSlave;
+            return kDslSubCmdsGlite;
+        }
+        if (neg) {
+            if (n == 2 && iequals(t[1], "tone") && op_mode == OperatingMode::Spldsl && is_master) return kToneIdx;
+            return {};
+        }
         if (n == 2) {
-            if (iequals(t[1], "max-modulation")) return kMod;
+            if (iequals(t[1], "operating-mode")) {
+                return is_master ? Choices(kOpModeMaster) : Choices(kOpModeSlave);
+            }
+            if (iequals(t[1], "max-modulation")) {
+                return (op_mode == OperatingMode::Spldsl) ? Choices(kModSpldsl) : Choices(kModGlite);
+            }
             if (iequals(t[1], "target-snr-margin")) return kMargin;
             if (iequals(t[1], "stats-interval")) return kInterval;
+            if (iequals(t[1], "tdd-timeout")) return kTddTimeout;
+            if (iequals(t[1], "tone")) return kToneOrAll;
+            if (iequals(t[1], "tone-range")) return kToneIdx;
         }
+        if (n == 3 && iequals(t[1], "tone-range")) return kToneIdx;
     }
     return {};
 }
@@ -820,10 +944,10 @@ struct Parsed {
     size_t offset = 0;
     bool ambiguous = false;
 
-    bool parse(Mode mode, char* buf, bool help) {
+    bool parse(Mode mode, NodeRole role, OperatingMode op_mode, char* buf, bool help) {
         char* p = buf;
         for (;;) {
-            next = choices(mode, words, size);
+            next = choices(mode, role, op_mode, words, size);
             while (*p == ' ' || *p == '\t') ++p;
             offset = p - buf;
             if (!*p) return true;
@@ -880,7 +1004,7 @@ void SerialConsole::cli_handle_question(uint64_t) {
     copy[cli_cursor_] = 0;
     Parsed p;
     bool any = false;
-    if (p.parse(cli_mode_, copy, true)) {
+    if (p.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, copy, true)) {
         for (size_t i = 0; i < p.next.count; ++i) {
             const auto& item = p.next.items[i];
             if (!iprefix(p.partial, item.name)) continue;
@@ -907,7 +1031,7 @@ void SerialConsole::cli_handle_tab() {
     std::memcpy(copy, cli_line_, cli_cursor_);
     copy[cli_cursor_] = 0;
     Parsed p;
-    if (!p.parse(cli_mode_, copy, true) || !*p.partial) return;
+    if (!p.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, copy, true) || !*p.partial) return;
     const char* match = nullptr;
     for (size_t i = 0; i < p.next.count; ++i) {
         const char* name = p.next.items[i].name;
@@ -932,7 +1056,7 @@ void SerialConsole::cli_execute_line(const char* line, uint64_t now_us, size_t i
     char copy[kMaxCliLine + 1];
     std::snprintf(copy, sizeof(copy), "%s", line);
     Parsed parsed;
-    if (!parsed.parse(cli_mode_, copy, false)) {
+    if (!parsed.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, copy, false)) {
         if (parsed.ambiguous) write_fmt("%% Ambiguous command: \"%s\"\r\n", line);
         else {
             const size_t suffix = cli_mode_ == CliMode::Config ? 9 :
@@ -1212,25 +1336,77 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
     }
 
     const ModemConfig previous = dsl_cfg_;
+    const OperatingMode default_op = (default_role_ == NodeRole::Slave)
+                                         ? OperatingMode::Auto
+                                         : OperatingMode::Glite;
     if (iequals(cmd, "shutdown")) {
         dsl_cfg_.admin_up = neg;
     } else if (iequals(cmd, "default")) {
         dsl_cfg_ = ModemConfig{};
-        dsl_cfg_.role = previous.role;
+        dsl_cfg_.role = default_role_;
+        dsl_cfg_.operating_mode = default_op;
+        dsl_cfg_.phy_mode = PhyMode::Dmt;
     } else {
         const char* sub = t[1];
-        // Only settings the ITU-T G.992.2 transceiver applies are listed in the grammar
-        // (kDslSubCmds / kMod), so the legacy TDD-DMT commands `dsl phy`, `dsl role`,
-        // `dsl sra`, `dsl tone`, `dsl tone-range` and `dsl tdd-timeout` never reach this
-        // handler: Parsed::parse() rejects them with a caret marker. `dsl max-modulation
-        // bpsk` is likewise refused because G.992.2 loads a minimum of 2 bits/tone.
-        if (iequals(sub, "target-snr-margin")) {
-            dsl_cfg_.snr_margin_db = std::atoi(t[2]);
+        if (iequals(sub, "operating-mode")) {
+            if (neg) {
+                dsl_cfg_.operating_mode = default_op;
+            } else if (iequals(t[2], "glite")) {
+                dsl_cfg_.operating_mode = OperatingMode::Glite;
+            } else if (iequals(t[2], "spldsl")) {
+                dsl_cfg_.operating_mode = OperatingMode::Spldsl;
+            } else if (iequals(t[2], "css")) {
+                dsl_cfg_.operating_mode = OperatingMode::Css;
+            } else if (iequals(t[2], "auto") && default_role_ == NodeRole::Slave) {
+                dsl_cfg_.operating_mode = OperatingMode::Auto;
+            } else {
+                write_str("% Invalid input\r\n");
+                return;
+            }
+            if (dsl_cfg_.operating_mode == OperatingMode::Css) {
+                dsl_cfg_.phy_mode = PhyMode::Css;
+            } else {
+                dsl_cfg_.phy_mode = PhyMode::Dmt;
+            }
+            if (dsl_cfg_.operating_mode == OperatingMode::Glite && dsl_cfg_.max_mod_bits < 2) {
+                dsl_cfg_.max_mod_bits = 2;
+            } else if (dsl_cfg_.operating_mode == OperatingMode::Spldsl && dsl_cfg_.max_mod_bits > 6) {
+                dsl_cfg_.max_mod_bits = 6;
+            }
+        } else if (iequals(sub, "target-snr-margin")) {
+            dsl_cfg_.snr_margin_db = static_cast<uint8_t>(std::atoi(t[2]));
         } else if (iequals(sub, "max-modulation")) {
-            dsl_cfg_.max_mod_bits =
-                iequals(t[2], "qpsk") ? 2 : iequals(t[2], "16qam") ? 4 : 6;
+            dsl_cfg_.max_mod_bits = parse_mod_cli_bits(t[2]);
         } else if (iequals(sub, "stats-interval")) {
-            dsl_cfg_.stats_interval_us = std::atoi(t[2]) * 1000u;
+            dsl_cfg_.stats_interval_us = static_cast<uint32_t>(std::atoi(t[2])) * 1000u;
+        } else if (iequals(sub, "sra")) {
+            dsl_cfg_.sra_enabled = !neg;
+        } else if (iequals(sub, "tdd-timeout")) {
+            dsl_cfg_.tdd_slot_us = static_cast<uint32_t>(std::atoi(t[2])) * 1000u;
+        } else if (iequals(sub, "tone")) {
+            if (iequals(t[2], "all")) {
+                dsl_cfg_.tone_mask = kDefaultToneMask;
+            } else {
+                int k = std::atoi(t[2]);
+                if (k == static_cast<int>(kDmtPilotToneA) || k == static_cast<int>(kDmtPilotToneB)) {
+                    write_str("% Pilot tones (8 and 24) cannot be masked.\r\n");
+                    return;
+                }
+                uint32_t bit = 1u << static_cast<unsigned>(k);
+                if (neg) dsl_cfg_.tone_mask &= ~bit;
+                else dsl_cfg_.tone_mask |= bit;
+                dsl_cfg_.tone_mask &= kDefaultToneMask;
+            }
+        } else if (iequals(sub, "tone-range")) {
+            int first = std::atoi(t[2]);
+            int last = std::atoi(t[3]);
+            if (first > last) {
+                write_str("% First tone must be <= last tone.\r\n");
+                return;
+            }
+            uint32_t mask = 0;
+            for (int k = first; k <= last; ++k) mask |= (1u << static_cast<unsigned>(k));
+            dsl_cfg_.tone_mask = mask & kDefaultToneMask;
         } else {
             write_str("% Invalid input\r\n");
             return;
@@ -1239,11 +1415,14 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
     if (!action_apply_config(now_us, "DSL0 configuration updated")) {
         dsl_cfg_ = previous;
         write_str("% Unable to queue DSL0 configuration. Change discarded.\r\n");
-    } else if ((dsl_cfg_.snr_margin_db != previous.snr_margin_db) ||
-               (dsl_cfg_.max_mod_bits != previous.max_mod_bits)) {
-        // The transceiver only applies the target margin and bits-per-tone cap during
-        // G.992.2 initialization (MSG1 / RATES / B&G), so the modem retrains automatically.
-        // Tell the operator instead of silently dropping the line back to the handshake.
+    } else if (dsl_cfg_.operating_mode != previous.operating_mode) {
+        add_log(now_us, "Operating mode set to %s", operating_mode_cli_name(dsl_cfg_.operating_mode));
+        cli_async_notify("%%DSL-5-MODE: dsl 0 operating-mode changed to %s; switching transceiver",
+                         operating_mode_cli_name(dsl_cfg_.operating_mode));
+    } else if ((dsl_cfg_.operating_mode == OperatingMode::Glite ||
+                (has_stats_ && phy_.active_mode == OperatingMode::Glite)) &&
+               ((dsl_cfg_.snr_margin_db != previous.snr_margin_db) ||
+                (dsl_cfg_.max_mod_bits != previous.max_mod_bits))) {
         add_log(now_us, "Line profile change applied; dsl 0 retraining");
         cli_async_notify("%%DSL-5-PROFILE: line profile changed; dsl 0 retraining to apply");
     }
@@ -1270,32 +1449,41 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         write_fmt("Current privilege level is %u\r\n", cli_mode_ == CliMode::User ? 1u : 15u);
         return;
     }
+    const OperatingMode active_mode = has_stats_
+                                          ? phy_.active_mode
+                                          : (dsl_cfg_.operating_mode == OperatingMode::Auto
+                                                 ? OperatingMode::Glite
+                                                 : dsl_cfg_.operating_mode);
+    const bool is_glite = (active_mode == OperatingMode::Glite);
+    const bool is_css = (active_mode == OperatingMode::Css);
+
     if (std::strcmp(sub, "version") == 0) {
         char up[16];
         format_uptime(static_cast<uint32_t>((now_us - boot_us_) / 1000000ULL), up, sizeof(up));
         bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         if (brief) {
-            write_fmt("SPLDSL " SPLDSL_BUILD_VERSION " | %s (%s) | up %s | %u tones | %s\r\n",
-                      hostname_, role_name(dsl_cfg_.role), up,
+            write_fmt("SPLDSL " SPLDSL_BUILD_VERSION " | %s (%s) | %s | up %s | %u tones | %s\r\n",
+                      hostname_, role_name(dsl_cfg_.role),
+                      operating_mode_cli_name(active_mode), up,
                       static_cast<unsigned>(raw_stats_.active_tones),
-                      modulation_name(raw_stats_.max_mod_bits));
+                      is_css ? "CSS-SF4" : modulation_name(raw_stats_.max_mod_bits));
             return;
         }
-        write_fmt("SPLDSL Firmware " SPLDSL_BUILD_VERSION " (ITU-T G.994.1 + G.992.2 G.lite)\r\n"
+        write_fmt("SPLDSL Firmware " SPLDSL_BUILD_VERSION " (Multi-Mode G.lite / SPLDSL / CSS)\r\n"
                   "  Hostname     : %s (default: %s)\r\n"
                   "  Node Role    : %s (fixed at build time)\r\n"
                   "  Uptime       : %s\r\n"
-                  "  Handshake    : G.994.1 A43, 539.0625 baud DPSK\r\n"
-                  "  Transceiver  : G.992.2 Annex A full-duplex DMT, 4312.5 Hz tone spacing\r\n"
-                  "  Pico profile : 414 kHz RX, 96-pt FFT, 6-sample CP, training-negotiated band\r\n"
-                  "  Modulation   : Off / QAM 2..8 bits per tone (negotiated per tone)\r\n"
+                  "  Config Mode  : %s (Active: %s)\r\n"
+                  "  G.lite PHY   : ITU-T G.994.1 A43 + G.992.2 Annex A FDD DMT (4312.5 Hz, 2..8 b/t)\r\n"
+                  "  SPLDSL PHY   : 250 kHz TDD-DMT (26 data tones, 3906.25 Hz, 1..6 b/t) / CSS-SF4\r\n"
                   "  Console      : USB CDC-ACM (Cisco IOS-like CLI)\r\n",
-                  hostname_, default_node_name_, role_name(dsl_cfg_.role), up);
+                  hostname_, default_node_name_, role_name(dsl_cfg_.role), up,
+                  operating_mode_cli_name(dsl_cfg_.operating_mode),
+                  operating_mode_display_name(active_mode));
         return;
     }
 
     if (std::strcmp(sub, "interfaces") == 0) {
-        // Parse optional `DSL0`, followed by optional `brief` or `counters`
         size_t idx = 1;
         size_t consumed = 0;
         if (parse_iface_name(toks + idx, ntoks - idx, consumed) == 1) {
@@ -1313,13 +1501,24 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             fmt1(atten, sizeof(atten), s.attenuation_db);
             const char* admin_s = !dsl_cfg_.admin_up ? "admin-down" : (linked ? "up" : "down");
             const char* proto_s = !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle);
-            const bool is_css = has_stats_ && raw_stats_.phy_mode == PhyMode::Css;
-            char tones_col[12];
-            if (is_css) std::snprintf(tones_col, sizeof(tones_col), "CSS");
-            else std::snprintf(tones_col, sizeof(tones_col), "%2u/26", static_cast<unsigned>(raw_stats_.active_tones));
+            char mode_col[18];
+            if (is_css) {
+                std::snprintf(mode_col, sizeof(mode_col), "CSS-SF4");
+            } else if (is_glite) {
+                if (phy_.rx_num_tones > 0) {
+                    std::snprintf(mode_col, sizeof(mode_col), "G.lite %u/%u",
+                                  static_cast<unsigned>(raw_stats_.active_tones),
+                                  static_cast<unsigned>(phy_.rx_num_tones));
+                } else {
+                    std::snprintf(mode_col, sizeof(mode_col), "G.lite");
+                }
+            } else {
+                std::snprintf(mode_col, sizeof(mode_col), "SPLDSL %u/26",
+                              static_cast<unsigned>(raw_stats_.active_tones));
+            }
             write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
                       "DSL0", role_name(dsl_cfg_.role), admin_s, proto_s,
-                      tx_k, rx_k, snr, atten, tones_col);
+                      tx_k, rx_k, snr, atten, mode_col);
             return;
         }
 
@@ -1328,41 +1527,74 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             uint32_t tx_f = raw_stats_.tx_frames_total - counter_base_tx_;
             uint32_t crc_e = raw_stats_.crc_errors_total - counter_base_crc_;
             uint32_t fec_c = raw_stats_.fec_corrected_total - counter_base_fec_;
-            const bool showtime = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
-            write_fmt("DSL0 MAC / PHY Counters:\r\n"
-                      "  TX superframes : %lu\r\n"
-                      "  RX superframes : %lu\r\n"
-                      "  CRC/RS/HEC err : %lu\r\n"
-                      "  RS corrected   : %lu bytes\r\n"
-                      "  ADC overruns   : %lu\r\n"
-                      "  TX DMA stalls  : %lu\r\n"
-                      "  RX ring slips  : %lu\r\n"
-                      "  Symbol timing  : last_demod=%lu us, worst_demod=%lu us (DMT budget 246 us)\r\n",
-                      static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
-                      static_cast<unsigned long>(crc_e), static_cast<unsigned long>(fec_c),
-                      static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs),
-                      static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls),
-                      static_cast<unsigned long>(phy_.rx_slips - counter_base_phy_.rx_slips),
-                      static_cast<unsigned long>(phy_.demod_us),
-                      static_cast<unsigned long>(phy_.demod_max_us));
-            // Diagnostic slots 3..6 carry G.994.1 counters during the handshake and ATM/RS
-            // counters in Showtime (see the Core 1 telemetry mapping in main.cpp).
-            if (showtime) {
-                write_fmt("  ATM RX cells   : %lu (HEC errors %lu)\r\n",
-                          static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
-                          static_cast<unsigned long>(phy_.fail_stages[4] - counter_base_phy_.fail_stages[4]));
+            if (is_glite) {
+                const bool showtime = has_stats_ && raw_stats_.link_state == LinkState::Showtime;
+                write_fmt("DSL0 G.992.2 (G.lite) MAC / PHY Counters:\r\n"
+                          "  TX superframes : %lu\r\n"
+                          "  RX superframes : %lu\r\n"
+                          "  CRC-8 errors   : %lu\r\n"
+                          "  RS corrected   : %lu bytes\r\n"
+                          "  RS uncorrect.  : %lu codewords\r\n"
+                          "  ATM RX cells   : %lu (idle %lu, HEC errors %lu, %s)\r\n"
+                          "  Sync misses    : %lu (last drop: %s)\r\n"
+                          "  Echo canceller : pre_rms=%lu, post_rms=%lu, hw_drift=%ld\r\n"
+                          "  ADC overruns   : %lu\r\n"
+                          "  TX DMA stalls  : %lu\r\n"
+                          "  RX ring slips  : %lu\r\n"
+                          "  Symbol timing  : last_demod=%lu us, worst_demod=%lu us (DMT budget 246 us)\r\n",
+                          static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
+                          static_cast<unsigned long>(phy_.g992_crc8_errors - counter_base_phy_.g992_crc8_errors),
+                          static_cast<unsigned long>(phy_.g992_rs_corrected - counter_base_phy_.g992_rs_corrected),
+                          static_cast<unsigned long>(phy_.g992_rs_uncorrectable - counter_base_phy_.g992_rs_uncorrectable),
+                          static_cast<unsigned long>(phy_.g992_atm_rx_cells - counter_base_phy_.g992_atm_rx_cells),
+                          static_cast<unsigned long>(phy_.g992_atm_idle_cells - counter_base_phy_.g992_atm_idle_cells),
+                          static_cast<unsigned long>(phy_.g992_atm_hec_errors - counter_base_phy_.g992_atm_hec_errors),
+                          phy_.g992_atm_sync ? "SYNC" : "HUNT",
+                          static_cast<unsigned long>(phy_.g992_rx_sync_fails),
+                          g992::drop_reason_name(phy_.g992_drop_reason),
+                          static_cast<unsigned long>(phy_.g992_echo_rms_pre),
+                          static_cast<unsigned long>(phy_.g992_echo_rms_post),
+                          static_cast<long>(phy_.g992_echo_drift_words),
+                          static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs),
+                          static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls),
+                          static_cast<unsigned long>(phy_.rx_slips - counter_base_phy_.rx_slips),
+                          static_cast<unsigned long>(phy_.demod_us),
+                          static_cast<unsigned long>(phy_.demod_max_us));
+                if (!showtime) {
+                    write_fmt("  G.994.1 / Init : init=%s g994=%s flags=%lu galf=%lu valid=%lu crc_err=%lu pwr=%lu (c=%lu,%lu,%lu)\r\n",
+                              g992::init_state_name(phy_.g992_init_state),
+                              g994::state_name(phy_.g994_state),
+                              static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
+                              static_cast<unsigned long>(phy_.fail_stages[4] - counter_base_phy_.fail_stages[4]),
+                              static_cast<unsigned long>(phy_.fail_stages[5] - counter_base_phy_.fail_stages[5]),
+                              static_cast<unsigned long>(phy_.fail_stages[6] - counter_base_phy_.fail_stages[6]),
+                              static_cast<unsigned long>(phy_.g994_pwr[0]),
+                              static_cast<unsigned long>(phy_.g994_pwr[1]),
+                              static_cast<unsigned long>(phy_.g994_pwr[2]),
+                              static_cast<unsigned long>(phy_.g994_pwr[3]));
+                }
             } else {
-                write_fmt("  G.994.1 RX     : state=%lu init=%lu flags=%lu galf=%lu valid=%lu crc_err=%lu pwr=%lu (c=%lu,%lu,%lu)\r\n",
-                          static_cast<unsigned long>(phy_.fail_stages[2]),
-                          static_cast<unsigned long>(phy_.fail_stages[1]),
+                write_fmt("DSL0 %s MAC / PHY Counters:\r\n"
+                          "  TX frames      : %lu\r\n"
+                          "  RX frames      : %lu\r\n"
+                          "  CRC errors     : %lu\r\n"
+                          "  FEC corrected  : %lu bits\r\n"
+                          "  ADC overruns   : %lu\r\n"
+                          "  TX DMA stalls  : %lu\r\n"
+                          "  RX fail stages : sync=%lu hdr=%lu len=%lu crc=%lu trunc=%lu\r\n"
+                          "  Burst timing   : last_tx=%lu us, last_demod=%lu us\r\n",
+                          operating_mode_display_name(active_mode),
+                          static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
+                          static_cast<unsigned long>(crc_e), static_cast<unsigned long>(fec_c),
+                          static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs),
+                          static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls),
+                          static_cast<unsigned long>(phy_.fail_stages[1] - counter_base_phy_.fail_stages[1]),
+                          static_cast<unsigned long>(phy_.fail_stages[2] - counter_base_phy_.fail_stages[2]),
                           static_cast<unsigned long>(phy_.fail_stages[3] - counter_base_phy_.fail_stages[3]),
                           static_cast<unsigned long>(phy_.fail_stages[4] - counter_base_phy_.fail_stages[4]),
                           static_cast<unsigned long>(phy_.fail_stages[5] - counter_base_phy_.fail_stages[5]),
-                          static_cast<unsigned long>(phy_.fail_stages[6] - counter_base_phy_.fail_stages[6]),
-                          static_cast<unsigned long>(phy_.g994_pwr[0]),
-                          static_cast<unsigned long>(phy_.g994_pwr[1]),
-                          static_cast<unsigned long>(phy_.g994_pwr[2]),
-                          static_cast<unsigned long>(phy_.g994_pwr[3]));
+                          static_cast<unsigned long>(phy_.tx_dur_us),
+                          static_cast<unsigned long>(phy_.demod_us));
             }
             return;
         }
@@ -1391,66 +1623,273 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             fmt2(pay_s, sizeof(pay_s), ptx + prx);
 
             const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
-            char drift_s[24];
-            // Clock drift is the MEDLEY phase-slope estimate and stays 0 until it exists.
-            if (s.clock_drift_ppm != 0.0f) std::snprintf(drift_s, sizeof(drift_s), "%s ppm", drift);
-            else std::snprintf(drift_s, sizeof(drift_s), "not yet estimated");
 
-            write_fmt("DSL0 is %s, line protocol is %s (%s, %s, G.992.2 full-duplex DMT)\r\n",
+            write_fmt("DSL0 is %s, line protocol is %s (%s, %s, %s)\r\n",
                       !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
                       dsl_cfg_.admin_up && linked ? "up" : "down",
                       !dsl_cfg_.admin_up ? "down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
-                      role_name(dsl_cfg_.role));
-            // The margin and modulation cap are configured per board on this build: MSG1
-            // advertises them but the peer does not apply the remote value.
-            write_fmt("  Line profile (per board): margin=%udB max-mod=%s\r\n",
-                      static_cast<unsigned>(eff.snr_margin_db),
-                      modulation_name(eff.max_mod_bits));
-            write_fmt("  Physical layer:\r\n"
-                      "    Signal-to-noise  : %s dB        Clock drift    : %s\r\n"
-                      "    Est. attenuation : %s dB\r\n"
-                      "    Est. line length : %s\r\n"
-                      "    Not measured     : peak-to-peak, DC bias, edge rise, preamble noise, quiet floor\r\n",
-                      snr, drift_s, atten, len_s);
-            char band_s[48];
-            if (phy_.rx_num_tones > 0 && phy_.rx_fft_n > 0) {
-                std::snprintf(band_s, sizeof(band_s), "T%u-T%u (%u Hz spacing)",
-                              static_cast<unsigned>(phy_.rx_first_tone),
-                              static_cast<unsigned>(static_cast<uint32_t>(phy_.rx_first_tone) +
-                                                    phy_.rx_num_tones - 1u),
-                              static_cast<unsigned>(phy_.rx_sample_rate_hz / phy_.rx_fft_n));
-            } else {
-                std::snprintf(band_s, sizeof(band_s), "not yet negotiated");
-            }
+                      role_name(dsl_cfg_.role),
+                      operating_mode_display_name(active_mode));
 
-            write_fmt("  Modulation & timing:\r\n"
-                      "    RX band          : %s\r\n"
-                      "    Data tones       : %u loaded     Max modulation : %s\r\n"
-                      "    Negotiated TX/RX : %s / %s kbps\r\n"
-                      "    Block exchange   : %s ms        RX demod       : %s ms\r\n",
-                      band_s,
-                      static_cast<unsigned>(raw_stats_.active_tones),
-                      modulation_name(raw_stats_.max_mod_bits),
-                      tx_k, rx_k, tx_d, dmu);
-            write_fmt("  Transport:\r\n"
-                      "    Payload rate     : %s kbps      Round trip     : %u ms\r\n"
-                      "    TX/RX frames     : %lu / %lu    FEC bits       : %lu\r\n"
-                      "    RX errors        : %lu (%s%%)\r\n",
-                      pay_s, static_cast<unsigned>(s.rtt_ms),
-                      static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
-                      static_cast<unsigned long>(fec_c),
-                      static_cast<unsigned long>(crc_e), err_p);
+            if (is_glite) {
+                char drift_s[24];
+                if (s.clock_drift_ppm != 0.0f) std::snprintf(drift_s, sizeof(drift_s), "%s ppm", drift);
+                else std::snprintf(drift_s, sizeof(drift_s), "not yet estimated");
+
+                write_fmt("  Operating mode   : %s (active: %s, init: %s)\r\n"
+                          "  Line profile     : margin=%udB max-mod=%s\r\n",
+                          operating_mode_cli_name(dsl_cfg_.operating_mode),
+                          phy_.g992_narrow ? "414 kHz narrowband" : "Annex A full-band",
+                          g992::init_state_name(phy_.g992_init_state),
+                          static_cast<unsigned>(eff.snr_margin_db),
+                          modulation_name(eff.max_mod_bits));
+                write_fmt("  Physical layer:\r\n"
+                          "    Signal-to-noise  : %s dB        Clock drift    : %s\r\n"
+                          "    Est. attenuation : %s dB        Est. length    : %s\r\n"
+                          "    Echo canceller   : pre=%lu post=%lu drift=%ld\r\n",
+                          snr, drift_s, atten, len_s,
+                          static_cast<unsigned long>(phy_.g992_echo_rms_pre),
+                          static_cast<unsigned long>(phy_.g992_echo_rms_post),
+                          static_cast<long>(phy_.g992_echo_drift_words));
+                char band_s[48];
+                if (phy_.rx_num_tones > 0 && phy_.rx_fft_n > 0) {
+                    std::snprintf(band_s, sizeof(band_s), "T%u-T%u (%u Hz spacing)",
+                                  static_cast<unsigned>(phy_.rx_first_tone),
+                                  static_cast<unsigned>(static_cast<uint32_t>(phy_.rx_first_tone) +
+                                                        phy_.rx_num_tones - 1u),
+                                  static_cast<unsigned>(phy_.rx_sample_rate_hz / phy_.rx_fft_n));
+                } else {
+                    std::snprintf(band_s, sizeof(band_s), "not yet negotiated");
+                }
+                write_fmt("  Modulation & framing:\r\n"
+                          "    RX band          : %s\r\n"
+                          "    Loaded tones     : TX %u / RX %u   Max modulation : %s\r\n"
+                          "    Negotiated TX/RX : %s / %s kbps (TX K=%u R=%u, RX K=%u R=%u)\r\n"
+                          "    Block exchange   : %s ms        RX demod       : %s ms (max %lu us)\r\n",
+                          band_s,
+                          static_cast<unsigned>(phy_.g992_tx_active_tones),
+                          static_cast<unsigned>(raw_stats_.active_tones),
+                          modulation_name(raw_stats_.max_mod_bits),
+                          tx_k, rx_k,
+                          static_cast<unsigned>(phy_.g992_k_tx), static_cast<unsigned>(phy_.g992_r_tx),
+                          static_cast<unsigned>(phy_.g992_k_rx), static_cast<unsigned>(phy_.g992_r_rx),
+                          tx_d, dmu, static_cast<unsigned long>(phy_.demod_max_us));
+                write_fmt("  ATM TC & Transport:\r\n"
+                          "    Payload rate     : %s kbps      ATM sync       : %s\r\n"
+                          "    TX/RX superframes: %lu / %lu    RS corrected   : %lu bytes (uncorr %lu)\r\n"
+                          "    CRC-8 / HEC err  : %lu / %lu    ATM RX cells   : %lu (idle %lu)\r\n",
+                          pay_s, phy_.g992_atm_sync ? "SYNC" : "HUNT",
+                          static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
+                          static_cast<unsigned long>(phy_.g992_rs_corrected - counter_base_phy_.g992_rs_corrected),
+                          static_cast<unsigned long>(phy_.g992_rs_uncorrectable - counter_base_phy_.g992_rs_uncorrectable),
+                          static_cast<unsigned long>(phy_.g992_crc8_errors - counter_base_phy_.g992_crc8_errors),
+                          static_cast<unsigned long>(phy_.g992_atm_hec_errors - counter_base_phy_.g992_atm_hec_errors),
+                          static_cast<unsigned long>(phy_.g992_atm_rx_cells - counter_base_phy_.g992_atm_rx_cells),
+                          static_cast<unsigned long>(phy_.g992_atm_idle_cells - counter_base_phy_.g992_atm_idle_cells));
+            } else {
+                char vpp[16], dc[16], rise[16], pnoise[16], nfl[16];
+                fmt1(vpp, sizeof(vpp), s.signal_vpp_mv);
+                fmt1(dc, sizeof(dc), s.dc_offset_mv);
+                fmt1(rise, sizeof(rise), s.rc_rise_time_us);
+                fmt1(pnoise, sizeof(pnoise), s.preamble_noise_mv);
+                fmt1(nfl, sizeof(nfl), s.noise_floor_db);
+                write_fmt("  Operating mode   : %s (margin=%udB max-mod=%s sra=%s tdd=%lums)\r\n",
+                          operating_mode_cli_name(dsl_cfg_.operating_mode),
+                          static_cast<unsigned>(eff.snr_margin_db),
+                          is_css ? "CSS-SF4" : modulation_name(eff.max_mod_bits),
+                          eff.sra_enabled ? "on" : "off",
+                          static_cast<unsigned long>(eff.tdd_slot_us / 1000u));
+                write_fmt("  Physical layer:\r\n"
+                          "    Signal-to-noise  : %s dB        Clock drift    : %s ppm\r\n"
+                          "    Est. attenuation : %s dB        Est. length    : %s\r\n"
+                          "    Signal Vpp       : %s mV        DC offset      : %s mV\r\n"
+                          "    RC rise time     : %s us        Preamble noise : %s mV (floor %s dB)\r\n",
+                          snr, drift, atten, len_s, vpp, dc, rise, pnoise, nfl);
+                write_fmt("  Modulation & timing:\r\n"
+                          "    Data tones       : %u / 26      Max modulation : %s\r\n"
+                          "    Raw TX / RX      : %s / %s kbps\r\n"
+                          "    TX burst         : %s ms        RX demod       : %s ms\r\n",
+                          static_cast<unsigned>(raw_stats_.active_tones),
+                          is_css ? "CSS-SF4" : modulation_name(raw_stats_.max_mod_bits),
+                          tx_k, rx_k, tx_d, dmu);
+                write_fmt("  Transport:\r\n"
+                          "    Payload rate     : %s kbps      Round trip     : %u ms\r\n"
+                          "    TX/RX frames     : %lu / %lu    FEC bits       : %lu\r\n"
+                          "    RX errors        : %lu (%s%%)\r\n",
+                          pay_s, static_cast<unsigned>(s.rtt_ms),
+                          static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
+                          static_cast<unsigned long>(fec_c),
+                          static_cast<unsigned long>(crc_e), err_p);
+            }
         }
         return;
     }
 
     if (std::strcmp(sub, "dsl") == 0) {
         const char* dsub = toks[1];
+        if (std::strcmp(dsub, "interface") == 0) {
+            char snr[16], atten[16], len_s[16], drift[16], tx_k[16], rx_k[16];
+            fmt1(snr, sizeof(snr), s.snr_db);
+            fmt1(atten, sizeof(atten), s.attenuation_db);
+            format_est_line_length(len_s, sizeof(len_s), s.attenuation_db, has_stats_ && linked);
+            fmt1(drift, sizeof(drift), s.clock_drift_ppm);
+            fmt1(tx_k, sizeof(tx_k), static_cast<float>(raw_stats_.tx_bitrate_bps) / 1000.0f);
+            fmt1(rx_k, sizeof(rx_k), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
+            const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
+            uint32_t rx_f = raw_stats_.rx_frames_total - counter_base_rx_;
+            uint32_t tx_f = raw_stats_.tx_frames_total - counter_base_tx_;
+
+            write_fmt("DSL0 (%s)\r\n"
+                      "  Modem Status     : %s\r\n"
+                      "  Configured Mode  : %s\r\n"
+                      "  Trained Mode     : %s\r\n",
+                      dsl_cfg_.role == NodeRole::Master ? "ATU-C / Master" : "ATU-R / Slave",
+                      !dsl_cfg_.admin_up ? "Admin Down" : link_state_name(has_stats_ ? raw_stats_.link_state : LinkState::Idle),
+                      operating_mode_cli_name(dsl_cfg_.operating_mode),
+                      operating_mode_display_name(active_mode));
+            if (is_glite) {
+                write_fmt("  Init / Handshake : %s (G.994.1: %s)\r\n"
+                          "  Band Profile     : %s (Annex A, 4312.5 Hz spacing)\r\n"
+                          "  Last Drop Reason : %s\r\n"
+                          "  Speed (kbps)     : TX %s / RX %s (bits/sym: TX %u / RX %u)\r\n"
+                          "  Loaded Tones     : TX %u / RX %u (max mod: %s, cap: %s)\r\n"
+                          "  Framing (K, R)   : TX K=%u R=%u / RX K=%u R=%u\r\n"
+                          "  SNR / Target     : %s dB / %u dB\r\n"
+                          "  Attenuation      : %s dB (est. length: %s)\r\n",
+                          g992::init_state_name(phy_.g992_init_state),
+                          g994::state_name(phy_.g994_state),
+                          phy_.g992_narrow ? "414 kHz SPLDSL narrowband" : "Full-band G.992.2 Annex A",
+                          g992::drop_reason_name(phy_.g992_drop_reason),
+                          tx_k, rx_k,
+                          static_cast<unsigned>(phy_.g992_bits_tx), static_cast<unsigned>(phy_.g992_bits_rx),
+                          static_cast<unsigned>(phy_.g992_tx_active_tones),
+                          static_cast<unsigned>(raw_stats_.active_tones),
+                          modulation_name(raw_stats_.max_mod_bits),
+                          modulation_name(eff.max_mod_bits),
+                          static_cast<unsigned>(phy_.g992_k_tx), static_cast<unsigned>(phy_.g992_r_tx),
+                          static_cast<unsigned>(phy_.g992_k_rx), static_cast<unsigned>(phy_.g992_r_rx),
+                          snr, static_cast<unsigned>(eff.snr_margin_db),
+                          atten, len_s);
+                if (dsl_cfg_.role == NodeRole::Master && (phy_.g992_peer_att_db || phy_.g992_peer_margin_db)) {
+                    write_fmt("  Far-End (R-MSG)  : atten=%u dB, margin=%u dB\r\n",
+                              static_cast<unsigned>(phy_.g992_peer_att_db),
+                              static_cast<unsigned>(phy_.g992_peer_margin_db));
+                }
+                write_fmt("  Clock Drift      : %s\r\n"
+                          "  Echo Canceller   : pre_rms=%lu, post_rms=%lu, hw_drift=%ld\r\n"
+                          "  ATM TC           : %s, RX cells=%lu (idle=%lu), HEC errors=%lu\r\n"
+                          "  Errors & FEC     : CRC-8=%lu, RS corrected=%lu B, RS uncorr=%lu, sync_miss=%lu\r\n"
+                          "  Superframes      : TX %lu / RX %lu\r\n"
+                          "  Real-time Health : demod=%lu us (worst %lu us / 246 us, hal=%lu us), slips=%lu, stalls=%lu, over=%lu\r\n",
+                          s.clock_drift_ppm != 0.0f ? drift : "not yet estimated",
+                          static_cast<unsigned long>(phy_.g992_echo_rms_pre),
+                          static_cast<unsigned long>(phy_.g992_echo_rms_post),
+                          static_cast<long>(phy_.g992_echo_drift_words),
+                          phy_.g992_atm_sync ? "SYNC" : "HUNT",
+                          static_cast<unsigned long>(phy_.g992_atm_rx_cells - counter_base_phy_.g992_atm_rx_cells),
+                          static_cast<unsigned long>(phy_.g992_atm_idle_cells - counter_base_phy_.g992_atm_idle_cells),
+                          static_cast<unsigned long>(phy_.g992_atm_hec_errors - counter_base_phy_.g992_atm_hec_errors),
+                          static_cast<unsigned long>(phy_.g992_crc8_errors - counter_base_phy_.g992_crc8_errors),
+                          static_cast<unsigned long>(phy_.g992_rs_corrected - counter_base_phy_.g992_rs_corrected),
+                          static_cast<unsigned long>(phy_.g992_rs_uncorrectable - counter_base_phy_.g992_rs_uncorrectable),
+                          static_cast<unsigned long>(phy_.g992_rx_sync_fails),
+                          static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
+                          static_cast<unsigned long>(phy_.demod_us),
+                          static_cast<unsigned long>(phy_.demod_max_us),
+                          static_cast<unsigned long>(phy_.tx_dur_us),
+                          static_cast<unsigned long>(phy_.rx_slips - counter_base_phy_.rx_slips),
+                          static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls),
+                          static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs));
+            } else {
+                char vpp[16], dc[16], rise[16], pnoise[16], nfl[16];
+                fmt1(vpp, sizeof(vpp), s.signal_vpp_mv);
+                fmt1(dc, sizeof(dc), s.dc_offset_mv);
+                fmt1(rise, sizeof(rise), s.rc_rise_time_us);
+                fmt1(pnoise, sizeof(pnoise), s.preamble_noise_mv);
+                fmt1(nfl, sizeof(nfl), s.noise_floor_db);
+                write_fmt("  Speed (kbps)     : TX %s / RX %s (raw)\r\n"
+                          "  Loaded Tones     : %u / 26 (max mod: %s, cap: %s, SRA: %s)\r\n"
+                          "  SNR / Target     : %s dB / %u dB\r\n"
+                          "  Attenuation      : %s dB (est. length: %s)\r\n"
+                          "  Analog Line      : Vpp=%s mV, DC=%s mV, rise=%s us, noise=%s mV, floor=%s dB\r\n"
+                          "  Clock Drift      : %s ppm\r\n"
+                          "  Frames & Errors  : TX %lu / RX %lu, CRC=%lu, FEC=%lu bits\r\n"
+                          "  HAL Counters     : stalls=%lu, adc_over=%lu, tx=%lu us, demod=%lu us\r\n",
+                          tx_k, rx_k,
+                          static_cast<unsigned>(raw_stats_.active_tones),
+                          is_css ? "CSS-SF4" : modulation_name(raw_stats_.max_mod_bits),
+                          is_css ? "CSS-SF4" : modulation_name(eff.max_mod_bits),
+                          eff.sra_enabled ? "on" : "off",
+                          snr, static_cast<unsigned>(eff.snr_margin_db),
+                          atten, len_s, vpp, dc, rise, pnoise, nfl, drift,
+                          static_cast<unsigned long>(tx_f), static_cast<unsigned long>(rx_f),
+                          static_cast<unsigned long>(raw_stats_.crc_errors_total - counter_base_crc_),
+                          static_cast<unsigned long>(raw_stats_.fec_corrected_total - counter_base_fec_),
+                          static_cast<unsigned long>(phy_.tx_stalls - counter_base_phy_.tx_stalls),
+                          static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs),
+                          static_cast<unsigned long>(phy_.tx_dur_us),
+                          static_cast<unsigned long>(phy_.demod_us));
+            }
+            return;
+        }
         if (std::strcmp(dsub, "tones") == 0) {
             const bool brief = (ntoks >= 3 && iequals(toks[2], "brief"));
-            // Slots 0..rx_num_tones-1 of the telemetry snapshot are the active G.992.2 RX
-            // band, so slot i is tone (rx_first_tone + i). The band is only known once Core 1
-            // has published a snapshot from the trained transceiver.
+            if (is_css) {
+                write_str("% CSS (SF4) uses chirp spread spectrum rather than DMT tones.\r\n");
+                return;
+            }
+            if (!is_glite) {
+                // SPLDSL 250 kHz TDD-DMT (tones 2..29, pilots 8 & 24, 3906.25 Hz spacing).
+                constexpr float spacing_hz = static_cast<float>(kSampleRateHz) / static_cast<float>(kDmtN);
+                size_t loaded = 0, measured = 0;
+                float min_snr = 999.0f, max_snr = -999.0f, sum_snr = 0.0f;
+                for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+                    if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
+                    if (raw_stats_.bits_per_tone[k] > 0) ++loaded;
+                    const float db = static_cast<float>(s.snr_per_tone[k]) * 0.25f;
+                    if (db > 0.0f) {
+                        ++measured;
+                        if (db < min_snr) min_snr = db;
+                        if (db > max_snr) max_snr = db;
+                        sum_snr += db;
+                    }
+                }
+                if (brief) {
+                    char bmap[kDmtNumTones + 1] = {};
+                    size_t bi = 0;
+                    for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+                        if (k == kDmtPilotToneA || k == kDmtPilotToneB) bmap[bi++] = 'P';
+                        else bmap[bi++] = raw_stats_.bits_per_tone[k] ? static_cast<char>('0' + raw_stats_.bits_per_tone[k]) : '.';
+                    }
+                    bmap[bi] = '\0';
+                    char min_s[12], avg_s[12], max_s[12], rate_s[12];
+                    fmt1(min_s, sizeof(min_s), measured ? min_snr : 0.0f);
+                    fmt1(avg_s, sizeof(avg_s), measured ? (sum_snr / static_cast<float>(measured)) : 0.0f);
+                    fmt1(max_s, sizeof(max_s), measured ? max_snr : 0.0f);
+                    fmt1(rate_s, sizeof(rate_s), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
+                    write_fmt("SPLDSL T02-T29  spacing=3.9 kHz  [%s]  loaded=%u/26  SNR=%s/%s/%s dB  rx=%s kbps\r\n",
+                              bmap, static_cast<unsigned>(loaded), min_s, avg_s, max_s, rate_s);
+                    return;
+                }
+                write_str("Tone   Freq(kHz)  SNR(dB)  Bits  Mod     Bar\r\n");
+                for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+                    const bool is_pilot = (k == kDmtPilotToneA || k == kDmtPilotToneB);
+                    const float freq = static_cast<float>(k) * spacing_hz / 1000.0f;
+                    const float db = static_cast<float>(s.snr_per_tone[k]) * 0.25f;
+                    const uint8_t bits = raw_stats_.bits_per_tone[k];
+                    char fs[12], ds[12];
+                    fmt2(fs, sizeof(fs), freq);
+                    fmt1(ds, sizeof(ds), db);
+                    const int bar_len = std::clamp(static_cast<int>(db * 0.5f), 0, 24);
+                    char bar[25];
+                    std::memset(bar, is_pilot ? '=' : (bits ? '#' : '.'), static_cast<size_t>(bar_len));
+                    bar[bar_len] = '\0';
+                    write_fmt("T%-4u   %7s    %5s    %-4u  %-6s  %s\r\n",
+                              static_cast<unsigned>(k), fs, ds, static_cast<unsigned>(bits),
+                              is_pilot ? "Pilot" : modulation_name(bits), bar);
+                }
+                return;
+            }
             if (!has_stats_ || phy_.rx_num_tones == 0 || phy_.rx_fft_n == 0) {
                 write_str("% Receive band not negotiated yet (no G.992.2 tone telemetry).\r\n");
                 return;
@@ -1499,7 +1938,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 return;
             }
 
-            write_fmt("Tone   Freq(kHz)  SNR(dB)  Bits  Mod     Bar\r\n");
+            write_fmt("Tone   Freq(kHz)  SNR(dB)  Bits  Mod      Bar\r\n");
             for (uint16_t i = 0; i < count; ++i) {
                 const uint16_t tone = static_cast<uint16_t>(first + i);
                 const bool is_pilot = (tone == pilot);
@@ -1513,7 +1952,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 char bar[25];
                 std::memset(bar, is_pilot ? '=' : (bits ? '#' : '.'), static_cast<size_t>(bar_len));
                 bar[bar_len] = '\0';
-                write_fmt("T%-4u   %7s    %5s    %-4u  %-6s  %s\r\n",
+                write_fmt("T%-4u   %7s    %5s    %-4u  %-7s  %s\r\n",
                           static_cast<unsigned>(tone), fs, ds,
                           static_cast<unsigned>(bits),
                           is_pilot ? "Pilot" : modulation_name(bits),
@@ -1527,10 +1966,16 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 int req = std::atoi(toks[2]);
                 if (req == 16 || req == 32 || req == 64) cnt = static_cast<uint8_t>(req);
             }
-            // The G.992.2 capture is the echo-cancelled RX waveform as a normalized sample
-            // value, not a calibrated voltage, so no absolute Vpp or DC bias is claimed.
-            write_fmt("Echo-cancelled RX capture (%u samples, relative)\r\n",
-                      static_cast<unsigned>(cnt));
+            if (is_glite) {
+                write_fmt("Echo-cancelled RX capture (%u samples, relative)\r\n",
+                          static_cast<unsigned>(cnt));
+            } else {
+                char vpp[16], dc[16];
+                fmt1(vpp, sizeof(vpp), s.signal_vpp_mv);
+                fmt1(dc, sizeof(dc), s.dc_offset_mv);
+                write_fmt("Wire voltage capture (%u samples, Vpp=%s mV, DC=%s mV)\r\n",
+                          static_cast<unsigned>(cnt), vpp, dc);
+            }
             constexpr int kRows = 9;
             constexpr int kCols = 64;
             int col_y[kCols];
@@ -1541,9 +1986,9 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                 col_y[x] = std::clamp(y, 0, kRows - 1);
             }
             for (int r = 0; r < kRows; ++r) {
-                // Relative full-scale rows: the capture is a normalized echo-cancelled
-                // sample value, so no calibrated voltage axis is claimed.
-                const char* yl = (r == 0) ? "+FS  " : (r == kRows / 2) ? " 0   " : (r == kRows - 1) ? "-FS  " : "      ";
+                const char* yl = is_glite
+                                     ? ((r == 0) ? "+FS  " : (r == kRows / 2) ? " 0   " : (r == kRows - 1) ? "-FS  " : "     ")
+                                     : ((r == 0) ? "3.3V " : (r == kRows / 2) ? "1.6V " : (r == kRows - 1) ? "0.0V " : "     ");
                 write_fmt("%s|", yl);
                 for (int x = 0; x < kCols; ++x) {
                     write_str(col_y[x] == r ? "*" : " ");
@@ -1554,15 +1999,19 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         }
         if (std::strcmp(dsub, "spectrum") == 0) {
             const bool brief = (ntoks >= 3 && iequals(toks[2], "brief"));
-            // Bins 0..rx_num_tones-1 are the same active G.992.2 RX band as `show dsl tones`.
-            if (!has_stats_ || phy_.rx_num_tones == 0 || phy_.rx_fft_n == 0) {
-                write_str("% Receive band not negotiated yet (no G.992.2 spectrum telemetry).\r\n");
-                return;
+            uint16_t first = 0;
+            uint16_t count = kSpectrumBins;
+            float spacing_hz = static_cast<float>(kSampleRateHz) / static_cast<float>(kDmtN);
+            if (is_glite) {
+                if (!has_stats_ || phy_.rx_num_tones == 0 || phy_.rx_fft_n == 0) {
+                    write_str("% Receive band not negotiated yet (no G.992.2 spectrum telemetry).\r\n");
+                    return;
+                }
+                first = phy_.rx_first_tone;
+                count = phy_.rx_num_tones;
+                spacing_hz = static_cast<float>(phy_.rx_sample_rate_hz) /
+                             static_cast<float>(phy_.rx_fft_n);
             }
-            const uint16_t first = phy_.rx_first_tone;
-            const uint16_t count = phy_.rx_num_tones;
-            const float spacing_hz = static_cast<float>(phy_.rx_sample_rate_hz) /
-                                     static_cast<float>(phy_.rx_fft_n);
             if (brief) {
                 static constexpr char kLevels[] = " .:-=+*#%@";
                 char spark[kDmtNumTones + 1] = {};
@@ -1716,16 +2165,50 @@ void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& 
 }
 
 void SerialConsole::cli_print_interfaces(const ModemConfig& cfg, bool brief) {
-    const ModemConfig def{};
+    ModemConfig def{};
+    def.role = default_role_;
+    def.operating_mode = (default_role_ == NodeRole::Slave)
+                             ? OperatingMode::Auto
+                             : OperatingMode::Glite;
     write_str("interface DSL0\r\n");
-    // Only settings the ITU-T G.992.2 transceiver applies are listed, so that replaying this
-    // body under `configure terminal` is accepted. PHY selection, node role, rate adaptation,
-    // tone masking and the TDD timeout are rejected by cli_execute_config() on this build.
-    if (!brief || cfg.snr_margin_db != def.snr_margin_db) {
+    // Emit `dsl operating-mode` first so replaying this block under `configure terminal`
+    // switches mode before mode-specific commands (sra, tone, max-modulation, tdd-timeout).
+    if (!brief || cfg.operating_mode != def.operating_mode) {
+        write_fmt(" dsl operating-mode %s\r\n", operating_mode_cli_name(cfg.operating_mode));
+    }
+    const bool is_master = (default_role_ != NodeRole::Slave);
+    const bool allow_margin_mod = (cfg.operating_mode == OperatingMode::Glite) ||
+                                  (cfg.operating_mode == OperatingMode::Auto && !is_master) ||
+                                  (cfg.operating_mode == OperatingMode::Spldsl && is_master);
+    if (allow_margin_mod && (!brief || cfg.snr_margin_db != def.snr_margin_db)) {
         write_fmt(" dsl target-snr-margin %u\r\n", static_cast<unsigned>(cfg.snr_margin_db));
     }
-    if (!brief || cfg.max_mod_bits != def.max_mod_bits) {
+    if (allow_margin_mod && (!brief || cfg.max_mod_bits != def.max_mod_bits)) {
         write_fmt(" dsl max-modulation %s\r\n", mod_cli_name(cfg.max_mod_bits));
+    }
+    if ((cfg.operating_mode == OperatingMode::Spldsl || cfg.operating_mode == OperatingMode::Auto) &&
+        (!brief || cfg.sra_enabled != def.sra_enabled)) {
+        write_fmt(" %sdsl sra\r\n", cfg.sra_enabled ? "" : "no ");
+    }
+    if (cfg.operating_mode == OperatingMode::Spldsl && is_master &&
+        (!brief || cfg.tone_mask != def.tone_mask)) {
+        if (cfg.tone_mask == kDefaultToneMask) {
+            write_str(" dsl tone all\r\n");
+        } else {
+            write_str(" dsl tone all\r\n");
+            for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+                if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
+                if ((cfg.tone_mask & (1u << k)) == 0) {
+                    write_fmt(" no dsl tone %u\r\n", static_cast<unsigned>(k));
+                }
+            }
+        }
+    }
+    if ((cfg.operating_mode == OperatingMode::Spldsl ||
+         cfg.operating_mode == OperatingMode::Css ||
+         cfg.operating_mode == OperatingMode::Auto) &&
+        (!brief || cfg.tdd_slot_us != def.tdd_slot_us)) {
+        write_fmt(" dsl tdd-timeout %lu\r\n", static_cast<unsigned long>(cfg.tdd_slot_us / 1000u));
     }
     if (!brief || cfg.stats_interval_us != def.stats_interval_us) {
         write_fmt(" dsl stats-interval %lu\r\n", static_cast<unsigned long>(cfg.stats_interval_us / 1000u));
@@ -1862,6 +2345,7 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
             write_str("Line Qualification Test: FAIL (no telemetry received yet)\r\n");
             return;
         }
+        const bool is_glite = (phy_.active_mode == OperatingMode::Glite);
         int fails = 0;
         int warns = 0;
         auto check = [&](const char* name, const char* val, const char* st) {
@@ -1871,7 +2355,8 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         };
 
         char v[48];
-        write_str("ITU-T G.992.2 Copper Line Qualification Test (dsl 0):\r\n");
+        write_fmt("%s Copper Line Qualification Test (dsl 0):\r\n",
+                  operating_mode_display_name(phy_.active_mode));
         check("Link state", link_state_name(raw_stats_.link_state), linked ? "PASS" : "FAIL");
 
         char num[16];
@@ -1886,24 +2371,37 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         format_est_line_length(v, sizeof(v), s.attenuation_db, linked);
         check("Est. line length", v, "INFO");
 
-        // Clock drift is the MEDLEY phase-slope estimate; it stays 0.0 until MEDLEY has
-        // produced one, so report that honestly instead of passing a fabricated reading.
-        if (raw_stats_.clock_drift_ppm != 0.0f) {
+        if (is_glite) {
+            if (raw_stats_.clock_drift_ppm != 0.0f) {
+                fmt1(num, sizeof(num), s.clock_drift_ppm);
+                std::snprintf(v, sizeof(v), "%s ppm", num);
+                check("Clock drift", v,
+                      std::fabs(s.clock_drift_ppm) <= 40.0f ? "PASS" : (std::fabs(s.clock_drift_ppm) <= 100.0f ? "WARN" : "FAIL"));
+            } else {
+                write_str("  Clock drift          not yet estimated [INFO]\r\n");
+            }
+
+            if (phy_.rx_num_tones > 0) {
+                std::snprintf(v, sizeof(v), "%u / %u",
+                              static_cast<unsigned>(raw_stats_.active_tones),
+                              static_cast<unsigned>(phy_.rx_num_tones));
+                check("Active data tones", v, "INFO");
+            } else {
+                write_str("  Active data tones    band not yet negotiated [INFO]\r\n");
+            }
+            check("ATM delineation", phy_.g992_atm_sync ? "SYNC" : "HUNT",
+                  phy_.g992_atm_sync ? "PASS" : "FAIL");
+        } else {
+            fmt1(num, sizeof(num), s.signal_vpp_mv);
+            std::snprintf(v, sizeof(v), "%s mV", num);
+            check("Signal Vpp", v, s.signal_vpp_mv >= 200.0f ? "PASS" : (s.signal_vpp_mv >= 60.0f ? "WARN" : "FAIL"));
+            fmt1(num, sizeof(num), s.dc_offset_mv);
+            std::snprintf(v, sizeof(v), "%s mV", num);
+            check("DC offset", v, std::fabs(s.dc_offset_mv - 1650.0f) <= 250.0f ? "PASS" : "WARN");
             fmt1(num, sizeof(num), s.clock_drift_ppm);
             std::snprintf(v, sizeof(v), "%s ppm", num);
             check("Clock drift", v,
                   std::fabs(s.clock_drift_ppm) <= 40.0f ? "PASS" : (std::fabs(s.clock_drift_ppm) <= 100.0f ? "WARN" : "FAIL"));
-        } else {
-            write_str("  Clock drift          not yet estimated [INFO]\r\n");
-        }
-
-        if (phy_.rx_num_tones > 0) {
-            std::snprintf(v, sizeof(v), "%u / %u",
-                          static_cast<unsigned>(raw_stats_.active_tones),
-                          static_cast<unsigned>(phy_.rx_num_tones));
-            check("Active data tones", v, "INFO");
-        } else {
-            write_str("  Active data tones    band not yet negotiated [INFO]\r\n");
         }
 
         uint32_t rx_f = raw_stats_.rx_frames_total - counter_base_rx_;
@@ -1918,17 +2416,13 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
         check("TX DMA stalls", v, phy_.tx_stalls == counter_base_phy_.tx_stalls ? "PASS" : "WARN");
         std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.adc_overs - counter_base_phy_.adc_overs));
         check("ADC overruns", v, phy_.adc_overs == counter_base_phy_.adc_overs ? "PASS" : "WARN");
-        std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.rx_slips - counter_base_phy_.rx_slips));
-        check("RX ring slips", v, phy_.rx_slips == counter_base_phy_.rx_slips ? "PASS" : "WARN");
-        // Core 1 must decode each DMT symbol inside the 246.377 us G.992.2 symbol budget;
-        // the worst-case high-water mark exposes any overrun since boot (or last reload).
-        std::snprintf(v, sizeof(v), "%lu us", static_cast<unsigned long>(phy_.demod_max_us));
-        check("Worst symbol time", v,
-              phy_.demod_max_us <= 246 ? "PASS" : (phy_.demod_max_us <= 492 ? "WARN" : "FAIL"));
-
-        // The G.992.2 transceiver reports link, SNR and error counters only. Analog levels
-        // are not measured in firmware, so they are listed rather than guessed at.
-        write_str("  Not measured: signal peak-to-peak, DC balance, quiet noise floor\r\n");
+        if (is_glite) {
+            std::snprintf(v, sizeof(v), "%lu", static_cast<unsigned long>(phy_.rx_slips - counter_base_phy_.rx_slips));
+            check("RX ring slips", v, phy_.rx_slips == counter_base_phy_.rx_slips ? "PASS" : "WARN");
+            std::snprintf(v, sizeof(v), "%lu us", static_cast<unsigned long>(phy_.demod_max_us));
+            check("Worst symbol time", v,
+                  phy_.demod_max_us <= 246 ? "PASS" : (phy_.demod_max_us <= 492 ? "WARN" : "FAIL"));
+        }
 
         const char* verdict = (fails > 0) ? "FAIL" : (warns > 0 ? "WARN" : "PASS");
         write_fmt("Result: %s (%d fail, %d warn)\r\n", verdict, fails, warns);
@@ -1937,61 +2431,99 @@ void SerialConsole::cli_execute_test(const char* const* toks, size_t ntoks, uint
     }
 
     if (std::strcmp(sub, "tones") == 0) {
-        if (!has_stats_ || phy_.rx_num_tones == 0) {
-            write_str("G.992.2 Tone Qualification Test: FAIL (receive band not negotiated yet)\r\n");
+        if (has_stats_ && phy_.active_mode == OperatingMode::Css) {
+            write_str("Tone Qualification Test: N/A (active mode is CSS-SF4)\r\n");
             return;
         }
-        const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
-        const uint16_t first = phy_.rx_first_tone;
-        const uint16_t count = phy_.rx_num_tones;
-        const uint16_t pilot = phy_.rx_pilot_tone;
-        size_t allowed = 0, loaded = 0, zero_bit = 0;
-        float min_snr = 999.0f, max_snr = -999.0f, sum_snr = 0.0f;
-        uint16_t min_tone = first, max_tone = first;
-
-        // The pilot carries no user bits, so it is excluded from the data-tone statistics.
-        for (uint16_t i = 0; i < count; ++i) {
-            if (static_cast<uint16_t>(first + i) == pilot) continue;
-            ++allowed;
-            const float db = static_cast<float>(s.snr_per_tone[i]) * 0.25f;
-            const uint8_t bits = raw_stats_.bits_per_tone[i];
-            sum_snr += db;
-            if (db < min_snr) { min_snr = db; min_tone = static_cast<uint16_t>(first + i); }
-            if (db > max_snr) { max_snr = db; max_tone = static_cast<uint16_t>(first + i); }
-            if (bits > 0) {
-                ++loaded;
-            } else {
-                ++zero_bit;
+        const bool is_glite = !has_stats_ || (phy_.active_mode == OperatingMode::Glite);
+        if (is_glite) {
+            if (!has_stats_ || phy_.rx_num_tones == 0) {
+                write_str("G.992.2 Tone Qualification Test: FAIL (receive band not negotiated yet)\r\n");
+                return;
             }
+            const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
+            const uint16_t first = phy_.rx_first_tone;
+            const uint16_t count = phy_.rx_num_tones;
+            const uint16_t pilot = phy_.rx_pilot_tone;
+            size_t allowed = 0, loaded = 0, zero_bit = 0;
+            float min_snr = 999.0f, max_snr = -999.0f, sum_snr = 0.0f;
+            uint16_t min_tone = first, max_tone = first;
+
+            for (uint16_t i = 0; i < count; ++i) {
+                if (static_cast<uint16_t>(first + i) == pilot) continue;
+                ++allowed;
+                const float db = static_cast<float>(s.snr_per_tone[i]) * 0.25f;
+                const uint8_t bits = raw_stats_.bits_per_tone[i];
+                sum_snr += db;
+                if (db < min_snr) { min_snr = db; min_tone = static_cast<uint16_t>(first + i); }
+                if (db > max_snr) { max_snr = db; max_tone = static_cast<uint16_t>(first + i); }
+                if (bits > 0) ++loaded;
+                else ++zero_bit;
+            }
+
+            const float avg_snr = allowed > 0 ? (sum_snr / static_cast<float>(allowed)) : 0.0f;
+            char min_s[16], avg_s[16], max_s[16], rate_s[16];
+            fmt1(min_s, sizeof(min_s), allowed > 0 ? min_snr : 0.0f);
+            fmt1(avg_s, sizeof(avg_s), avg_snr);
+            fmt1(max_s, sizeof(max_s), allowed > 0 ? max_snr : 0.0f);
+            fmt1(rate_s, sizeof(rate_s), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
+
+            const char* verdict = (!linked || loaded == 0) ? "FAIL"
+                                : (zero_bit > allowed / 2 || min_snr < 8.0f) ? "WARN" : "PASS";
+            write_fmt("ITU-T G.992.2 Tone Qualification Test (margin target %u dB, cap %s):\r\n"
+                      "  RX band          : T%u-T%u (%u data tones + pilot T%u)\r\n"
+                      "  Allowed / Loaded : %u / %u data tones (%u unloaded)\r\n"
+                      "  SNR min/avg/max  : %s dB (T%u) / %s dB / %s dB (T%u)\r\n"
+                      "  Negotiated RX    : %s kbps payload\r\n"
+                      "Result: %s\r\n",
+                      static_cast<unsigned>(eff.snr_margin_db),
+                      modulation_name(eff.max_mod_bits),
+                      static_cast<unsigned>(first),
+                      static_cast<unsigned>(static_cast<uint32_t>(first) + count - 1u),
+                      static_cast<unsigned>(allowed), static_cast<unsigned>(pilot),
+                      static_cast<unsigned>(allowed), static_cast<unsigned>(loaded), static_cast<unsigned>(zero_bit),
+                      min_s, static_cast<unsigned>(min_tone), avg_s, max_s, static_cast<unsigned>(max_tone),
+                      rate_s, verdict);
+            add_log(now_us, "Tone test: %s (%u/%u loaded)", verdict,
+                    static_cast<unsigned>(loaded), static_cast<unsigned>(allowed));
+        } else {
+            const ModemConfig& eff = has_stats_ ? phy_.live_cfg : dsl_cfg_;
+            size_t allowed = 0, loaded = 0, zero_bit = 0;
+            float min_snr = 999.0f, max_snr = -999.0f, sum_snr = 0.0f;
+            uint16_t min_tone = kDmtFirstTone, max_tone = kDmtFirstTone;
+            for (size_t k = kDmtFirstTone; k <= kDmtLastTone; ++k) {
+                if (k == kDmtPilotToneA || k == kDmtPilotToneB) continue;
+                if ((eff.tone_mask & (1u << k)) == 0) continue;
+                ++allowed;
+                const float db = static_cast<float>(s.snr_per_tone[k]) * 0.25f;
+                const uint8_t bits = raw_stats_.bits_per_tone[k];
+                sum_snr += db;
+                if (db < min_snr) { min_snr = db; min_tone = static_cast<uint16_t>(k); }
+                if (db > max_snr) { max_snr = db; max_tone = static_cast<uint16_t>(k); }
+                if (bits > 0) ++loaded;
+                else ++zero_bit;
+            }
+            const float avg_snr = allowed > 0 ? (sum_snr / static_cast<float>(allowed)) : 0.0f;
+            char min_s[16], avg_s[16], max_s[16], rate_s[16];
+            fmt1(min_s, sizeof(min_s), allowed > 0 ? min_snr : 0.0f);
+            fmt1(avg_s, sizeof(avg_s), avg_snr);
+            fmt1(max_s, sizeof(max_s), allowed > 0 ? max_snr : 0.0f);
+            fmt1(rate_s, sizeof(rate_s), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
+            const char* verdict = (!linked || loaded == 0) ? "FAIL"
+                                : (zero_bit > allowed / 2 || min_snr < 8.0f) ? "WARN" : "PASS";
+            write_fmt("SPLDSL TDD-DMT Tone Qualification Test (margin target %u dB, cap %s):\r\n"
+                      "  Allowed / Loaded : %u / %u data tones (%u unloaded)\r\n"
+                      "  SNR min/avg/max  : %s dB (T%u) / %s dB / %s dB (T%u)\r\n"
+                      "  Raw RX bitrate   : %s kbps\r\n"
+                      "Result: %s\r\n",
+                      static_cast<unsigned>(eff.snr_margin_db),
+                      modulation_name(eff.max_mod_bits),
+                      static_cast<unsigned>(allowed), static_cast<unsigned>(loaded), static_cast<unsigned>(zero_bit),
+                      min_s, static_cast<unsigned>(min_tone), avg_s, max_s, static_cast<unsigned>(max_tone),
+                      rate_s, verdict);
+            add_log(now_us, "Tone test: %s (%u/%u loaded)", verdict,
+                    static_cast<unsigned>(loaded), static_cast<unsigned>(allowed));
         }
-
-        const float avg_snr = allowed > 0 ? (sum_snr / static_cast<float>(allowed)) : 0.0f;
-        char min_s[16], avg_s[16], max_s[16], rate_s[16];
-        fmt1(min_s, sizeof(min_s), allowed > 0 ? min_snr : 0.0f);
-        fmt1(avg_s, sizeof(avg_s), avg_snr);
-        fmt1(max_s, sizeof(max_s), allowed > 0 ? max_snr : 0.0f);
-        // Report the negotiated payload rate measured by the transceiver, not a figure
-        // reconstructed from the legacy 250 kHz tone plan.
-        fmt1(rate_s, sizeof(rate_s), static_cast<float>(raw_stats_.rx_bitrate_bps) / 1000.0f);
-
-        const char* verdict = (!linked || loaded == 0) ? "FAIL"
-                            : (zero_bit > allowed / 2 || min_snr < 8.0f) ? "WARN" : "PASS";
-        write_fmt("ITU-T G.992.2 Tone Qualification Test (margin target %u dB, cap %s):\r\n"
-                  "  RX band         : T%u-T%u (%u data tones + pilot T%u)\r\n"
-                  "  Allowed / Loaded : %u / %u data tones (%u unloaded)\r\n"
-                  "  SNR min/avg/max  : %s dB (T%u) / %s dB / %s dB (T%u)\r\n"
-                  "  Negotiated RX   : %s kbps payload\r\n"
-                  "Result: %s\r\n",
-                  static_cast<unsigned>(eff.snr_margin_db),
-                  modulation_name(eff.max_mod_bits),
-                  static_cast<unsigned>(first),
-                  static_cast<unsigned>(static_cast<uint32_t>(first) + count - 1u),
-                  static_cast<unsigned>(allowed), static_cast<unsigned>(pilot),
-                  static_cast<unsigned>(allowed), static_cast<unsigned>(loaded), static_cast<unsigned>(zero_bit),
-                  min_s, static_cast<unsigned>(min_tone), avg_s, max_s, static_cast<unsigned>(max_tone),
-                  rate_s, verdict);
-        add_log(now_us, "Tone test: %s (%u/%u loaded)", verdict,
-                static_cast<unsigned>(loaded), static_cast<unsigned>(allowed));
         return;
     }
 }

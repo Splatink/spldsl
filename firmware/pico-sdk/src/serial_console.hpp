@@ -6,6 +6,7 @@
 #include "modem_audio.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
+#include "spldsl/g992_2_modem.hpp"
 
 namespace spldsl {
 
@@ -22,15 +23,44 @@ struct PhyCounters {
     uint32_t rx_slips = 0;
     ModemConfig live_cfg = {};
 
+    // Active runtime operating mode (Glite, Spldsl, or Css — resolved from Auto on Slave).
+    OperatingMode active_mode = OperatingMode::Glite;
+
     // Receive band behind StatsSnapshot::snr_per_tone / bits_per_tone, which are packed
     // into slots 0..rx_num_tones-1 so that slot i is G.992.2 tone (rx_first_tone + i).
-    // Tone spacing is rx_sample_rate_hz / rx_fft_n. Firmware-internal only: this struct
-    // is never serialized, so the telemetry wire format is unchanged.
+    // Tone spacing is rx_sample_rate_hz / rx_fft_n. Zero in SPLDSL/CSS TDD modes.
     uint32_t rx_sample_rate_hz = 0;
     uint32_t rx_fft_n = 0;
     uint16_t rx_first_tone = 0;
     uint16_t rx_num_tones = 0;
     uint16_t rx_pilot_tone = 0;
+
+    // G.992.2 / G.994.1 Layer-1 telemetry (populated when active_mode == OperatingMode::Glite).
+    g992::InitState g992_init_state = g992::InitState::Offline;
+    g994::State g994_state = g994::State::Idle;
+    bool g992_narrow = false;
+    bool g992_atm_sync = false;
+    uint8_t g992_tx_active_tones = 0;
+    uint8_t g992_rx_active_tones = 0;
+    uint8_t g992_k_tx = 0;
+    uint8_t g992_r_tx = 0;
+    uint8_t g992_k_rx = 0;
+    uint8_t g992_r_rx = 0;
+    uint16_t g992_bits_tx = 0;
+    uint16_t g992_bits_rx = 0;
+    uint8_t g992_peer_att_db = 0;
+    uint8_t g992_peer_margin_db = 0;
+    uint32_t g992_crc8_errors = 0;
+    uint32_t g992_rs_corrected = 0;
+    uint32_t g992_rs_uncorrectable = 0;
+    uint32_t g992_atm_rx_cells = 0;
+    uint32_t g992_atm_idle_cells = 0;
+    uint32_t g992_atm_hec_errors = 0;
+    uint32_t g992_rx_sync_fails = 0;
+    uint32_t g992_echo_rms_pre = 0;
+    uint32_t g992_echo_rms_post = 0;
+    int32_t g992_echo_drift_words = 0;
+    g992::DropReason g992_drop_reason = g992::DropReason::None;
 };
 
 struct SpeedTestSample {
