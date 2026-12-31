@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "spldsl/cpe_net.hpp"
 #include "spldsl/dslam_net.hpp"
 
 namespace spldsl {
@@ -43,6 +44,8 @@ inline const char* wifi_link_state_name(WifiLinkState st) {
 struct WifiStatus {
     WifiLinkState state = WifiLinkState::Disabled;
     bool admin_up = false;
+    bool is_ap = false;
+    uint8_t ap_clients = 0;
     int32_t rssi_dbm = 0;
     uint8_t mac[6] = {};
     uint32_t ip = 0;      // host byte order
@@ -56,6 +59,16 @@ struct WifiStatus {
     uint32_t tx_drops = 0;
 };
 
+struct UsbNetStatus {
+    bool mounted = false;
+    bool link_up = false;
+    uint8_t host_mac[6] = {};
+    uint8_t dev_mac[6] = {};
+    uint32_t rx_frames = 0;
+    uint32_t tx_frames = 0;
+    uint32_t tx_drops = 0;
+};
+
 struct CoreAtmBridgeCounters {
     uint32_t rx_fwd = 0;
     uint32_t rx_ring_drops = 0;
@@ -63,14 +76,20 @@ struct CoreAtmBridgeCounters {
     uint32_t tx_ring_drops = 0;
 };
 
-// Callback interface exposed to SerialConsole for Master DSLAM networking (Wi-Fi + PPPoE + NAT + ICMP ping).
-// Implemented by WifiUplink + DslamNet on Master hardware, and mockable in native tests.
+// Callback interface exposed to SerialConsole for Master DSLAM and Slave CPE networking.
+// Implemented by WifiUplink + DslamNet on Master, WifiAp + UsbNet + CpeNet on Slave,
+// and mockable in native tests.
 struct NetOps {
     bool (*apply_wifi_config)(const WifiConfig& cfg, void* user) = nullptr;
     bool (*apply_dslam_config)(const dslam::DslamConfig& cfg, void* user) = nullptr;
+    bool (*apply_cpe_config)(const cpe::CpeConfig& cfg, void* user) = nullptr;
     bool (*get_wifi_status)(WifiStatus& out, void* user) = nullptr;
+    bool (*get_usb_net_status)(UsbNetStatus& out, void* user) = nullptr;
     bool (*get_dslam_stats)(dslam::DslamStats& out, CoreAtmBridgeCounters& bridge, uint64_t now_us, void* user) = nullptr;
+    bool (*get_cpe_stats)(cpe::CpeStats& out, CoreAtmBridgeCounters& bridge, uint64_t now_us, void* user) = nullptr;
     size_t (*get_napt_entries)(dslam::NaptEntry* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
+    size_t (*get_cpe_napt_entries)(cpe::CpeNaptEntry* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
+    size_t (*get_dhcp_leases)(cpe::DhcpLease* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
     void (*clear_pppoe_session)(uint64_t now_us, void* user) = nullptr;
     void (*clear_net_counters)(void* user) = nullptr;
     bool (*send_icmp_echo)(uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void* user) = nullptr;

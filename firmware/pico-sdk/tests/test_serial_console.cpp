@@ -1290,30 +1290,177 @@ void test_master_dslam_wifi_cli() {
     assert(std::strcmp(c3.wifi_config().ssid, "My Home WiFi") == 0);
     assert(c3.dslam_config().vpi == 0 && c3.dslam_config().vci == 38);
 
-    // Verify Slave cleanly rejects ALL Master-only DSLAM / Wi-Fi commands!
+    // Verify Master rejects Slave-only CPE commands!
+    assert(run("show ip dhcp binding\r").find("Invalid input") != std::string::npos);
+    assert(run("show interfaces usb 0\r").find("Invalid input") != std::string::npos);
+    assert(run("show interfaces lan 0\r").find("Invalid input") != std::string::npos);
+    assert(run("conf t\rinterface lan 0\r").find("Invalid input") != std::string::npos);
+    assert(run("interface dsl 0\rpppoe username u password p\r").find("Invalid input") != std::string::npos);
+    assert(run("end\r").find("DSLAM-A#") != std::string::npos);
+
+    // Verify Slave CPE networking CLI (Wlan0 SoftAP, Usb0 NCM, Lan0 gateway, PPPoE client, DHCP, NAT, ping)!
+    struct MockSlaveNet {
+        WifiConfig last_wifi{};
+        cpe::CpeConfig last_cpe{};
+        WifiStatus ws{};
+        UsbNetStatus us{};
+        cpe::CpeStats cst{};
+        CoreAtmBridgeCounters br{};
+        cpe::CpeNaptEntry napt[2]{};
+        cpe::DhcpLease leases[2]{};
+        int cleared_sessions = 0;
+        SerialConsole* console = nullptr;
+    } smock;
+    smock.ws.is_ap = true;
+    smock.ws.state = WifiLinkState::Up;
+    smock.ws.admin_up = true;
+    smock.ws.ap_clients = 1;
+    smock.us.mounted = true;
+    smock.us.link_up = true;
+    smock.us.rx_frames = 42;
+    smock.us.tx_frames = 40;
+    smock.cst.ppp_state = dslam::PppState::Up;
+    smock.cst.session_id = 7;
+    smock.cst.wan_ip = 0x64400002u;
+    smock.cst.wan_peer_ip = 0x64400001u;
+    smock.cst.wan_dns1 = 0x08080808u;
+    std::snprintf(smock.cst.ac_name, sizeof(smock.cst.ac_name), "SPLDSL-RP2350-A");
+    smock.cst.seen_pvcs[0] = {8, 35, 99};
+    smock.leases[0].used = true;
+    smock.leases[0].ip = 0xC0A82A64u;
+    smock.leases[0].port = cpe::LanPort::Usb;
+    smock.leases[0].expires_us = 9999999999ULL;
+    std::snprintf(smock.leases[0].hostname, sizeof(smock.leases[0].hostname), "host-pc");
+    smock.napt[0].used = true;
+    smock.napt[0].proto = 6;
+    smock.napt[0].inner_ip = 0xC0A82A64u;
+    smock.napt[0].inner_port = 51234;
+    smock.napt[0].remote_ip = 0x01010101u;
+    smock.napt[0].remote_port = 443;
+    smock.napt[0].mapped_port = 49152;
+
     Harness hs;
     SerialConsole slave("SPLDSL-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
-    feed_str(slave, "\renable\rterminal length 0\r", t);
-    for (auto bad : {"show ip interface brief\r", "show pppoe session\r", "show atm pvc\r",
-                     "ping 1.1.1.1\r", "clear pppoe session\r"}) {
-        hs.clear_out();
-        feed_str(slave, bad, t);
-        assert(hs.out.find("Invalid input") != std::string::npos);
-    }
-    feed_str(slave, "conf t\r", t);
-    for (auto bad : {"interface wlan 0\r", "username foo password bar\r"}) {
-        hs.clear_out();
-        feed_str(slave, bad, t);
-        assert(hs.out.find("Invalid input") != std::string::npos);
-    }
-    feed_str(slave, "interface dsl 0\r", t);
-    for (auto bad : {"pvc 8/35\r", "encapsulation llc-snap\r", "pppoe local-ip 10.0.0.1\r"}) {
-        hs.clear_out();
-        feed_str(slave, bad, t);
-        assert(hs.out.find("Invalid input") != std::string::npos);
-    }
+    smock.console = &slave;
+    NetOps sops{};
+    sops.user = &smock;
+    sops.apply_wifi_config = [](const WifiConfig& cfg, void* u) {
+        static_cast<MockSlaveNet*>(u)->last_wifi = cfg;
+        return true;
+    };
+    sops.apply_cpe_config = [](const cpe::CpeConfig& cfg, void* u) {
+        static_cast<MockSlaveNet*>(u)->last_cpe = cfg;
+        return true;
+    };
+    sops.get_wifi_status = [](WifiStatus& out, void* u) {
+        out = static_cast<MockSlaveNet*>(u)->ws;
+        return true;
+    };
+    sops.get_usb_net_status = [](UsbNetStatus& out, void* u) {
+        out = static_cast<MockSlaveNet*>(u)->us;
+        return true;
+    };
+    sops.get_cpe_stats = [](cpe::CpeStats& out, CoreAtmBridgeCounters& br, uint64_t, void* u) {
+        auto* m = static_cast<MockSlaveNet*>(u);
+        out = m->cst;
+        br = m->br;
+        return true;
+    };
+    sops.get_cpe_napt_entries = [](cpe::CpeNaptEntry* out, size_t max_e, uint64_t, void* u) -> size_t {
+        auto* m = static_cast<MockSlaveNet*>(u);
+        if (max_e < 1) return 0;
+        out[0] = m->napt[0];
+        return 1;
+    };
+    sops.get_dhcp_leases = [](cpe::DhcpLease* out, size_t max_e, uint64_t, void* u) -> size_t {
+        auto* m = static_cast<MockSlaveNet*>(u);
+        if (max_e < 1) return 0;
+        out[0] = m->leases[0];
+        return 1;
+    };
+    sops.clear_pppoe_session = [](uint64_t, void* u) { ++static_cast<MockSlaveNet*>(u)->cleared_sessions; };
+    sops.send_icmp_echo = [](uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void* u) {
+        auto* m = static_cast<MockSlaveNet*>(u);
+        if (m->console) m->console->on_icmp_reply(dst_ip, id, seq, 64, now_us + 5000);
+        return true;
+    };
+    slave.set_net_ops(sops);
 
-    std::printf("  [PASS] Master DSLAM/Wi-Fi CLI, ICMP ping, config replay & Slave honesty\n");
+    auto srun = [&](const char* cmd) {
+        hs.clear_out();
+        feed_str(slave, cmd, t);
+        return hs.out;
+    };
+    feed_str(slave, "\renable\rterminal length 0\r", t);
+
+    // Slave rejects Master-only BRAS commands
+    feed_str(slave, "conf t\r", t);
+    assert(srun("username foo password bar\r").find("Invalid input") != std::string::npos);
+    feed_str(slave, "interface dsl 0\r", t);
+    assert(srun("pppoe local-ip 10.0.0.1\r").find("Invalid input") != std::string::npos);
+    assert(srun("pppoe peer-ip 10.0.0.2\r").find("Invalid input") != std::string::npos);
+
+    // Slave accepts CPE PVC, encap, PPPoE client creds, Wlan0 SoftAP, and Lan0 gateway IP
+    assert(srun("pvc 0/38\r").find("Invalid") == std::string::npos);
+    assert(srun("encapsulation vc-mux\r").find("Invalid") == std::string::npos);
+    assert(srun("pppoe username alice password secret\r").find("Invalid") == std::string::npos);
+    assert(srun("interface wlan 0\r").find("SPLDSL-B(config-if)#") != std::string::npos);
+    assert(srun("ssid My CPE AP\r").find("Invalid") == std::string::npos);
+    assert(srun("wpa-psk cpepassword99\r").find("Invalid") == std::string::npos);
+    assert(srun("interface lan 0\r").find("SPLDSL-B(config-if)#") != std::string::npos);
+    assert(srun("ip address 192.168.55.0\r").find("Invalid") != std::string::npos);
+    assert(srun("ip address 192.168.55.1\r").find("Invalid") == std::string::npos);
+    assert(srun("end\r").find("SPLDSL-B#") != std::string::npos);
+
+    // Slave diagnostics & ICMP ping
+    assert(srun("show interfaces brief\r").find("Usb0") != std::string::npos);
+    assert(srun("show interfaces usb 0\r").find("CDC-NCM") != std::string::npos);
+    assert(srun("show interfaces wlan 0\r").find("SoftAP") != std::string::npos);
+    assert(srun("show interfaces lan 0\r").find("192.168.55.1") != std::string::npos);
+    assert(srun("show atm pvc\r").find("8/35(99)") != std::string::npos);
+    assert(srun("show pppoe session\r").find("SPLDSL-RP2350-A") != std::string::npos);
+    assert(srun("show ip interface brief\r").find("100.64.0.2") != std::string::npos);
+    assert(srun("show ip dhcp binding\r").find("host-pc") != std::string::npos);
+    assert(srun("show ip nat translations\r").find("192.168.42.100:51234") != std::string::npos);
+    assert(srun("clear pppoe session\r").find("cleared") != std::string::npos);
+    assert(smock.cleared_sessions == 1);
+    const auto spout = srun("ping 100.64.0.1 repeat 2\r");
+    assert(spout.find("Sending 2, 60-byte ICMP Echos to 100.64.0.1") != std::string::npos);
+    assert(spout.find("!") != std::string::npos);
+    t += 300000ULL;
+    slave.tick(t, true);
+    assert(hs.out.find("Success rate is 100 percent (2/2)") != std::string::npos);
+
+    // Slave running-config replay & PersistedConfig round-trip
+    const std::string srun_cfg = srun("show running-config\r");
+    const size_t sb = srun_cfg.find("!\r\n");
+    const size_t se = srun_cfg.find("end\r\n");
+    assert(sb != std::string::npos && se != std::string::npos && se > sb);
+    const std::string sbody = srun_cfg.substr(sb, se + 5 - sb);
+
+    Harness hs2;
+    SerialConsole slave2("SPLDSL-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs2);
+    feed_str(slave2, "\renable\rterminal length 0\rconf t\r", t);
+    hs2.clear_out();
+    feed_str(slave2, sbody.c_str(), t);
+    assert(hs2.out.find("Invalid") == std::string::npos);
+    assert(slave2.cpe_config().vpi == 0 && slave2.cpe_config().vci == 38);
+    assert(slave2.cpe_config().encap == dslam::AtmEncap::VcMux);
+    assert(slave2.cpe_config().lan_ip == 0xC0A83701u);
+    assert(std::strcmp(slave2.cpe_config().username, "alice") == 0);
+    assert(std::strcmp(slave2.wifi_config().ssid, "My CPE AP") == 0);
+
+    PersistedConfig spc = PersistedConfig::from_slave_state("SPLDSL-B", slave2.dsl_config(),
+                                                            slave2.wifi_config(), slave2.cpe_config());
+    assert(spc.is_valid());
+    SerialConsole slave3("SPLDSL-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs2);
+    slave3.apply_persisted_config(spc);
+    assert(slave3.cpe_config().vpi == 0 && slave3.cpe_config().vci == 38);
+    assert(slave3.cpe_config().lan_ip == 0xC0A83701u);
+    assert(std::strcmp(slave3.cpe_config().username, "alice") == 0);
+    assert(std::strcmp(slave3.wifi_config().ssid, "My CPE AP") == 0);
+
+    std::printf("  [PASS] Master DSLAM & Slave CPE CLI, ICMP ping, config replay & role honesty\n");
 }
 
 } // namespace

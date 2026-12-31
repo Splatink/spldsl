@@ -28,6 +28,10 @@ add_executable(test_dslam_net tests/test_dslam_net.cpp)
 target_link_libraries(test_dslam_net PRIVATE spldsl_core)
 add_test(NAME test_dslam_net COMMAND test_dslam_net)
 
+add_executable(test_cpe_net tests/test_cpe_net.cpp)
+target_link_libraries(test_cpe_net PRIVATE spldsl_core)
+add_test(NAME test_cpe_net COMMAND test_cpe_net)
+
 add_executable(test_sigma_delta ../firmware/pico-sdk/tests/test_sigma_delta.cpp)
 target_include_directories(test_sigma_delta PRIVATE ../firmware/pico-sdk/src)
 target_link_libraries(test_sigma_delta PRIVATE spldsl_core)
@@ -49,7 +53,7 @@ target_include_directories(pdm_sweep PRIVATE ../firmware/pico-sdk/src)
 target_link_libraries(pdm_sweep PRIVATE spldsl_core)
 
 # These tests use assert for both checks and calls that exercise the code.
-foreach(test_target test_phy_tiers test_e2e_modem test_mac test_status_led test_g992_2 test_dslam_net test_sigma_delta test_serial_console)
+foreach(test_target test_phy_tiers test_e2e_modem test_mac test_status_led test_g992_2 test_dslam_net test_cpe_net test_sigma_delta test_serial_console)
     if(MSVC)
         target_compile_options(${test_target} PRIVATE /UNDEBUG)
     else()

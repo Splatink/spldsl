@@ -133,6 +133,24 @@ struct PersistedConfig {
         return out;
     }
 
+    cpe::CpeConfig to_cpe_config() const {
+        cpe::CpeConfig out{};
+        out.enabled = true;
+        out.vpi = dslam_vpi;
+        out.vci = dslam_vci;
+        out.encap = static_cast<dslam::AtmEncap>(dslam_encap);
+        out.lan_ip = (dslam_local_ip != 0 && dslam_local_ip != dslam::kDefaultLocalIp)
+                         ? dslam_local_ip
+                         : cpe::kDefaultLanIp;
+        if (ppp_accounts[0].username[0]) {
+            std::strncpy(out.username, ppp_accounts[0].username, dslam::kMaxPppUserLen);
+            out.username[dslam::kMaxPppUserLen] = '\0';
+            std::strncpy(out.password, ppp_accounts[0].password, dslam::kMaxPppPassLen);
+            out.password[dslam::kMaxPppPassLen] = '\0';
+        }
+        return out;
+    }
+
     static PersistedConfig from_state(const char* host,
                                       const ModemConfig& cfg,
                                       const WifiConfig& wifi = WifiConfig{},
@@ -173,6 +191,25 @@ struct PersistedConfig {
 
         out.finalize_crc();
         return out;
+    }
+
+    static PersistedConfig from_slave_state(const char* host,
+                                            const ModemConfig& cfg,
+                                            const WifiConfig& wifi,
+                                            const cpe::CpeConfig& cpe) {
+        dslam::DslamConfig d{};
+        d.vpi = cpe.vpi;
+        d.vci = cpe.vci;
+        d.encap = cpe.encap;
+        d.local_ip = cpe.lan_ip ? cpe.lan_ip : cpe::kDefaultLanIp;
+        d.peer_ip = d.local_ip ^ 1u;
+        if (d.peer_ip == 0) d.peer_ip = d.local_ip ^ 2u;
+        std::strncpy(d.accounts[0].username, cpe.username, dslam::kMaxPppUserLen);
+        d.accounts[0].username[dslam::kMaxPppUserLen] = '\0';
+        std::strncpy(d.accounts[0].password, cpe.password, dslam::kMaxPppPassLen);
+        d.accounts[0].password[dslam::kMaxPppPassLen] = '\0';
+        for (size_t i = 1; i < dslam::kMaxPppAccounts; ++i) d.accounts[i] = dslam::PppAccount{};
+        return from_state(host, cfg, wifi, d);
     }
 };
 

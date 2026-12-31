@@ -42,12 +42,26 @@ On the **Master** (`SPLDSL_NODE_ROLE=MASTER`) RP2350, Core 1 passes raw non-idle
 - **ATM / AAL5 SAR & RFC 2684**: Demuxes the configured PVC (default Greek OTE **VPI 8 / VCI 35**, configurable via `pvc <vpi>/<vci>`) with ITU-T I.363.5 AAL5 CPCS-PDU segmentation/reassembly and big-endian IEEE CRC-32 verification, auto-detecting RFC 2684 Bridged Ethernet **LLC/SNAP** and **VC-MUX** (or forced via `encapsulation <auto|llc-snap|vc-mux>`). Non-idle cells seen on other PVCs are recorded and shown in `show atm pvc`.
 - **PPPoE Access Concentrator (RFC 2516) & PPP (LCP / PAP / CHAP-MD5 / IPCP)**: Handles PADI/PADO/PADR/PADS/PADT, LCP MRU 1492 + Echo keepalives, IPv6CP `Protocol-Reject`, mandatory **PAP** (and **CHAP-MD5** fallback) authentication against local accounts (up to 4 accounts, default `otenet@otenet.gr` / `otenet`, managed via `username <name> password <password>` and `no username <name>`), and IPCP IPv4 assignment (default BRAS `100.64.0.1` / peer `100.64.0.2`, configurable via `pppoe local-ip` / `pppoe peer-ip`) forwarding the Wi-Fi DHCP DNS servers.
 - **IPv4 Forwarding & NAPT (Masquerade)**: Translates TCP, UDP, and ICMP Echo flows (64-entry table with TCP MSS clamping to `1452` bytes, local BRAS ICMP echo replies, TTL=1 ICMP Time Exceeded, and embedded ICMP error translation for `traceroute`) onto the Wi-Fi STA interface via `LWIP_HOOK_IP4_INPUT`.
-- **Master Wi-Fi & DSLAM CLI commands** (rejected on Slave):
+- **Master Wi-Fi & DSLAM CLI commands**:
   - `interface wlan 0` → `ssid <1-32 chars>`, `wpa-psk <8-63 chars>` (or `no wpa-psk` for open Wi-Fi), `no shutdown` / `shutdown`, `default`
   - `interface dsl 0` → `pvc <vpi>/<vci>`, `encapsulation <auto|llc-snap|vc-mux>`, `pppoe local-ip <A.B.C.D>`, `pppoe peer-ip <A.B.C.D>`
   - Global config → `username <name> password <password>`, `no username <name>`
   - EXEC / diagnostics → `show interfaces [wlan 0] [brief|counters]`, `show ip interface brief`, `show atm pvc`, `show pppoe session`, `show ip nat translations`, `ping <A.B.C.D> [repeat <1-20>]` (real ICMP over Wi-Fi WAN or to the PPPoE peer), `clear pppoe session`
   - Save settings with `write memory` so the Master auto-connects to Wi-Fi and serves PPPoE automatically on reboot.
+
+## Slave CPE Networking (PPPoE Client, USB CDC-NCM Ethernet, Wi-Fi SoftAP, DHCP & NAPT)
+
+On the **Slave** (`SPLDSL_NODE_ROLE=SLAVE`) RP2350, Core 1 passes raw non-idle 53-byte ATM cells across the same lock-free SPSC rings in **all three operating modes** (`glite` G.992.2 ATM TC, `spldsl` TDD-DMT multi-cell `NetData` bursts, and `css` SF4 sub-cell fragmented bursts — also enabled on the Master TDD/CSS path). Core 0 runs the full CPE router stack (`core/include/spldsl/cpe_net.hpp`, `firmware/pico-sdk/src/usb_net.cpp`, `firmware/pico-sdk/src/wifi_ap.cpp`):
+
+- **PPPoE Client (RFC 2516) & PPP (LCP / PAP / CHAP-MD5 / IPCP)**: Automatically dials the configured ATM PVC (default `8/35`, RFC 2684 LLC/SNAP or VC-MUX) once DSL enters Showtime, authenticates with PAP or CHAP-MD5 (default `otenet@otenet.gr` / `otenet`), and obtains its IPv4 WAN address, peer gateway, and DNS servers via IPCP.
+- **Unified LAN Gateway (`Lan0`, default `192.168.42.1/24`)**: Bridges two client-facing LAN ports into one plug-and-play router subnet with ARP responder, RFC 2131 DHCPv4 server (`.100`–`.115`), transparent UDP/53 DNS proxy (forwards queries to live PPPoE DNS with `1.1.1.1` fallback so clients never need a DHCP renewal when PPPoE comes up), intra-LAN forwarding, and IPv4 NAPT (with 1024 B TCP MSS clamping and `traceroute` support):
+  - **`Usb0` (USB CDC-NCM Ethernet, PID `0x000D`)**: Composite USB device exposing both the serial CLI (`SPLDSL CLI`) and a driverless USB Ethernet adapter (`SPLDSL USB Ethernet`) on Linux, macOS, and Windows.
+  - **`Wlan0` (CYW43439 Wi-Fi SoftAP)**: Raw-Ethernet AP (`CYW43_LWIP=0`, default SSID `SPLDSL-CPE`, WPA2-PSK `spldsl1234`, SMPS forced-PWM preserved for ADC noise floor).
+- **Slave CPE CLI commands**:
+  - `interface dsl 0` → `pvc <vpi>/<vci>`, `encapsulation <auto|llc-snap|vc-mux>`, `pppoe username <user> password <pass>` (`no pppoe` restores default)
+  - `interface wlan 0` → `ssid <1-32 chars>`, `wpa-psk <8-63 chars>` (`no wpa-psk` for open AP), `shutdown` / `no shutdown`, `default`
+  - `interface lan 0` → `ip address <A.B.C.D>` (`no ip address` / `default` restores `192.168.42.1`)
+  - EXEC / diagnostics → `show interfaces [dsl 0|wlan 0|usb 0|lan 0] [brief|counters]`, `show ip interface brief`, `show ip dhcp binding`, `show atm pvc`, `show pppoe session`, `show ip nat translations`, `ping <A.B.C.D> [repeat <1-20>]` (routes over PPPoE WAN or local `Lan0`), `clear pppoe session` (sends PADT and redials).
 
 Diagnostics adapt automatically to the active operating mode:
 

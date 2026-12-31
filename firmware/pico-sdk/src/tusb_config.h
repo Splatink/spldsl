@@ -20,9 +20,18 @@
 #endif
 
 // USB device:
-// - CDC 0 (ACM): "SPLDSL CLI" (Cisco IOS-like serial console)
+// - CDC 0 (ACM): "SPLDSL CLI" (Cisco IOS-like serial console) on both Master and Slave
+// - CDC-NCM 0:   "SPLDSL USB Ethernet" (LAN Ethernet interface) on Slave CPE
 #define CFG_TUD_CDC             (1)
+#if defined(SPLDSL_IS_MASTER) && (SPLDSL_IS_MASTER == 0)
+#define CFG_TUD_NCM             (1)
+#define CFG_TUD_NCM_IN_NTB_MAX_SIZE   (2048)
+#define CFG_TUD_NCM_OUT_NTB_MAX_SIZE  (2048)
+#define CFG_TUD_NCM_IN_NTB_N          (2)
+#define CFG_TUD_NCM_OUT_NTB_N         (2)
+#else
 #define CFG_TUD_NCM             (0)
+#endif
 #define CFG_TUD_ECM_RNDIS       (0)
 #define CFG_TUD_VENDOR          (0)
 

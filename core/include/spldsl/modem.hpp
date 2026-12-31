@@ -50,6 +50,9 @@ public:
     uint32_t voice_drops_total() const { return mac_.voice_drops_total(); }
     void set_config(const ModemConfig& cfg);
     void retrain();
+    void set_raw_atm_callbacks(MacTdd::RawAtmRxCallback rx_cb, MacTdd::RawAtmTxCallback tx_cb, void* user = nullptr) {
+        mac_.set_raw_atm_callbacks(rx_cb, tx_cb, user);
+    }
 
 private:
     void publish_stats_if_due(uint64_t now_us);

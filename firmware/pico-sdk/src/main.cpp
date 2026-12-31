@@ -20,12 +20,16 @@
 #include "pico_line_hal.hpp"
 #include "serial_console.hpp"
 #include "spldsl/ble_protocol.hpp"
+#include "spldsl/cpe_net.hpp"
 #include "spldsl/dslam_net.hpp"
 #include "spldsl/g992_2_modem.hpp"
 #include "spldsl/modem.hpp"
 #include "spldsl/status_led.hpp"
 #if SPLDSL_IS_MASTER
 #include "wifi_uplink.hpp"
+#else
+#include "usb_net.hpp"
+#include "wifi_ap.hpp"
 #endif
 
 namespace {
@@ -172,8 +176,7 @@ volatile uint32_t g_current_clk_khz = spldsl::pico::kG992SysClockKhz;
 
 spldsl::ModemConfig g_boot_modem_cfg = {};
 
-#if SPLDSL_IS_MASTER
-// Lock-free SPSC 53-byte ATM cell rings between Core 1 (G.992.2 PHY) and Core 0 (DSLAM stack).
+// Lock-free SPSC 53-byte ATM cell rings between Core 1 (G.992.2 / TDD / CSS PHY) and Core 0 (DSLAM / CPE stack).
 template <size_t Depth>
 class SpscAtmCellRing {
 public:
@@ -210,8 +213,8 @@ private:
 };
 
 // RX ring: 32 cells (~210 ms of 64 kbps upstream; Core 0 drains at ~20 kHz).
-// TX ring: 256 cells (~8 full 1480B TCP packets / ~850 ms of 128 kbps downstream)
-// with atomic all-or-nothing AAL5 enqueue and control-frame headroom reservation.
+// TX ring: 256 cells (~8 full 1480B TCP packets) with atomic all-or-nothing AAL5 enqueue
+// and control-frame headroom reservation.
 SpscAtmCellRing<32> g_c1_to_c0_atm_rx;
 SpscAtmCellRing<256> g_c0_to_c1_atm_tx;
 volatile uint32_t g_atm_rx_fwd = 0;
@@ -235,30 +238,20 @@ bool SPLDSL_RAM_FUNC(core1_atm_tx_cb)(uint8_t out_cell[spldsl::g992::kAtmCellByt
     return false;
 }
 
-// Keep DslamNet (~10.6 KiB) in zero-initialized .bss instead of .data so it neither
-// bloats flash LMA nor pushes .data across the 16 KiB alignment boundary of .bss.
-alignas(spldsl::dslam::DslamNet) static uint8_t g_dslam_net_storage[sizeof(spldsl::dslam::DslamNet)];
-spldsl::dslam::DslamNet* g_dslam_net_ptr = nullptr;
-#define g_dslam_net (*g_dslam_net_ptr)
-spldsl::pico::WifiUplink g_wifi_uplink;
 spldsl::SerialConsole* g_console_ptr = nullptr;
 uint32_t g_base_rx_fwd = 0;
 uint32_t g_base_rx_drops = 0;
 uint32_t g_base_tx_sent = 0;
 uint32_t g_base_tx_drops = 0;
 
-bool c0_dslam_atm_tx_cb(const uint8_t cell[spldsl::g992::kAtmCellBytes], void* /*user*/) {
+bool c0_atm_tx_cb(const uint8_t cell[spldsl::g992::kAtmCellBytes], void* /*user*/) {
     if (g_c0_to_c1_atm_tx.push(cell)) return true;
     g_atm_tx_ring_drops = g_atm_tx_ring_drops + 1u;
     return false;
 }
 
-size_t c0_dslam_atm_tx_space_cb(void* /*user*/) {
+size_t c0_atm_tx_space_cb(void* /*user*/) {
     return g_c0_to_c1_atm_tx.free_slots();
-}
-
-bool c0_dslam_wan_tx_cb(const uint8_t* pkt, size_t len, uint32_t next_hop_ip, void* /*user*/) {
-    return g_wifi_uplink.tx_ipv4(pkt, len, next_hop_ip);
 }
 
 void c0_net_log_cb(const char* msg, void* /*user*/) {
@@ -271,6 +264,18 @@ void c0_icmp_reply_cb(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t ttl, u
     if (g_console_ptr) {
         g_console_ptr->on_icmp_reply(src_ip, id, seq, ttl, now_us);
     }
+}
+
+#if SPLDSL_IS_MASTER
+// Keep DslamNet (~10.6 KiB) in zero-initialized .bss instead of .data so it neither
+// bloats flash LMA nor pushes .data across the 16 KiB alignment boundary of .bss.
+alignas(spldsl::dslam::DslamNet) static uint8_t g_dslam_net_storage[sizeof(spldsl::dslam::DslamNet)];
+spldsl::dslam::DslamNet* g_dslam_net_ptr = nullptr;
+#define g_dslam_net (*g_dslam_net_ptr)
+spldsl::pico::WifiUplink g_wifi_uplink;
+
+bool c0_dslam_wan_tx_cb(const uint8_t* pkt, size_t len, uint32_t next_hop_ip, void* /*user*/) {
+    return g_wifi_uplink.tx_ipv4(pkt, len, next_hop_ip);
 }
 
 spldsl::NetOps make_master_net_ops() {
@@ -324,6 +329,88 @@ spldsl::NetOps make_master_net_ops() {
     };
     ops.send_icmp_echo = [](uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void*) -> bool {
         return g_wifi_uplink.send_icmp_echo(dst_ip, id, seq, now_us);
+    };
+    return ops;
+}
+#else
+// Keep CpeNet in zero-initialized .bss (same reason as Master's DslamNet).
+alignas(spldsl::cpe::CpeNet) static uint8_t g_cpe_net_storage[sizeof(spldsl::cpe::CpeNet)];
+spldsl::cpe::CpeNet* g_cpe_net_ptr = nullptr;
+#define g_cpe_net (*g_cpe_net_ptr)
+spldsl::pico::WifiAp g_wifi_ap;
+spldsl::pico::UsbNet g_usb_net;
+
+bool c0_cpe_lan_tx_cb(spldsl::cpe::LanPort port, const uint8_t* eth_frame, size_t len, void* /*user*/) {
+    if (port == spldsl::cpe::LanPort::Wifi) {
+        return g_wifi_ap.tx_eth(eth_frame, len);
+    }
+    return g_usb_net.tx_eth(eth_frame, len);
+}
+
+spldsl::NetOps make_slave_net_ops() {
+    spldsl::NetOps ops{};
+    ops.apply_wifi_config = [](const spldsl::WifiConfig& cfg, void*) -> bool {
+        g_wifi_ap.apply_config(cfg, g_clock_hal.now_us());
+        return true;
+    };
+    ops.apply_cpe_config = [](const spldsl::cpe::CpeConfig& cfg, void*) -> bool {
+        spldsl::cpe::CpeConfig merged = cfg;
+        // Preserve hardware-derived LAN/AP MAC.
+        std::memcpy(merged.lan_mac, g_cpe_net.config().lan_mac, 6);
+        g_cpe_net.set_config(merged);
+        g_wifi_ap.set_lan_ip(merged.lan_ip);
+        return true;
+    };
+    ops.get_wifi_status = [](spldsl::WifiStatus& out, void*) -> bool {
+        out = g_wifi_ap.status();
+        return true;
+    };
+    ops.get_usb_net_status = [](spldsl::UsbNetStatus& out, void*) -> bool {
+        out = g_usb_net.status();
+        return true;
+    };
+    ops.get_cpe_stats = [](spldsl::cpe::CpeStats& out, spldsl::CoreAtmBridgeCounters& br,
+                           uint64_t now_us, void*) -> bool {
+        out = g_cpe_net.stats(now_us);
+        br.rx_fwd = g_atm_rx_fwd - g_base_rx_fwd;
+        br.rx_ring_drops = g_atm_rx_ring_drops - g_base_rx_drops;
+        br.tx_sent = g_atm_tx_sent - g_base_tx_sent;
+        br.tx_ring_drops = g_atm_tx_ring_drops - g_base_tx_drops;
+        return true;
+    };
+    ops.get_cpe_napt_entries = [](spldsl::cpe::CpeNaptEntry* out, size_t max_entries,
+                                  uint64_t now_us, void*) -> size_t {
+        (void)now_us;
+        const auto* tbl = g_cpe_net.napt_table();
+        size_t n = 0;
+        for (size_t i = 0; i < spldsl::cpe::CpeNet::napt_capacity() && n < max_entries; ++i) {
+            if (tbl[i].used) out[n++] = tbl[i];
+        }
+        return n;
+    };
+    ops.get_dhcp_leases = [](spldsl::cpe::DhcpLease* out, size_t max_entries,
+                             uint64_t now_us, void*) -> size_t {
+        const auto* tbl = g_cpe_net.dhcp_leases();
+        size_t n = 0;
+        for (size_t i = 0; i < spldsl::cpe::CpeNet::dhcp_capacity() && n < max_entries; ++i) {
+            if (tbl[i].used && tbl[i].expires_us > now_us) out[n++] = tbl[i];
+        }
+        return n;
+    };
+    ops.clear_pppoe_session = [](uint64_t now_us, void*) {
+        g_cpe_net.clear_pppoe_session(now_us);
+    };
+    ops.clear_net_counters = [](void*) {
+        g_cpe_net.clear_counters();
+        g_wifi_ap.clear_counters();
+        g_usb_net.clear_counters();
+        g_base_rx_fwd = g_atm_rx_fwd;
+        g_base_rx_drops = g_atm_rx_ring_drops;
+        g_base_tx_sent = g_atm_tx_sent;
+        g_base_tx_drops = g_atm_tx_ring_drops;
+    };
+    ops.send_icmp_echo = [](uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void*) -> bool {
+        return g_cpe_net.send_local_icmp_echo(dst_ip, id, seq, now_us);
     };
     return ops;
 }
@@ -384,9 +471,7 @@ struct GliteRuntime {
         gcfg.rs_parity_bytes = 4;
         gcfg.echo_cancel_enabled = true;
         modem.init(gcfg, core1_host_rx_cb, nullptr);
-#if SPLDSL_IS_MASTER
         modem.set_raw_atm_callbacks(core1_atm_rx_cb, core1_atm_tx_cb, nullptr);
-#endif
         modem.set_profile_clock(time_us_64);
         next_tx_len = gcfg.is_atu_c ? spldsl::g994::kDsBlock : spldsl::g994::kUsBlock;
     }
@@ -406,6 +491,7 @@ struct TddRuntime {
         : hal(20, 21, 26, 27),
           modem(hal, host, g_clock_hal, cfg) {
         hal.init();
+        modem.set_raw_atm_callbacks(core1_atm_rx_cb, core1_atm_tx_cb, nullptr);
     }
 
     ~TddRuntime() {
@@ -889,11 +975,19 @@ int main() {
     const char* boot_host = (has_saved_cfg && saved_cfg.hostname[0]) ? saved_cfg.hostname : SPLDSL_NODE_NAME;
     g_wifi_uplink.init(g_dslam_net_ptr, boot_host, c0_icmp_reply_cb, c0_net_log_cb, nullptr);
 #else
-#ifdef CYW43_WL_GPIO_SMPS_PIN
-    if (cyw43_arch_init() == 0) {
-        cyw43_arch_gpio_put(CYW43_WL_GPIO_SMPS_PIN, 1);
+    g_cpe_net_ptr = new (g_cpe_net_storage) spldsl::cpe::CpeNet();
+    // Initialize CYW43 SoftAP BEFORE launching Core 1 so PIO0/DMA are claimed cleanly
+    // and the hardware AP MAC is available before TinyUSB NCM enumerates.
+    g_wifi_ap.init(g_cpe_net_ptr, c0_net_log_cb, nullptr);
+    uint8_t slave_mac[6];
+    std::memcpy(slave_mac, g_wifi_ap.mac(), 6);
+    if (slave_mac[0] == 0 && slave_mac[1] == 0 && slave_mac[2] == 0) {
+        pico_unique_board_id_t uid{};
+        pico_get_unique_board_id(&uid);
+        slave_mac[0] = 0x02; slave_mac[1] = 0x53; slave_mac[2] = 0x50;
+        slave_mac[3] = uid.id[5]; slave_mac[4] = uid.id[6]; slave_mac[5] = uid.id[7];
     }
-#endif
+    g_usb_net.init(g_cpe_net_ptr, slave_mac);
 #endif
 
     tusb_init();
@@ -922,10 +1016,12 @@ int main() {
         usb_output_cb, c0_to_c1_tx_cb, nullptr);
     console.set_config_store(spldsl::pico::make_flash_config_ops());
     console.set_reboot_handler(hardware_reboot_cb, nullptr);
-#if SPLDSL_IS_MASTER
     g_console_ptr = &console;
+#if SPLDSL_IS_MASTER
     console.set_audio_output(buzzer_tone_cb, nullptr);
     console.set_net_ops(make_master_net_ops());
+#else
+    console.set_net_ops(make_slave_net_ops());
 #endif
     if (has_saved_cfg) {
         console.apply_persisted_config(saved_cfg);
@@ -943,14 +1039,24 @@ int main() {
         dcfg.ac_mac[4] = uid.id[6];
         dcfg.ac_mac[5] = uid.id[7];
         std::snprintf(dcfg.ac_name, sizeof(dcfg.ac_name), "%s", console.hostname());
-        g_dslam_net.init(dcfg, c0_dslam_atm_tx_cb, c0_dslam_wan_tx_cb, c0_net_log_cb, nullptr);
-        g_dslam_net.set_atm_tx_space_cb(c0_dslam_atm_tx_space_cb, nullptr);
+        g_dslam_net.init(dcfg, c0_atm_tx_cb, c0_dslam_wan_tx_cb, c0_net_log_cb, nullptr);
+        g_dslam_net.set_atm_tx_space_cb(c0_atm_tx_space_cb, nullptr);
         g_dslam_net.set_local_icmp_reply_cb(c0_icmp_reply_cb, nullptr);
         g_wifi_uplink.apply_config(console.wifi_config(), g_clock_hal.now_us());
     }
-    uint64_t last_dslam_tick_us = 0;
-    uint8_t atm_cell_buf[spldsl::g992::kAtmCellBytes];
+#else
+    {
+        spldsl::cpe::CpeConfig ccfg = console.cpe_config();
+        std::memcpy(ccfg.lan_mac, slave_mac, 6);
+        g_cpe_net.init(ccfg, c0_atm_tx_cb, c0_cpe_lan_tx_cb, c0_net_log_cb, nullptr);
+        g_cpe_net.set_atm_tx_space_cb(c0_atm_tx_space_cb, nullptr);
+        g_cpe_net.set_local_icmp_reply_cb(c0_icmp_reply_cb, nullptr);
+        g_wifi_ap.set_lan_ip(ccfg.lan_ip);
+        g_wifi_ap.apply_config(console.wifi_config(), g_clock_hal.now_us());
+    }
 #endif
+    uint64_t last_net_tick_us = 0;
+    uint8_t atm_cell_buf[spldsl::g992::kAtmCellBytes];
 
     static uint8_t pkt_buf[256];
     static TelemetryBundle latest_telemetry;
@@ -981,19 +1087,33 @@ int main() {
         bool did_work = false;
         uint64_t now = g_clock_hal.now_us();
 
+        const bool dsl_showtime = (static_cast<spldsl::LinkState>(g_live_link_state) == spldsl::LinkState::Showtime);
 #if SPLDSL_IS_MASTER
         // 0. Poll Wi-Fi STA uplink + lwIP and drain Core 1 -> Core 0 ATM RX cells into DSLAM stack.
         g_wifi_uplink.poll(now);
-        const bool dsl_showtime = (static_cast<spldsl::LinkState>(g_live_link_state) == spldsl::LinkState::Showtime);
         g_dslam_net.on_dsl_link_state(dsl_showtime, now);
         for (int c = 0; c < 32 && g_c1_to_c0_atm_rx.pop(atm_cell_buf); ++c) {
             did_work = true;
             g_dslam_net.on_rx_atm_cell(atm_cell_buf, now);
         }
-        if (now >= last_dslam_tick_us + 100000ULL) {
-            last_dslam_tick_us = now;
+        if (now >= last_net_tick_us + 100000ULL) {
+            last_net_tick_us = now;
             g_dslam_net.tick(now);
         }
+#else
+        // 0. Poll USB CDC-NCM Ethernet + CYW43 SoftAP and drain Core 1 -> Core 0 ATM RX cells into CPE stack.
+        g_usb_net.poll();
+        g_wifi_ap.poll(now);
+        g_cpe_net.on_dsl_link_state(dsl_showtime, now);
+        for (int c = 0; c < 32 && g_c1_to_c0_atm_rx.pop(atm_cell_buf); ++c) {
+            did_work = true;
+            g_cpe_net.on_rx_atm_cell(atm_cell_buf, now);
+        }
+        if (now >= last_net_tick_us + 100000ULL) {
+            last_net_tick_us = now;
+            g_cpe_net.tick(now);
+        }
+        g_usb_net.poll();
 #endif
 
         // 1. Read incoming bytes from USB CDC 0 (CLI console).
@@ -1023,11 +1143,7 @@ int main() {
         console.tick(now, tud_cdc_n_connected(0));
 
         if (!did_work) {
-#if SPLDSL_IS_MASTER
             sleep_us(50);
-#else
-            sleep_us(200);
-#endif
         }
     }
     return 0;

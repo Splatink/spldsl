@@ -868,7 +868,7 @@ void DslamNet::handle_pppoe_session(const uint8_t src_mac[6], const uint8_t* pkt
     }
 }
 
-void DslamNet::send_lcp_conf_req(uint64_t now_us) {
+void DslamNet::send_lcp_conf_req(uint64_t now_us, bool retransmit) {
     uint8_t pkt[32];
     size_t off = 4;
     // Option 1: MRU (default 1492; adapts if peer NAKs lower)
@@ -895,7 +895,7 @@ void DslamNet::send_lcp_conf_req(uint64_t now_us) {
     write_be32(pkt + off, our_magic_);
     off += 4;
 
-    lcp_req_id_ = ppp_next_id_++;
+    if (!retransmit) lcp_req_id_ = ppp_next_id_++;
     pkt[0] = kPppConfReq;
     pkt[1] = lcp_req_id_;
     write_be16(pkt + 2, static_cast<uint16_t>(off));
@@ -977,9 +977,9 @@ void DslamNet::enter_ipcp_phase(uint64_t now_us) {
     send_ipcp_conf_req(now_us);
 }
 
-void DslamNet::send_ipcp_conf_req(uint64_t now_us) {
+void DslamNet::send_ipcp_conf_req(uint64_t now_us, bool retransmit) {
     uint8_t pkt[16];
-    ipcp_req_id_ = ppp_next_id_++;
+    if (!retransmit) ipcp_req_id_ = ppp_next_id_++;
     pkt[0] = kPppConfReq;
     pkt[1] = ipcp_req_id_;
     write_be16(pkt + 2, 10);
@@ -1460,7 +1460,7 @@ void DslamNet::tick(uint64_t now_us) {
                 send_padt();
                 reset_ppp_session(false);
             } else {
-                send_lcp_conf_req(now_us);
+                send_lcp_conf_req(now_us, true);
             }
         }
     } else if (ppp_state_ == PppState::Authenticating) {
@@ -1482,7 +1482,7 @@ void DslamNet::tick(uint64_t now_us) {
                 send_padt();
                 reset_ppp_session(false);
             } else {
-                send_ipcp_conf_req(now_us);
+                send_ipcp_conf_req(now_us, true);
             }
         }
     }

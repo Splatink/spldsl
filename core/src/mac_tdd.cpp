@@ -110,6 +110,8 @@ void MacTdd::reset_to_dialing(ResetReason reason, uint64_t now_us) {
     st_in_flight_len_ = 0;
     st_last_rx_seq_ = 0;
     peer_requests_st_rx_ = false;
+    atm_tx_frag_pos_ = 0;
+    atm_rx_frag_pos_ = 0;
     peer_snr_margin_db_ = cfg_.snr_margin_db;
     peer_max_mod_bits_ = cfg_.max_mod_bits;
     peer_tone_mask_ = cfg_.tone_mask;
@@ -811,9 +813,46 @@ size_t MacTdd::build_tx_frame(uint64_t now_us, bool& out_use_bitload, uint8_t* o
                 }
             }
         }
+
+        // Priority 4: Raw 53-byte ATM cells (TCP/IP / PPPoE / AAL5 transport in Showtime).
+        if ((flags & (0x10u | 0x20u | 0x80u)) == 0u && raw_atm_tx_cb_) {
+            const size_t avail = (max_payload > frame_len) ? (max_payload - frame_len) : 0;
+            if (avail >= kAtmCellBytes && atm_tx_frag_pos_ == 0) {
+                uint8_t cell[kAtmCellBytes];
+                size_t cells_packed = 0;
+                while (frame_len + kAtmCellBytes <= max_payload &&
+                       raw_atm_tx_cb_(cell, raw_atm_user_)) {
+                    push_bytes(cell, kAtmCellBytes);
+                    ++cells_packed;
+                }
+                if (cells_packed > 0) {
+                    flags = static_cast<uint8_t>((flags & ~0x07u) | static_cast<uint8_t>(MacFrameType::NetData));
+                    out_buf[6] = 0;
+                }
+            } else if (avail > 0) {
+                bool have_cell = (atm_tx_frag_pos_ > 0);
+                if (!have_cell) {
+                    have_cell = raw_atm_tx_cb_(atm_tx_frag_, raw_atm_user_);
+                    atm_tx_frag_pos_ = 0;
+                }
+                if (have_cell) {
+                    const size_t rem = kAtmCellBytes - atm_tx_frag_pos_;
+                    const size_t chunk = std::min(avail, rem);
+                    flags = static_cast<uint8_t>((flags & ~0x07u) |
+                                                 static_cast<uint8_t>(MacFrameType::NetData) | 0x40u);
+                    out_buf[6] = atm_tx_frag_pos_;
+                    push_bytes(atm_tx_frag_ + atm_tx_frag_pos_, chunk);
+                    atm_tx_frag_pos_ = (atm_tx_frag_pos_ + chunk >= kAtmCellBytes)
+                                           ? 0u
+                                           : static_cast<uint8_t>(atm_tx_frag_pos_ + chunk);
+                }
+            }
+        }
     }
 
-    if (link_state_ == LinkState::Showtime && (flags & kDataPayloadFlags) != 0) {
+    if (link_state_ == LinkState::Showtime &&
+        ((flags & kDataPayloadFlags) != 0 ||
+         (flags & 0x07u) == static_cast<uint8_t>(MacFrameType::NetData))) {
         last_data_activity_us_ = now_us;
     }
     out_buf[0] = flags;
@@ -893,6 +932,19 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
             if (end > len) return false;
         }
         if (end != len) return false;
+    } else if (ftype == MacFrameType::NetData) {
+        // Allowed flags: 0x08 (has_text_ack), 0x40 (sub-cell fragmented mode for CSS/low-rate).
+        if (flags & 0xB0u) return false;
+        const size_t pay_len = len - kMacHeaderBytes;
+        if (pay_len == 0) return false;
+        if (flags & 0x40u) {
+            const uint8_t off = frame[6];
+            if (off >= kAtmCellBytes || static_cast<size_t>(off) + pay_len > kAtmCellBytes) {
+                return false;
+            }
+        } else {
+            if ((pay_len % kAtmCellBytes) != 0) return false;
+        }
     } else {
         return false;
     }
@@ -1040,12 +1092,14 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
         bit_swap_pending_ = false;
         showtime_rx_since_swap_ = 0;
         showtime_crc_streak_ = 0;
-    } else if (ftype == MacFrameType::Data && !bit_swap_pending_ &&
+    } else if ((ftype == MacFrameType::Data || ftype == MacFrameType::NetData) && !bit_swap_pending_ &&
                (link_state_ == LinkState::Showtime ||
                 (!is_master && link_state_ == LinkState::Training &&
                  train_step_ == (max_train_steps - 1)))) {
         link_state_ = LinkState::Showtime;
-        if ((flags & kDataPayloadFlags) != 0) last_data_activity_us_ = now_us;
+        if ((flags & kDataPayloadFlags) != 0 || ftype == MacFrameType::NetData) {
+            last_data_activity_us_ = now_us;
+        }
         if (!is_master) update_active_voice_codec(now_us, false);
         if (is_dmt && is_master && !(flags & 0x08u) && PhyDmt::is_data_tone(frame[4]) &&
             frame[5] != tx_bits_[frame[4]]) peer_requests_swap_ = true;
@@ -1078,10 +1132,11 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
         rtt_ms_ = static_cast<uint16_t>(std::min<uint64_t>(rtt_us / 1000, 9999));
     }
 
-    if (ftype != MacFrameType::Data) return true;
+    if (ftype != MacFrameType::Data && ftype != MacFrameType::NetData) return true;
 
-    // --- Showtime Data Demux ---
-    if (frame[6] != 0 && st_state_ == SpeedTestState::Running && frame[6] == st_in_flight_seq_) {
+    // --- Showtime Data / NetData Demux ---
+    if (ftype == MacFrameType::Data && frame[6] != 0 &&
+        st_state_ == SpeedTestState::Running && frame[6] == st_in_flight_seq_) {
         if (now_us <= st_start_us_ + kSpeedTestPhaseUs + 500000ULL) {
             st_bytes_acked_ += st_in_flight_len_;
         }
@@ -1108,6 +1163,30 @@ bool MacTdd::on_rx_frame(const uint8_t* frame, size_t len, const float snr_per_t
                 }
             }
         }
+    }
+
+    if (ftype == MacFrameType::NetData) {
+        const size_t pay_len = len - kMacHeaderBytes;
+        if (flags & 0x40u) {
+            const uint8_t off = frame[6];
+            if (off == 0) atm_rx_frag_pos_ = 0;
+            if (off == atm_rx_frag_pos_) {
+                std::memcpy(atm_rx_frag_ + off, frame + kMacHeaderBytes, pay_len);
+                atm_rx_frag_pos_ = static_cast<uint8_t>(off + pay_len);
+                if (atm_rx_frag_pos_ == kAtmCellBytes) {
+                    atm_rx_frag_pos_ = 0;
+                    if (raw_atm_rx_cb_) raw_atm_rx_cb_(atm_rx_frag_, raw_atm_user_);
+                }
+            } else {
+                atm_rx_frag_pos_ = 0;
+            }
+        } else {
+            atm_rx_frag_pos_ = 0;
+            for (size_t pos = kMacHeaderBytes; pos + kAtmCellBytes <= len; pos += kAtmCellBytes) {
+                if (raw_atm_rx_cb_) raw_atm_rx_cb_(frame + pos, raw_atm_user_);
+            }
+        }
+        return true;
     }
 
     size_t pos = kMacHeaderBytes;

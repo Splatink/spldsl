@@ -7,6 +7,7 @@
 #include "net_types.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
+#include "spldsl/cpe_net.hpp"
 #include "spldsl/dslam_net.hpp"
 #include "spldsl/g992_2_modem.hpp"
 
@@ -87,6 +88,7 @@ public:
     enum class ConfigIfTarget : uint8_t {
         Dsl0 = 0,
         Wlan0 = 1,
+        Lan0 = 2,
     };
 
     enum class MonitorView : uint8_t {
@@ -164,6 +166,7 @@ public:
     const ModemConfig& dsl_config() const { return dsl_cfg_; }
     const WifiConfig& wifi_config() const { return wifi_cfg_; }
     const dslam::DslamConfig& dslam_config() const { return dslam_cfg_; }
+    const cpe::CpeConfig& cpe_config() const { return cpe_cfg_; }
     ConfigIfTarget config_if() const { return config_if_; }
     const char* hostname() const { return hostname_; }
     bool speedtest_running() const { return st_running_; }
@@ -237,11 +240,17 @@ private:
     void cli_execute_line(const char* line, uint64_t now_us, size_t indent);
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, CliMode mode);
-    void cli_print_interfaces(const ModemConfig& cfg, const dslam::DslamConfig& dslam, bool brief);
+    void cli_print_interfaces(const ModemConfig& cfg, const dslam::DslamConfig& dslam,
+                              const cpe::CpeConfig& cpe, bool brief);
     void cli_print_wlan_interface(const WifiConfig& wifi, bool brief);
+    void cli_print_lan_interface(const cpe::CpeConfig& cpe, bool brief);
     void cli_print_config_block(const char* host, const ModemConfig& cfg,
-                                const WifiConfig& wifi, const dslam::DslamConfig& dslam, bool brief);
+                                const WifiConfig& wifi, const dslam::DslamConfig& dslam,
+                                const cpe::CpeConfig& cpe, bool brief);
     void cli_print_wlan_status(bool brief, bool counters);
+    void cli_print_usb_status(bool brief, bool counters);
+    void cli_print_lan_status(bool brief);
+    PersistedConfig make_persisted_state() const;
     void cli_start_ip_ping(uint32_t dst_ip, uint8_t count, uint64_t now_us);
     void cli_send_next_ip_ping(uint64_t now_us);
     void cli_finish_ip_ping(uint64_t now_us, bool aborted);
@@ -289,6 +298,7 @@ private:
     ModemConfig dsl_cfg_ = {};
     WifiConfig wifi_cfg_ = {};
     dslam::DslamConfig dslam_cfg_ = {};
+    cpe::CpeConfig cpe_cfg_ = {};
     ConfigIfTarget config_if_ = ConfigIfTarget::Dsl0;
 
     // Session & timing

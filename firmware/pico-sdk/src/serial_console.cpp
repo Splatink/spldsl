@@ -53,9 +53,21 @@ SerialConsole::SerialConsole(const char* default_node_name, NodeRole default_rol
                                   ? OperatingMode::Auto
                                   : OperatingMode::Glite;
     dsl_cfg_.phy_mode = PhyMode::Dmt;
+    if (default_role == NodeRole::Slave) {
+        wifi_cfg_.admin_up = true;
+        std::snprintf(wifi_cfg_.ssid, sizeof(wifi_cfg_.ssid), "SPLDSL-CPE");
+        std::snprintf(wifi_cfg_.psk, sizeof(wifi_cfg_.psk), "spldsl1234");
+    }
     phy_.live_cfg = dsl_cfg_;
     phy_.active_mode = OperatingMode::Glite;
-    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_, wifi_cfg_, dslam_cfg_).crc32;
+    saved_crc_ = make_persisted_state().crc32;
+}
+
+PersistedConfig SerialConsole::make_persisted_state() const {
+    if (default_role_ == NodeRole::Slave) {
+        return PersistedConfig::from_slave_state(hostname_, dsl_cfg_, wifi_cfg_, cpe_cfg_);
+    }
+    return PersistedConfig::from_state(hostname_, dsl_cfg_, wifi_cfg_, dslam_cfg_);
 }
 
 void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
@@ -66,6 +78,7 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
     dsl_cfg_ = cfg.to_modem_config();
     wifi_cfg_ = cfg.to_wifi_config();
     dslam_cfg_ = cfg.to_dslam_config();
+    cpe_cfg_ = cfg.to_cpe_config();
     // Node role is fixed per board at build time.
     dsl_cfg_.role = default_role_;
     if (default_role_ == NodeRole::Master && dsl_cfg_.operating_mode == OperatingMode::Auto) {
@@ -83,7 +96,7 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
     phy_.active_mode = (dsl_cfg_.operating_mode == OperatingMode::Auto)
                            ? OperatingMode::Glite
                            : dsl_cfg_.operating_mode;
-    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_, wifi_cfg_, dslam_cfg_).crc32;
+    saved_crc_ = make_persisted_state().crc32;
 }
 
 void SerialConsole::on_net_log(const char* msg, uint64_t now_us) {

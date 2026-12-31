@@ -12,6 +12,7 @@ set(SPLDSL_CORE_SOURCES
     src/g992_2_phy.cpp
     src/g992_2_modem.cpp
     src/dslam_net.cpp
+    src/cpe_net.cpp
 )
 
 if(DEFINED ESP_PLATFORM)

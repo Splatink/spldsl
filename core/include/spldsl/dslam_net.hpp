@@ -233,7 +233,7 @@ private:
     static constexpr uint16_t kPppProtoIpcp  = 0x8021;
     static constexpr uint16_t kPppProtoIpv6cp = 0x8057;
 
-    static constexpr uint64_t kPppRetryUs = 3000000ULL;       // 3 s
+    static constexpr uint64_t kPppRetryUs = 5000000ULL;       // 5 s (accommodates 7.8 kbps CSS-SF4)
     static constexpr uint8_t  kPppMaxRetries = 10;
     static constexpr uint64_t kLcpEchoIntervalUs = 15000000ULL; // 15 s idle before probing
     static constexpr uint8_t  kLcpEchoMaxMissed = 5;            // 75 s silence -> down
@@ -269,12 +269,12 @@ private:
     void handle_pap(const uint8_t* data, size_t len, uint64_t now_us);
     void handle_chap(const uint8_t* data, size_t len, uint64_t now_us);
     void handle_ipcp(const uint8_t* data, size_t len, uint64_t now_us);
-    void send_lcp_conf_req(uint64_t now_us);
+    void send_lcp_conf_req(uint64_t now_us, bool retransmit = false);
     void send_lcp_proto_reject(uint16_t rejected_proto, const uint8_t* info, size_t info_len);
     void send_lcp_echo_req(uint64_t now_us);
     void send_lcp_term_req();
     void send_chap_challenge(uint64_t now_us);
-    void send_ipcp_conf_req(uint64_t now_us);
+    void send_ipcp_conf_req(uint64_t now_us, bool retransmit = false);
     void enter_auth_phase(uint64_t now_us);
     void enter_ipcp_phase(uint64_t now_us);
     void check_ipcp_open(uint64_t now_us);

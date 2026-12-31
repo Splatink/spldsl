@@ -18,6 +18,7 @@ enum class MacFrameType : uint8_t {
     Data = 4,      // Showtime synchronous TDD-DMT payload (Voice + ARQ Text)
     BitSwap = 5,   // Master -> Slave atomic Showtime bit-loading update (SRA, robust BPSK)
     BitSwapAck = 6,// Slave -> Master atomic Showtime bit-loading ACK (SRA, robust BPSK)
+    NetData = 7,   // Showtime raw 53-byte ATM cell transport (DMT multi-cell or CSS fragmented cell)
 };
 
 struct PendingText {
@@ -87,8 +88,19 @@ public:
     static constexpr uint8_t kCssTrainingSteps = 2;     // Steps 0..1: quick CSS link verification before Showtime
     static constexpr uint64_t kSpeedTestDurationUs = 12000000; // 12 s total (6 s TX + 6 s RX)
     static constexpr uint64_t kSpeedTestPhaseUs = 6000000;     // 6 s per direction
+    static constexpr size_t kAtmCellBytes = 53;
+
+    using RawAtmRxCallback = void (*)(const uint8_t cell[kAtmCellBytes], void* user);
+    using RawAtmTxCallback = bool (*)(uint8_t out_cell[kAtmCellBytes], void* user);
 
     explicit MacTdd(const ModemConfig& cfg = {});
+
+    // Attach optional raw 53-byte ATM cell callbacks for TCP/IP/PPPoE transport in Showtime.
+    void set_raw_atm_callbacks(RawAtmRxCallback rx_cb, RawAtmTxCallback tx_cb, void* user = nullptr) {
+        raw_atm_rx_cb_ = rx_cb;
+        raw_atm_tx_cb_ = tx_cb;
+        raw_atm_user_ = user;
+    }
 
     // Returns true if this update reset the session and requires a line reset.
     bool set_config(const ModemConfig& cfg);
@@ -256,6 +268,15 @@ private:
     uint8_t st_last_rx_seq_ = 0;
     uint8_t pending_st_ack_seq_ = 0;
     bool peer_requests_st_rx_ = false;
+
+    // Optional raw 53-byte ATM cell transport (supports DMT multi-cell and CSS sub-cell fragmentation).
+    RawAtmRxCallback raw_atm_rx_cb_ = nullptr;
+    RawAtmTxCallback raw_atm_tx_cb_ = nullptr;
+    void* raw_atm_user_ = nullptr;
+    uint8_t atm_tx_frag_[kAtmCellBytes] = {};
+    uint8_t atm_tx_frag_pos_ = 0;
+    uint8_t atm_rx_frag_[kAtmCellBytes] = {};
+    uint8_t atm_rx_frag_pos_ = 0;
 };
 
 } // namespace spldsl

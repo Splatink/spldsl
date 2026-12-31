@@ -431,6 +431,105 @@ int main() {
         CHECK(m5.link_state() == LinkState::Showtime);
     }
 
+    // Verify raw 53-byte ATM cell transport over TDD-DMT (multi-cell bursts) and CSS (sub-cell fragmentation).
+    {
+        struct AtmQueue {
+            std::vector<std::array<uint8_t, 53>> tx;
+            size_t tx_idx = 0;
+            std::vector<std::array<uint8_t, 53>> rx;
+        };
+        auto pop_cell = [](uint8_t out[53], void* u) -> bool {
+            auto* q = static_cast<AtmQueue*>(u);
+            if (q->tx_idx >= q->tx.size()) return false;
+            std::memcpy(out, q->tx[q->tx_idx++].data(), 53);
+            return true;
+        };
+        auto push_cell = [](const uint8_t cell[53], void* u) {
+            auto* q = static_cast<AtmQueue*>(u);
+            std::array<uint8_t, 53> a{};
+            std::memcpy(a.data(), cell, 53);
+            q->rx.push_back(a);
+        };
+
+        // 1. DMT multi-cell bidirectional ATM transport
+        ModemConfig mc{NodeRole::Master}, sc{NodeRole::Slave};
+        MacTdd m_dmt(mc), s_dmt(sc);
+        AtmQueue qm, qs;
+        m_dmt.set_raw_atm_callbacks(push_cell, pop_cell, &qm);
+        s_dmt.set_raw_atm_callbacks(push_cell, pop_cell, &qs);
+        uint64_t t = 0;
+        float clean_snr[kDmtNumTones];
+        fill_snr(clean_snr, 30.0f);
+        for (int i = 0; i < 1 + MacTdd::kTrainingSteps + 1; ++i) {
+            t += 40000;
+            bool bm = false, bs = false;
+            auto mf = m_dmt.build_tx_frame(t, bm);
+            CHECK(s_dmt.on_rx_frame(mf.data(), mf.size(), clean_snr, t, {}, {}, {}));
+            auto sf = s_dmt.build_tx_frame(t, bs);
+            CHECK(m_dmt.on_rx_frame(sf.data(), sf.size(), clean_snr, t, {}, {}, {}));
+        }
+        CHECK(m_dmt.link_state() == LinkState::Showtime && s_dmt.link_state() == LinkState::Showtime);
+        for (int c = 0; c < 6; ++c) {
+            std::array<uint8_t, 53> cm{}, cs{};
+            for (size_t i = 0; i < 53; ++i) {
+                cm[i] = static_cast<uint8_t>(c * 31 + i);
+                cs[i] = static_cast<uint8_t>(0xA0 + c * 17 + i);
+            }
+            qm.tx.push_back(cm);
+            qs.tx.push_back(cs);
+        }
+        for (int step = 0; step < 6 && (qs.rx.size() < 6 || qm.rx.size() < 6); ++step) {
+            t += 40000;
+            bool bm = false, bs = false;
+            auto mf = m_dmt.build_tx_frame(t, bm);
+            CHECK(s_dmt.on_rx_frame(mf.data(), mf.size(), clean_snr, t, {}, {}, {}));
+            auto sf = s_dmt.build_tx_frame(t, bs);
+            CHECK(m_dmt.on_rx_frame(sf.data(), sf.size(), clean_snr, t, {}, {}, {}));
+        }
+        CHECK(qs.rx.size() == 6 && qm.rx.size() == 6);
+        for (size_t c = 0; c < 6; ++c) {
+            CHECK(qs.rx[c] == qm.tx[c]);
+            CHECK(qm.rx[c] == qs.tx[c]);
+        }
+
+        // 2. CSS fragmented ATM cell transport (7 bytes/burst -> 8 bursts per 53-byte cell)
+        mc.phy_mode = PhyMode::Css;
+        sc.phy_mode = PhyMode::Css;
+        MacTdd m_css(mc), s_css(sc);
+        s_css.set_phy_mode(PhyMode::Css);
+        AtmQueue qcm, qcs;
+        m_css.set_raw_atm_callbacks(push_cell, pop_cell, &qcm);
+        s_css.set_raw_atm_callbacks(push_cell, pop_cell, &qcs);
+        for (int i = 0; i < 1 + MacTdd::kCssTrainingSteps + 1; ++i) {
+            t += 60000;
+            bool bm = false, bs = false;
+            auto mf = m_css.build_tx_frame(t, bm);
+            CHECK(s_css.on_rx_frame(mf.data(), mf.size(), nullptr, t, {}, {}, {}));
+            auto sf = s_css.build_tx_frame(t, bs);
+            CHECK(m_css.on_rx_frame(sf.data(), sf.size(), nullptr, t, {}, {}, {}));
+        }
+        CHECK(m_css.link_state() == LinkState::Showtime && s_css.link_state() == LinkState::Showtime);
+        std::array<uint8_t, 53> c1{}, c2{};
+        for (size_t i = 0; i < 53; ++i) {
+            c1[i] = static_cast<uint8_t>(0x11 + i);
+            c2[i] = static_cast<uint8_t>(0x77 + i);
+        }
+        qcm.tx.push_back(c1);
+        qcs.tx.push_back(c2);
+        for (int step = 0; step < 12 && (qcs.rx.empty() || qcm.rx.empty()); ++step) {
+            t += 60000;
+            bool bm = false, bs = false;
+            auto mf = m_css.build_tx_frame(t, bm);
+            CHECK(mf.size() <= 14);
+            CHECK(s_css.on_rx_frame(mf.data(), mf.size(), nullptr, t, {}, {}, {}));
+            auto sf = s_css.build_tx_frame(t, bs);
+            CHECK(sf.size() <= 14);
+            CHECK(m_css.on_rx_frame(sf.data(), sf.size(), nullptr, t, {}, {}, {}));
+        }
+        CHECK(qcs.rx.size() == 1 && qcs.rx[0] == c1);
+        CHECK(qcm.rx.size() == 1 && qcm.rx[0] == c2);
+    }
+
     std::cout << "All MAC TDD-DMT unit tests passed!\n";
     return 0;
 }
