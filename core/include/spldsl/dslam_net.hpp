@@ -1,0 +1,351 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include "spldsl/g992_2_phy.hpp"
+
+namespace spldsl::dslam {
+
+static constexpr size_t kMaxPppAccounts = 4;
+static constexpr size_t kMaxPppUserLen = 32;
+static constexpr size_t kMaxPppPassLen = 32;
+static constexpr size_t kMaxAcNameLen = 32;
+static constexpr size_t kMaxNaptEntries = 64;
+static constexpr size_t kMaxSeenPvcs = 4;
+static constexpr size_t kMaxAal5SduBytes = 1600;
+static constexpr uint16_t kDefaultPppMru = 1492;
+static constexpr uint32_t kDefaultLocalIp = 0x64400001u; // 100.64.0.1 (RFC 6598 CG-NAT)
+static constexpr uint32_t kDefaultPeerIp  = 0x64400002u; // 100.64.0.2
+static constexpr const char* kDefaultPppUser = "otenet@otenet.gr";
+static constexpr const char* kDefaultPppPass = "otenet";
+
+enum class AtmEncap : uint8_t {
+    Auto = 0,
+    LlcSnap = 1,
+    VcMux = 2,
+};
+
+enum class PppState : uint8_t {
+    Idle = 0,
+    Discovery = 1,
+    LcpNegotiating = 2,
+    Authenticating = 3,
+    IpcpNegotiating = 4,
+    Up = 5,
+};
+
+enum class AuthProto : uint8_t {
+    Pap = 0,
+    ChapMd5 = 1,
+};
+
+struct PppAccount {
+    char username[kMaxPppUserLen + 1] = {};
+    char password[kMaxPppPassLen + 1] = {};
+    bool active() const { return username[0] != '\0'; }
+};
+
+struct DslamConfig {
+    bool enabled = true;
+    uint8_t vpi = 8;
+    uint16_t vci = 35;
+    AtmEncap encap = AtmEncap::Auto;
+    uint32_t local_ip = kDefaultLocalIp; // host byte order
+    uint32_t peer_ip = kDefaultPeerIp;   // host byte order
+    uint8_t ac_mac[6] = {0x02, 0x53, 0x50, 0x44, 0x53, 0x01};
+    char ac_name[kMaxAcNameLen + 1] = "SPLDSL-DSLAM";
+    PppAccount accounts[kMaxPppAccounts] = {
+        {"otenet@otenet.gr", "otenet"},
+        {},
+        {},
+        {},
+    };
+};
+
+struct WanState {
+    bool up = false;
+    uint32_t ip = 0;      // host byte order
+    uint32_t netmask = 0; // host byte order
+    uint32_t gateway = 0; // host byte order
+    uint32_t dns1 = 0;    // host byte order
+    uint32_t dns2 = 0;    // host byte order
+};
+
+struct SeenPvc {
+    uint8_t vpi = 0;
+    uint16_t vci = 0;
+    uint32_t cells = 0;
+};
+
+struct NaptEntry {
+    bool used = false;
+    uint8_t proto = 0;     // 6=TCP, 17=UDP, 1=ICMP
+    uint8_t tcp_state = 0; // 0=init, 1=est, 2=closing
+    uint32_t inner_ip = 0;
+    uint16_t inner_port = 0;
+    uint32_t remote_ip = 0;
+    uint16_t remote_port = 0;
+    uint16_t mapped_port = 0;
+    uint64_t last_used_us = 0;
+    uint32_t pkts_out = 0;
+    uint32_t pkts_in = 0;
+};
+
+struct DslamStats {
+    // ATM / AAL5
+    uint32_t atm_rx_cells = 0;
+    uint32_t atm_tx_cells = 0;
+    uint32_t atm_pvc_mismatch = 0;
+    uint32_t atm_tx_drops = 0;
+    uint32_t aal5_rx_frames = 0;
+    uint32_t aal5_tx_frames = 0;
+    uint32_t aal5_crc_errors = 0;
+    uint32_t aal5_len_errors = 0;
+    uint32_t aal5_oversize_drops = 0;
+
+    // PPPoE / PPP
+    uint32_t padi_rx = 0;
+    uint32_t pado_tx = 0;
+    uint32_t padr_rx = 0;
+    uint32_t pads_tx = 0;
+    uint32_t padt_rx = 0;
+    uint32_t padt_tx = 0;
+    uint32_t lcp_rx = 0;
+    uint32_t auth_ok = 0;
+    uint32_t auth_fail = 0;
+    uint32_t ipcp_rx = 0;
+    uint32_t ppp_ip_rx = 0;
+    uint32_t ppp_ip_tx = 0;
+
+    // IPv4 / NAPT
+    uint32_t ip_local_icmp = 0;
+    uint32_t napt_out_pkts = 0;
+    uint32_t napt_in_pkts = 0;
+    uint32_t napt_drops = 0;
+    uint32_t napt_active = 0;
+    uint32_t mss_clamped = 0;
+
+    // Live session snapshot
+    PppState ppp_state = PppState::Idle;
+    AtmEncap active_encap = AtmEncap::LlcSnap;
+    AuthProto auth_proto = AuthProto::Pap;
+    uint16_t session_id = 0;
+    uint16_t peer_mru = kDefaultPppMru;
+    uint8_t peer_mac[6] = {};
+    char peer_user[kMaxPppUserLen + 1] = {};
+    uint32_t session_uptime_sec = 0;
+    SeenPvc seen_pvcs[kMaxSeenPvcs] = {};
+};
+
+using AtmTxCellFn = bool (*)(const uint8_t cell[g992::kAtmCellBytes], void* user);
+using WanTxIpv4Fn = bool (*)(const uint8_t* ip_pkt, size_t len, uint32_t next_hop_ip, void* user);
+using EventLogFn = void (*)(const char* msg, void* user);
+using LocalIcmpReplyFn = void (*)(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t ttl, uint64_t now_us, void* user);
+
+// Portable IEEE 802.3 / ITU-T I.363.5 AAL5 CRC-32 (big-endian bit order, poly 0x04C11DB7).
+uint32_t aal5_crc32(const uint8_t* data, size_t len);
+
+// Portable RFC 1321 MD5 (used for CHAP-MD5 verification).
+void md5_digest(const uint8_t* data, size_t len, uint8_t out[16]);
+
+// IPv4 address formatting helper (host byte order -> "a.b.c.d").
+void format_ipv4(uint32_t ip, char* out, size_t out_len);
+bool parse_ipv4(const char* str, uint32_t& out_ip);
+
+const char* ppp_state_name(PppState st);
+const char* atm_encap_name(AtmEncap enc);
+
+// Core 0 DSLAM networking engine:
+//   ATM PVC demux -> AAL5 SAR -> RFC 2684 (LLC/SNAP or VC-MUX)
+//   -> PPPoE Access Concentrator (RFC 2516)
+//   -> PPP LCP / PAP / CHAP-MD5 / IPCP + DNS
+//   -> IPv4 NAPT (masquerade) <-> Wi-Fi WAN uplink
+class DslamNet {
+public:
+    void init(const DslamConfig& cfg,
+              AtmTxCellFn atm_tx_fn,
+              WanTxIpv4Fn wan_tx_fn,
+              EventLogFn log_fn = nullptr,
+              void* user = nullptr);
+
+    void set_local_icmp_reply_cb(LocalIcmpReplyFn fn, void* user = nullptr) {
+        icmp_reply_fn_ = fn;
+        icmp_reply_user_ = user;
+    }
+
+    void set_config(const DslamConfig& cfg);
+    const DslamConfig& config() const { return cfg_; }
+
+    void set_wan_state(const WanState& wan);
+    const WanState& wan_state() const { return wan_; }
+
+    // Notify DSL Showtime state changes (tears down session cleanly on link loss).
+    void on_dsl_link_state(bool showtime, uint64_t now_us);
+
+    // Feed a raw 53-byte ATM cell received from Core 1.
+    void on_rx_atm_cell(const uint8_t cell[g992::kAtmCellBytes], uint64_t now_us);
+
+    // Inspect an IPv4 packet received from the Wi-Fi WAN interface.
+    // Returns true if consumed and forwarded via NAPT to the PPPoE client;
+    // returns false if lwIP should handle it locally (DHCP, local ping, etc.).
+    bool on_wan_rx_ipv4(const uint8_t* ip_pkt, size_t len, uint64_t now_us);
+
+    // Inject an IPv4 packet originated locally on Master destined to the PPPoE peer (e.g. CLI ping).
+    bool send_local_ipv4_to_peer(const uint8_t* ip_pkt, size_t len, uint64_t now_us);
+
+    // Periodic timer tick (LCP/CHAP/IPCP retransmits, LCP echo keepalives, NAPT aging).
+    void tick(uint64_t now_us);
+
+    // Terminate any active PPPoE session gracefully (sends PADT).
+    void clear_pppoe_session(uint64_t now_us);
+
+    // Reset relative statistics counters (preserves live session state).
+    void clear_counters();
+
+    DslamStats stats(uint64_t now_us) const;
+    const NaptEntry* napt_table() const { return napt_; }
+    static constexpr size_t napt_capacity() { return kMaxNaptEntries; }
+
+private:
+    static constexpr uint16_t kEthTypePppoeDisc = 0x8863;
+    static constexpr uint16_t kEthTypePppoeSess = 0x8864;
+
+    static constexpr uint16_t kPppProtoIp    = 0x0021;
+    static constexpr uint16_t kPppProtoIpv6  = 0x0057;
+    static constexpr uint16_t kPppProtoLcp   = 0xC021;
+    static constexpr uint16_t kPppProtoPap   = 0xC023;
+    static constexpr uint16_t kPppProtoChap  = 0xC223;
+    static constexpr uint16_t kPppProtoIpcp  = 0x8021;
+    static constexpr uint16_t kPppProtoIpv6cp = 0x8057;
+
+    static constexpr uint64_t kPppRetryUs = 3000000ULL;       // 3 s
+    static constexpr uint8_t  kPppMaxRetries = 10;
+    static constexpr uint64_t kLcpEchoIntervalUs = 10000000ULL; // 10 s
+    static constexpr uint8_t  kLcpEchoMaxMissed = 3;
+    static constexpr uint64_t kAuthTimeoutUs = 10000000ULL;   // 10 s
+    static constexpr uint64_t kNaptTcpEstTimeoutUs = 300000000ULL;  // 300 s
+    static constexpr uint64_t kNaptTcpInitTimeoutUs = 30000000ULL;  // 30 s
+    static constexpr uint64_t kNaptUdpTimeoutUs = 60000000ULL;      // 60 s
+    static constexpr uint64_t kNaptIcmpTimeoutUs = 30000000ULL;     // 30 s
+
+    void log_event(const char* fmt, ...);
+    void record_seen_pvc(uint8_t vpi, uint16_t vci);
+
+    // AAL5 & RFC 2684
+    void handle_aal5_frame(const uint8_t* sdu, size_t len, uint64_t now_us);
+    bool send_eth_frame(const uint8_t dst_mac[6], uint16_t ethertype,
+                        const uint8_t* payload, size_t payload_len);
+    bool send_aal5_sdu(const uint8_t* sdu, size_t len);
+
+    // PPPoE & PPP
+    void handle_pppoe_discovery(const uint8_t src_mac[6], const uint8_t* pkt, size_t len, uint64_t now_us);
+    void handle_pppoe_session(const uint8_t src_mac[6], const uint8_t* pkt, size_t len, uint64_t now_us);
+    bool send_pppoe_frame(uint16_t ethertype, uint8_t code, uint16_t session_id,
+                          const uint8_t* payload, size_t len);
+    bool send_ppp_packet(uint16_t proto, const uint8_t* data, size_t len);
+
+    void reset_ppp_session(bool keep_discovery);
+    void send_padt();
+
+    void handle_lcp(const uint8_t* data, size_t len, uint64_t now_us);
+    void handle_pap(const uint8_t* data, size_t len, uint64_t now_us);
+    void handle_chap(const uint8_t* data, size_t len, uint64_t now_us);
+    void handle_ipcp(const uint8_t* data, size_t len, uint64_t now_us);
+    void send_lcp_conf_req(uint64_t now_us);
+    void send_lcp_proto_reject(uint16_t rejected_proto, const uint8_t* info, size_t info_len);
+    void send_lcp_echo_req(uint64_t now_us);
+    void send_lcp_term_req();
+    void send_chap_challenge(uint64_t now_us);
+    void send_ipcp_conf_req(uint64_t now_us);
+    void enter_auth_phase(uint64_t now_us);
+    void enter_ipcp_phase(uint64_t now_us);
+    void check_ipcp_open(uint64_t now_us);
+    bool verify_pap_credentials(const char* user, size_t user_len,
+                                const char* pass, size_t pass_len) const;
+    bool verify_chap_response(uint8_t id, const char* name, size_t name_len,
+                              const uint8_t resp[16]) const;
+    bool has_any_account() const;
+
+    // IPv4 & NAPT
+    void handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us);
+    bool send_ipv4_to_pppoe(const uint8_t* pkt, size_t len);
+    void handle_local_ipv4(const uint8_t* pkt, size_t len, uint8_t ihl, uint64_t now_us);
+    void send_icmp_time_exceeded(const uint8_t* orig_pkt, size_t orig_len, uint8_t orig_ihl);
+    void send_icmp_frag_needed(const uint8_t* orig_pkt, size_t orig_len, uint8_t orig_ihl,
+                               uint16_t mtu, uint32_t next_hop_ip);
+    NaptEntry* find_or_alloc_napt_out(uint8_t proto, uint32_t inner_ip, uint16_t inner_port,
+                                      uint32_t remote_ip, uint16_t remote_port, uint64_t now_us);
+    NaptEntry* find_napt_in(uint8_t proto, uint16_t mapped_port, uint32_t remote_ip,
+                            uint16_t remote_port, uint64_t now_us);
+    bool is_napt_expired(const NaptEntry& e, uint64_t now_us) const;
+    uint16_t alloc_mapped_port(uint8_t proto);
+    bool clamp_tcp_mss(uint8_t* ip_pkt, size_t len, uint8_t ihl, uint16_t max_mss);
+
+    DslamConfig cfg_{};
+    WanState wan_{};
+    AtmTxCellFn atm_tx_fn_ = nullptr;
+    WanTxIpv4Fn wan_tx_fn_ = nullptr;
+    EventLogFn log_fn_ = nullptr;
+    void* user_ = nullptr;
+    LocalIcmpReplyFn icmp_reply_fn_ = nullptr;
+    void* icmp_reply_user_ = nullptr;
+
+    bool dsl_showtime_ = false;
+
+    // AAL5 RX reassembly buffer (padded to 48-byte cell boundary)
+    static constexpr size_t kAal5BufCap = ((kMaxAal5SduBytes + 8 + 47) / 48) * 48; // 1632 B
+    uint8_t aal5_rx_buf_[kAal5BufCap] = {};
+    size_t aal5_rx_len_ = 0;
+    bool aal5_rx_overflow_ = false;
+
+    // Shared scratch TX frame buffers (single-threaded Core 0)
+    uint8_t tx_sdu_buf_[kAal5BufCap] = {};
+    uint8_t tx_ip_buf_[1520] = {};
+
+    // PPPoE / PPP session state
+    PppState ppp_state_ = PppState::Idle;
+    AtmEncap active_encap_ = AtmEncap::LlcSnap;
+    AuthProto auth_proto_ = AuthProto::Pap;
+    uint16_t session_id_ = 0;
+    uint16_t next_session_id_ = 1;
+    uint8_t peer_mac_[6] = {};
+    uint16_t our_mru_ = kDefaultPppMru;
+    uint16_t peer_mru_ = kDefaultPppMru;
+    char peer_user_[kMaxPppUserLen + 1] = {};
+    uint32_t our_magic_ = 0x53504C01u;
+    uint32_t peer_magic_ = 0;
+    uint8_t ppp_next_id_ = 1;
+
+    uint8_t lcp_req_id_ = 0;
+    bool lcp_our_acked_ = false;
+    bool lcp_peer_acked_ = false;
+    uint8_t lcp_retries_ = 0;
+    uint64_t lcp_timer_us_ = 0;
+
+    uint64_t echo_timer_us_ = 0;
+    uint8_t echo_missed_ = 0;
+    uint8_t echo_req_id_ = 0;
+
+    uint8_t chap_id_ = 0;
+    uint8_t chap_challenge_[16] = {};
+    uint8_t auth_retries_ = 0;
+    uint64_t auth_timer_us_ = 0;
+
+    uint8_t ipcp_req_id_ = 0;
+    bool ipcp_our_acked_ = false;
+    bool ipcp_peer_acked_ = false;
+    uint8_t ipcp_retries_ = 0;
+    uint64_t ipcp_timer_us_ = 0;
+
+    uint64_t session_up_us_ = 0;
+
+    // NAPT table
+    NaptEntry napt_[kMaxNaptEntries] = {};
+    uint16_t next_napt_port_ = 49152;
+    uint16_t ip_id_counter_ = 1;
+
+    // Stats & PVC discovery
+    DslamStats stats_{};
+};
+
+} // namespace spldsl::dslam

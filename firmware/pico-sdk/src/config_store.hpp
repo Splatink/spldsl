@@ -3,13 +3,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "net_types.hpp"
 #include "spldsl/config.hpp"
 
 namespace spldsl {
 
 struct PersistedConfig {
     static constexpr uint32_t kMagic = 0x53504C43u; // "SPLC"
-    static constexpr uint16_t kVersion = 6;
+    static constexpr uint16_t kVersion = 7;
     static constexpr size_t kHostnameBytes = 25;
 
     uint32_t magic = kMagic;
@@ -26,6 +27,25 @@ struct PersistedConfig {
     uint32_t tone_mask = kDefaultToneMask;
     uint32_t tdd_slot_us = 120000;
     uint32_t stats_interval_us = 250000;
+
+    // Master Wi-Fi uplink configuration (interface Wlan0)
+    uint8_t wifi_admin_up = 0;
+    char wifi_ssid[kMaxWifiSsidLen + 1] = {};
+    char wifi_psk[kMaxWifiPskLen + 1] = {};
+
+    // Master DSLAM ATM PVC + PPPoE BRAS configuration (interface DSL0 + global username)
+    uint8_t dslam_vpi = 8;
+    uint16_t dslam_vci = 35;
+    uint8_t dslam_encap = static_cast<uint8_t>(dslam::AtmEncap::Auto);
+    uint32_t dslam_local_ip = dslam::kDefaultLocalIp;
+    uint32_t dslam_peer_ip = dslam::kDefaultPeerIp;
+    dslam::PppAccount ppp_accounts[dslam::kMaxPppAccounts] = {
+        {"otenet@otenet.gr", "otenet"},
+        {},
+        {},
+        {},
+    };
+
     uint32_t crc32 = 0;
 
     static uint32_t compute_crc32(const uint8_t* data, size_t len) {
@@ -44,6 +64,12 @@ struct PersistedConfig {
         version = kVersion;
         reserved = 0;
         hostname[kHostnameBytes - 1] = '\0';
+        wifi_ssid[kMaxWifiSsidLen] = '\0';
+        wifi_psk[kMaxWifiPskLen] = '\0';
+        for (size_t i = 0; i < dslam::kMaxPppAccounts; ++i) {
+            ppp_accounts[i].username[dslam::kMaxPppUserLen] = '\0';
+            ppp_accounts[i].password[dslam::kMaxPppPassLen] = '\0';
+        }
         crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
     }
 
@@ -58,6 +84,9 @@ struct PersistedConfig {
         if (operating_mode > static_cast<uint8_t>(OperatingMode::Auto)) return false;
         if (tdd_slot_us < 50000 || tdd_slot_us > 500000) return false;
         if (stats_interval_us < 100000 || stats_interval_us > 2000000) return false;
+        if (dslam_vci < 32) return false;
+        if (dslam_encap > static_cast<uint8_t>(dslam::AtmEncap::VcMux)) return false;
+        if (dslam_local_ip == 0 || dslam_peer_ip == 0 || dslam_local_ip == dslam_peer_ip) return false;
         uint32_t expected = compute_crc32(reinterpret_cast<const uint8_t*>(this), offsetof(PersistedConfig, crc32));
         return crc32 == expected;
     }
@@ -77,7 +106,37 @@ struct PersistedConfig {
         return cfg;
     }
 
-    static PersistedConfig from_state(const char* host, const ModemConfig& cfg) {
+    WifiConfig to_wifi_config() const {
+        WifiConfig out{};
+        out.admin_up = (wifi_admin_up != 0);
+        std::strncpy(out.ssid, wifi_ssid, kMaxWifiSsidLen);
+        out.ssid[kMaxWifiSsidLen] = '\0';
+        std::strncpy(out.psk, wifi_psk, kMaxWifiPskLen);
+        out.psk[kMaxWifiPskLen] = '\0';
+        return out;
+    }
+
+    dslam::DslamConfig to_dslam_config() const {
+        dslam::DslamConfig out{};
+        out.enabled = true;
+        out.vpi = dslam_vpi;
+        out.vci = dslam_vci;
+        out.encap = static_cast<dslam::AtmEncap>(dslam_encap);
+        out.local_ip = dslam_local_ip;
+        out.peer_ip = dslam_peer_ip;
+        for (size_t i = 0; i < dslam::kMaxPppAccounts; ++i) {
+            std::strncpy(out.accounts[i].username, ppp_accounts[i].username, dslam::kMaxPppUserLen);
+            out.accounts[i].username[dslam::kMaxPppUserLen] = '\0';
+            std::strncpy(out.accounts[i].password, ppp_accounts[i].password, dslam::kMaxPppPassLen);
+            out.accounts[i].password[dslam::kMaxPppPassLen] = '\0';
+        }
+        return out;
+    }
+
+    static PersistedConfig from_state(const char* host,
+                                      const ModemConfig& cfg,
+                                      const WifiConfig& wifi = WifiConfig{},
+                                      const dslam::DslamConfig& dslam = dslam::DslamConfig{}) {
         PersistedConfig out{};
         if (host) {
             std::strncpy(out.hostname, host, kHostnameBytes - 1);
@@ -93,6 +152,25 @@ struct PersistedConfig {
         out.tone_mask = cfg.tone_mask & kDefaultToneMask;
         out.tdd_slot_us = cfg.tdd_slot_us;
         out.stats_interval_us = cfg.stats_interval_us;
+
+        out.wifi_admin_up = wifi.admin_up ? 1 : 0;
+        std::strncpy(out.wifi_ssid, wifi.ssid, kMaxWifiSsidLen);
+        out.wifi_ssid[kMaxWifiSsidLen] = '\0';
+        std::strncpy(out.wifi_psk, wifi.psk, kMaxWifiPskLen);
+        out.wifi_psk[kMaxWifiPskLen] = '\0';
+
+        out.dslam_vpi = dslam.vpi;
+        out.dslam_vci = dslam.vci;
+        out.dslam_encap = static_cast<uint8_t>(dslam.encap);
+        out.dslam_local_ip = dslam.local_ip;
+        out.dslam_peer_ip = dslam.peer_ip;
+        for (size_t i = 0; i < dslam::kMaxPppAccounts; ++i) {
+            std::strncpy(out.ppp_accounts[i].username, dslam.accounts[i].username, dslam::kMaxPppUserLen);
+            out.ppp_accounts[i].username[dslam::kMaxPppUserLen] = '\0';
+            std::strncpy(out.ppp_accounts[i].password, dslam.accounts[i].password, dslam::kMaxPppPassLen);
+            out.ppp_accounts[i].password[dslam::kMaxPppPassLen] = '\0';
+        }
+
         out.finalize_crc();
         return out;
     }

@@ -1,0 +1,80 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include "spldsl/dslam_net.hpp"
+
+namespace spldsl {
+
+static constexpr size_t kMaxWifiSsidLen = 32;
+static constexpr size_t kMaxWifiPskLen = 64;
+
+struct WifiConfig {
+    bool admin_up = false;
+    char ssid[kMaxWifiSsidLen + 1] = {};
+    char psk[kMaxWifiPskLen + 1] = {};
+};
+
+enum class WifiLinkState : uint8_t {
+    Disabled = 0,
+    Idle = 1,
+    Connecting = 2,
+    Associated = 3,
+    Up = 4,
+    AuthFail = 5,
+    NoAp = 6,
+    ConnectFail = 7,
+};
+
+inline const char* wifi_link_state_name(WifiLinkState st) {
+    switch (st) {
+        case WifiLinkState::Disabled:    return "administratively down";
+        case WifiLinkState::Idle:        return "down (not configured)";
+        case WifiLinkState::Connecting:  return "connecting";
+        case WifiLinkState::Associated:  return "associated (DHCP)";
+        case WifiLinkState::Up:          return "up";
+        case WifiLinkState::AuthFail:    return "down (auth failed)";
+        case WifiLinkState::NoAp:        return "down (SSID not found)";
+        case WifiLinkState::ConnectFail: return "down (connect failed)";
+    }
+    return "unknown";
+}
+
+struct WifiStatus {
+    WifiLinkState state = WifiLinkState::Disabled;
+    bool admin_up = false;
+    int32_t rssi_dbm = 0;
+    uint8_t mac[6] = {};
+    uint32_t ip = 0;      // host byte order
+    uint32_t netmask = 0; // host byte order
+    uint32_t gateway = 0; // host byte order
+    uint32_t dns1 = 0;    // host byte order
+    uint32_t dns2 = 0;    // host byte order
+    uint32_t connect_attempts = 0;
+    uint32_t rx_ip_pkts = 0;
+    uint32_t tx_ip_pkts = 0;
+    uint32_t tx_drops = 0;
+};
+
+struct CoreAtmBridgeCounters {
+    uint32_t rx_fwd = 0;
+    uint32_t rx_ring_drops = 0;
+    uint32_t tx_sent = 0;
+    uint32_t tx_ring_drops = 0;
+};
+
+// Callback interface exposed to SerialConsole for Master DSLAM networking (Wi-Fi + PPPoE + NAT + ICMP ping).
+// Implemented by WifiUplink + DslamNet on Master hardware, and mockable in native tests.
+struct NetOps {
+    bool (*apply_wifi_config)(const WifiConfig& cfg, void* user) = nullptr;
+    bool (*apply_dslam_config)(const dslam::DslamConfig& cfg, void* user) = nullptr;
+    bool (*get_wifi_status)(WifiStatus& out, void* user) = nullptr;
+    bool (*get_dslam_stats)(dslam::DslamStats& out, CoreAtmBridgeCounters& bridge, uint64_t now_us, void* user) = nullptr;
+    size_t (*get_napt_entries)(dslam::NaptEntry* out, size_t max_entries, uint64_t now_us, void* user) = nullptr;
+    void (*clear_pppoe_session)(uint64_t now_us, void* user) = nullptr;
+    void (*clear_net_counters)(void* user) = nullptr;
+    bool (*send_icmp_echo)(uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void* user) = nullptr;
+    void* user = nullptr;
+};
+
+} // namespace spldsl

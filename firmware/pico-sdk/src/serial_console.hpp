@@ -4,8 +4,10 @@
 #include <cstdint>
 #include "config_store.hpp"
 #include "modem_audio.hpp"
+#include "net_types.hpp"
 #include "spldsl/ble_protocol.hpp"
 #include "spldsl/config.hpp"
+#include "spldsl/dslam_net.hpp"
 #include "spldsl/g992_2_modem.hpp"
 
 namespace spldsl {
@@ -79,7 +81,12 @@ public:
         User,     // hostname>
         Exec,     // hostname#
         Config,   // hostname(config)#
-        ConfigIf, // hostname(config-if)#  (dsl 0)
+        ConfigIf, // hostname(config-if)#  (dsl 0 or wlan 0)
+    };
+
+    enum class ConfigIfTarget : uint8_t {
+        Dsl0 = 0,
+        Wlan0 = 1,
     };
 
     enum class MonitorView : uint8_t {
@@ -116,6 +123,15 @@ public:
     // Attach optional non-volatile storage backend (e.g. Pico flash sector).
     void set_config_store(ConfigStoreOps ops) { store_ops_ = ops; }
 
+    // Attach optional Master DSLAM / Wi-Fi networking backend (Core 0).
+    void set_net_ops(NetOps ops) { net_ops_ = ops; }
+
+    // Feed an incoming ICMP Echo Reply from Wi-Fi WAN or PPPoE peer for CLI `ping <ip>`.
+    void on_icmp_reply(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t ttl, uint64_t now_us);
+
+    // Feed an asynchronous networking log message (e.g. %WLAN-5-UP, %PPPOE-5-SESSION_UP).
+    void on_net_log(const char* msg, uint64_t now_us);
+
     // Attach optional hardware reboot callback (e.g. Pico watchdog_reboot).
     void set_reboot_handler(RebootFn fn, void* user = nullptr) {
         reboot_fn_ = fn;
@@ -142,9 +158,13 @@ public:
     CliMode cli_mode() const { return cli_mode_; }
     MonitorView monitor_view() const { return monitor_view_; }
     bool ping_running() const { return ping_active_; }
+    bool ip_ping_running() const { return ip_ping_active_; }
     bool dial_running() const { return dial_active_; }
     bool retrain_test_running() const { return retrain_test_active_; }
     const ModemConfig& dsl_config() const { return dsl_cfg_; }
+    const WifiConfig& wifi_config() const { return wifi_cfg_; }
+    const dslam::DslamConfig& dslam_config() const { return dslam_cfg_; }
+    ConfigIfTarget config_if() const { return config_if_; }
     const char* hostname() const { return hostname_; }
     bool speedtest_running() const { return st_running_; }
     size_t event_count() const { return log_count_; }
@@ -217,8 +237,14 @@ private:
     void cli_execute_line(const char* line, uint64_t now_us, size_t indent);
     void cli_execute_exec(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_config(const char* const* toks, size_t ntoks, uint64_t now_us, CliMode mode);
-    void cli_print_interfaces(const ModemConfig& cfg, bool brief);
-    void cli_print_config_block(const char* host, const ModemConfig& cfg, bool brief);
+    void cli_print_interfaces(const ModemConfig& cfg, const dslam::DslamConfig& dslam, bool brief);
+    void cli_print_wlan_interface(const WifiConfig& wifi, bool brief);
+    void cli_print_config_block(const char* host, const ModemConfig& cfg,
+                                const WifiConfig& wifi, const dslam::DslamConfig& dslam, bool brief);
+    void cli_print_wlan_status(bool brief, bool counters);
+    void cli_start_ip_ping(uint32_t dst_ip, uint8_t count, uint64_t now_us);
+    void cli_send_next_ip_ping(uint64_t now_us);
+    void cli_finish_ip_ping(uint64_t now_us, bool aborted);
     void cli_execute_dial(uint64_t now_us);
     void cli_execute_show(const char* const* toks, size_t ntoks, uint64_t now_us);
     void cli_execute_test(const char* const* toks, size_t ntoks, uint64_t now_us);
@@ -254,12 +280,16 @@ private:
     TxPacketFn tx_fn_ = nullptr;
     void* user_ = nullptr;
     ConfigStoreOps store_ops_ = {};
+    NetOps net_ops_ = {};
     RebootFn reboot_fn_ = nullptr;
     void* reboot_user_ = nullptr;
     char default_node_name_[kMaxHostname + 1] = {};
     char hostname_[kMaxHostname + 1] = {};
     NodeRole default_role_ = NodeRole::Master;
     ModemConfig dsl_cfg_ = {};
+    WifiConfig wifi_cfg_ = {};
+    dslam::DslamConfig dslam_cfg_ = {};
+    ConfigIfTarget config_if_ = ConfigIfTarget::Dsl0;
 
     // Session & timing
     bool session_active_ = false;
@@ -351,6 +381,21 @@ private:
     uint32_t ping_rtt_min_ms_ = 0;
     uint32_t ping_rtt_max_ms_ = 0;
     uint32_t ping_rtt_sum_ms_ = 0;
+
+    // Active blocking Cisco-style ICMP `ping <ipv4>` state (Master only).
+    bool ip_ping_active_ = false;
+    bool ip_ping_waiting_ = false;
+    uint32_t ip_ping_dst_ = 0;
+    uint8_t ip_ping_total_ = 0;
+    uint8_t ip_ping_sent_ = 0;
+    uint8_t ip_ping_ok_ = 0;
+    uint16_t ip_ping_id_ = 0x5350;
+    uint16_t ip_ping_seq_ = 0;
+    uint64_t ip_ping_sent_us_ = 0;
+    uint64_t ip_ping_next_send_us_ = 0;
+    uint32_t ip_ping_rtt_min_ms_ = 0;
+    uint32_t ip_ping_rtt_max_ms_ = 0;
+    uint32_t ip_ping_rtt_sum_ms_ = 0;
 
     // Active blocking Cisco-style `dial` state (Slave -> Master OTE ring)
     bool dial_active_ = false;

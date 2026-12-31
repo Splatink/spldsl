@@ -10,6 +10,7 @@
 #include "pico/bootrom.h"
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
+#include "pico/unique_id.h"
 #ifdef CYW43_WL_GPIO_SMPS_PIN
 #include "pico/cyw43_arch.h"
 #endif
@@ -19,9 +20,13 @@
 #include "pico_line_hal.hpp"
 #include "serial_console.hpp"
 #include "spldsl/ble_protocol.hpp"
+#include "spldsl/dslam_net.hpp"
 #include "spldsl/g992_2_modem.hpp"
 #include "spldsl/modem.hpp"
 #include "spldsl/status_led.hpp"
+#if SPLDSL_IS_MASTER
+#include "wifi_uplink.hpp"
+#endif
 
 namespace {
 
@@ -167,6 +172,147 @@ volatile uint32_t g_current_clk_khz = spldsl::pico::kG992SysClockKhz;
 
 spldsl::ModemConfig g_boot_modem_cfg = {};
 
+#if SPLDSL_IS_MASTER
+// Lock-free SPSC 53-byte ATM cell rings between Core 1 (G.992.2 PHY) and Core 0 (DSLAM stack).
+template <size_t Depth>
+class SpscAtmCellRing {
+public:
+    bool SPLDSL_RAM_FUNC(push)(const uint8_t cell[spldsl::g992::kAtmCellBytes]) {
+        const size_t head = head_;
+        const size_t next = (head + 1u) & (Depth - 1u);
+        if (next == tail_) return false;
+        std::memcpy(cells_[head], cell, spldsl::g992::kAtmCellBytes);
+        __dmb();
+        head_ = next;
+        return true;
+    }
+
+    bool SPLDSL_RAM_FUNC(pop)(uint8_t out[spldsl::g992::kAtmCellBytes]) {
+        const size_t tail = tail_;
+        if (tail == head_) return false;
+        __dmb();
+        std::memcpy(out, cells_[tail], spldsl::g992::kAtmCellBytes);
+        __dmb();
+        tail_ = (tail + 1u) & (Depth - 1u);
+        return true;
+    }
+
+private:
+    static_assert((Depth & (Depth - 1u)) == 0, "Depth must be power of 2");
+    uint8_t cells_[Depth][spldsl::g992::kAtmCellBytes] = {};
+    volatile size_t head_ = 0;
+    volatile size_t tail_ = 0;
+};
+
+SpscAtmCellRing<64> g_c1_to_c0_atm_rx;
+SpscAtmCellRing<64> g_c0_to_c1_atm_tx;
+volatile uint32_t g_atm_rx_fwd = 0;
+volatile uint32_t g_atm_rx_ring_drops = 0;
+volatile uint32_t g_atm_tx_sent = 0;
+volatile uint32_t g_atm_tx_ring_drops = 0;
+
+void SPLDSL_RAM_FUNC(core1_atm_rx_cb)(const uint8_t cell[spldsl::g992::kAtmCellBytes], void* /*user*/) {
+    if (g_c1_to_c0_atm_rx.push(cell)) {
+        g_atm_rx_fwd = g_atm_rx_fwd + 1u;
+    } else {
+        g_atm_rx_ring_drops = g_atm_rx_ring_drops + 1u;
+    }
+}
+
+bool SPLDSL_RAM_FUNC(core1_atm_tx_cb)(uint8_t out_cell[spldsl::g992::kAtmCellBytes], void* /*user*/) {
+    if (g_c0_to_c1_atm_tx.pop(out_cell)) {
+        g_atm_tx_sent = g_atm_tx_sent + 1u;
+        return true;
+    }
+    return false;
+}
+
+spldsl::dslam::DslamNet g_dslam_net;
+spldsl::pico::WifiUplink g_wifi_uplink;
+spldsl::SerialConsole* g_console_ptr = nullptr;
+uint32_t g_base_rx_fwd = 0;
+uint32_t g_base_rx_drops = 0;
+uint32_t g_base_tx_sent = 0;
+uint32_t g_base_tx_drops = 0;
+
+bool c0_dslam_atm_tx_cb(const uint8_t cell[spldsl::g992::kAtmCellBytes], void* /*user*/) {
+    if (g_c0_to_c1_atm_tx.push(cell)) return true;
+    g_atm_tx_ring_drops = g_atm_tx_ring_drops + 1u;
+    return false;
+}
+
+bool c0_dslam_wan_tx_cb(const uint8_t* pkt, size_t len, uint32_t next_hop_ip, void* /*user*/) {
+    return g_wifi_uplink.tx_ipv4(pkt, len, next_hop_ip);
+}
+
+void c0_net_log_cb(const char* msg, void* /*user*/) {
+    if (g_console_ptr) {
+        g_console_ptr->on_net_log(msg, g_clock_hal.now_us());
+    }
+}
+
+void c0_icmp_reply_cb(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t ttl, uint64_t now_us, void* /*user*/) {
+    if (g_console_ptr) {
+        g_console_ptr->on_icmp_reply(src_ip, id, seq, ttl, now_us);
+    }
+}
+
+spldsl::NetOps make_master_net_ops() {
+    spldsl::NetOps ops{};
+    ops.apply_wifi_config = [](const spldsl::WifiConfig& cfg, void*) -> bool {
+        g_wifi_uplink.apply_config(cfg, g_clock_hal.now_us());
+        return true;
+    };
+    ops.apply_dslam_config = [](const spldsl::dslam::DslamConfig& cfg, void*) -> bool {
+        spldsl::dslam::DslamConfig merged = cfg;
+        // Preserve unique hardware-derived AC MAC and hostname.
+        const auto cur = g_dslam_net.config();
+        std::memcpy(merged.ac_mac, cur.ac_mac, 6);
+        std::memcpy(merged.ac_name, cur.ac_name, sizeof(merged.ac_name));
+        g_dslam_net.set_config(merged);
+        return true;
+    };
+    ops.get_wifi_status = [](spldsl::WifiStatus& out, void*) -> bool {
+        out = g_wifi_uplink.status();
+        return true;
+    };
+    ops.get_dslam_stats = [](spldsl::dslam::DslamStats& out, spldsl::CoreAtmBridgeCounters& br,
+                             uint64_t now_us, void*) -> bool {
+        out = g_dslam_net.stats(now_us);
+        br.rx_fwd = g_atm_rx_fwd - g_base_rx_fwd;
+        br.rx_ring_drops = g_atm_rx_ring_drops - g_base_rx_drops;
+        br.tx_sent = g_atm_tx_sent - g_base_tx_sent;
+        br.tx_ring_drops = g_atm_tx_ring_drops - g_base_tx_drops;
+        return true;
+    };
+    ops.get_napt_entries = [](spldsl::dslam::NaptEntry* out, size_t max_entries,
+                              uint64_t now_us, void*) -> size_t {
+        (void)now_us;
+        const auto* tbl = g_dslam_net.napt_table();
+        size_t n = 0;
+        for (size_t i = 0; i < spldsl::dslam::DslamNet::napt_capacity() && n < max_entries; ++i) {
+            if (tbl[i].used) out[n++] = tbl[i];
+        }
+        return n;
+    };
+    ops.clear_pppoe_session = [](uint64_t now_us, void*) {
+        g_dslam_net.clear_pppoe_session(now_us);
+    };
+    ops.clear_net_counters = [](void*) {
+        g_dslam_net.clear_counters();
+        g_wifi_uplink.clear_counters();
+        g_base_rx_fwd = g_atm_rx_fwd;
+        g_base_rx_drops = g_atm_rx_ring_drops;
+        g_base_tx_sent = g_atm_tx_sent;
+        g_base_tx_drops = g_atm_tx_ring_drops;
+    };
+    ops.send_icmp_echo = [](uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void*) -> bool {
+        return g_wifi_uplink.send_icmp_echo(dst_ip, id, seq, now_us);
+    };
+    return ops;
+}
+#endif
+
 void core1_host_rx_cb(const uint8_t* data, size_t len, void* /*user*/) {
     g_c1_to_c0_rx.push(data, len);
 }
@@ -222,6 +368,9 @@ struct GliteRuntime {
         gcfg.rs_parity_bytes = 4;
         gcfg.echo_cancel_enabled = true;
         modem.init(gcfg, core1_host_rx_cb, nullptr);
+#if SPLDSL_IS_MASTER
+        modem.set_raw_atm_callbacks(core1_atm_rx_cb, core1_atm_tx_cb, nullptr);
+#endif
         modem.set_profile_clock(time_us_64);
         next_tx_len = gcfg.is_atu_c ? spldsl::g994::kDsBlock : spldsl::g994::kUsBlock;
     }
@@ -717,10 +866,17 @@ int main() {
     set_sys_clock_khz(init_khz, true);
     g_current_clk_khz = init_khz;
 
+#if SPLDSL_IS_MASTER
+    // Initialize CYW43 + lwIP STA uplink BEFORE launching Core 1 so PIO0/DMA are claimed
+    // before Core 1 claims PIO1/DMA for the DSL front end.
+    const char* boot_host = (has_saved_cfg && saved_cfg.hostname[0]) ? saved_cfg.hostname : SPLDSL_NODE_NAME;
+    g_wifi_uplink.init(&g_dslam_net, boot_host, c0_icmp_reply_cb, c0_net_log_cb, nullptr);
+#else
 #ifdef CYW43_WL_GPIO_SMPS_PIN
     if (cyw43_arch_init() == 0) {
         cyw43_arch_gpio_put(CYW43_WL_GPIO_SMPS_PIN, 1);
     }
+#endif
 #endif
 
     tusb_init();
@@ -750,11 +906,33 @@ int main() {
     console.set_config_store(spldsl::pico::make_flash_config_ops());
     console.set_reboot_handler(hardware_reboot_cb, nullptr);
 #if SPLDSL_IS_MASTER
+    g_console_ptr = &console;
     console.set_audio_output(buzzer_tone_cb, nullptr);
+    console.set_net_ops(make_master_net_ops());
 #endif
     if (has_saved_cfg) {
         console.apply_persisted_config(saved_cfg);
     }
+
+#if SPLDSL_IS_MASTER
+    {
+        spldsl::dslam::DslamConfig dcfg = console.dslam_config();
+        pico_unique_board_id_t uid{};
+        pico_get_unique_board_id(&uid);
+        dcfg.ac_mac[0] = 0x02;
+        dcfg.ac_mac[1] = 0x53;
+        dcfg.ac_mac[2] = 0x50;
+        dcfg.ac_mac[3] = uid.id[5];
+        dcfg.ac_mac[4] = uid.id[6];
+        dcfg.ac_mac[5] = uid.id[7];
+        std::snprintf(dcfg.ac_name, sizeof(dcfg.ac_name), "%s", console.hostname());
+        g_dslam_net.init(dcfg, c0_dslam_atm_tx_cb, c0_dslam_wan_tx_cb, c0_net_log_cb, nullptr);
+        g_dslam_net.set_local_icmp_reply_cb(c0_icmp_reply_cb, nullptr);
+        g_wifi_uplink.apply_config(console.wifi_config(), g_clock_hal.now_us());
+    }
+    uint64_t last_dslam_tick_us = 0;
+    uint8_t atm_cell_buf[spldsl::g992::kAtmCellBytes];
+#endif
 
     static uint8_t pkt_buf[256];
     static TelemetryBundle latest_telemetry;
@@ -785,6 +963,21 @@ int main() {
         bool did_work = false;
         uint64_t now = g_clock_hal.now_us();
 
+#if SPLDSL_IS_MASTER
+        // 0. Poll Wi-Fi STA uplink + lwIP and drain Core 1 -> Core 0 ATM RX cells into DSLAM stack.
+        g_wifi_uplink.poll(now);
+        const bool dsl_showtime = (static_cast<spldsl::LinkState>(g_live_link_state) == spldsl::LinkState::Showtime);
+        g_dslam_net.on_dsl_link_state(dsl_showtime, now);
+        for (int c = 0; c < 32 && g_c1_to_c0_atm_rx.pop(atm_cell_buf); ++c) {
+            did_work = true;
+            g_dslam_net.on_rx_atm_cell(atm_cell_buf, now);
+        }
+        if (now >= last_dslam_tick_us + 100000ULL) {
+            last_dslam_tick_us = now;
+            g_dslam_net.tick(now);
+        }
+#endif
+
         // 1. Read incoming bytes from USB CDC 0 (CLI console).
         uint8_t ch = 0;
         for (int n = 0; n < 64 && tud_cdc_n_available(0); ++n) {
@@ -812,7 +1005,11 @@ int main() {
         console.tick(now, tud_cdc_n_connected(0));
 
         if (!did_work) {
+#if SPLDSL_IS_MASTER
+            sleep_us(50);
+#else
             sleep_us(200);
+#endif
         }
     }
     return 0;

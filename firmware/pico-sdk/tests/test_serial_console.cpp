@@ -125,8 +125,8 @@ void test_ios_workflows() {
     expect("\032en\rsh priv\r", "level is 15\r\nR#");
     expect("sh d\r", "Incomplete command");
     expect("sh int br extra\r", "            ^\r\n% Invalid input");
-    expect("sh ip int br\r", "Invalid input");
-    expect("ping 10.0.0.1\r", "Invalid input");
+    expect("sh ip int br\r", "Wlan0");
+    expect("ping 10.0.0.1\r", "ICMP ping is not available");
     expect("test dsl ping 10.0.0.1\r", "Invalid input");
     expect("test dsl ping 2 more\r", "Invalid input");
     expect("send ?\025", "LINE");
@@ -137,10 +137,11 @@ void test_ios_workflows() {
     expect("\r", "--More--");
     expect(" ", "--More--");
     expect("q", "R#");
-    expect("term len 0\rsh run | i ^interface\r", "interface DSL0\r\nR#");
+    expect("term len 0\rsh run | i ^interface\r", "interface DSL0\r\ninterface Wlan0\r\nR#");
     assert(run("sh run | ex ^interface\r").find("interface DSL0") == std::string::npos);
     expect("sh run | b ^interface DSL0\r", "\r\ninterface DSL0\r\n dsl operating-mode glite\r\n dsl target-snr-margin");
     expect("sh run int d0\r", "interface DSL0");
+    expect("sh run int w0\r", "interface Wlan0");
     expect("sh run int e0\r", "Invalid input");
     expect("sh history\r", "sh run int d0");
     expect("sh term\r", "Length: 0 lines");
@@ -286,7 +287,7 @@ void test_cisco_cli() {
     console.on_rx_byte('?', t += 1000);
     assert(h.out.find("configure") != std::string::npos);
     assert(h.out.find("show") != std::string::npos);
-    assert(h.out.find("ping") == std::string::npos);
+    assert(h.out.find("ping") != std::string::npos);
     assert(h.out.find("exit") != std::string::npos);
     assert(h.out.find("speedtest") == std::string::npos);
     assert(h.out.find("slip") == std::string::npos);
@@ -1114,6 +1115,207 @@ void test_eu_greece_audio_and_dialer() {
     std::printf("  [PASS] Master handshake audio & Slave-to-Master OTE dial ring\n");
 }
 
+void test_master_dslam_wifi_cli() {
+    struct MockNet {
+        WifiConfig wifi{};
+        dslam::DslamConfig dslam{};
+        WifiStatus ws{};
+        dslam::DslamStats dst{};
+        CoreAtmBridgeCounters br{};
+        uint32_t cleared_sessions = 0;
+        uint32_t cleared_counters = 0;
+        uint32_t last_ping_dst = 0;
+        uint16_t last_ping_id = 0;
+        uint16_t last_ping_seq = 0;
+        SerialConsole* console = nullptr;
+        bool auto_reply_ping = true;
+    };
+
+    MockNet mock{};
+    mock.ws.state = WifiLinkState::Up;
+    mock.ws.admin_up = true;
+    mock.ws.rssi_dbm = -54;
+    mock.ws.ip = 0xC0A80164u;
+    mock.ws.netmask = 0xFFFFFF00u;
+    mock.ws.gateway = 0xC0A80101u;
+    mock.ws.dns1 = 0x01010101u;
+    mock.ws.dns2 = 0x08080808u;
+    mock.dst.ppp_state = dslam::PppState::Up;
+    mock.dst.session_id = 7;
+    std::snprintf(mock.dst.peer_user, sizeof(mock.dst.peer_user), "otenet@otenet.gr");
+    mock.dst.seen_pvcs[0] = {8, 35, 42};
+
+    Harness h;
+    SerialConsole c("DSLAM-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h);
+    mock.console = &c;
+    NetOps nops{};
+    nops.user = &mock;
+    nops.apply_wifi_config = [](const WifiConfig& cfg, void* u) {
+        static_cast<MockNet*>(u)->wifi = cfg;
+        return true;
+    };
+    nops.apply_dslam_config = [](const dslam::DslamConfig& cfg, void* u) {
+        static_cast<MockNet*>(u)->dslam = cfg;
+        return true;
+    };
+    nops.get_wifi_status = [](WifiStatus& out, void* u) {
+        out = static_cast<MockNet*>(u)->ws;
+        return true;
+    };
+    nops.get_dslam_stats = [](dslam::DslamStats& out, CoreAtmBridgeCounters& br, uint64_t, void* u) {
+        auto* m = static_cast<MockNet*>(u);
+        out = m->dst;
+        br = m->br;
+        return true;
+    };
+    nops.get_napt_entries = [](dslam::NaptEntry* out, size_t max_e, uint64_t, void*) -> size_t {
+        if (max_e < 1) return 0;
+        out[0] = {};
+        out[0].used = true;
+        out[0].proto = 6;
+        out[0].inner_ip = dslam::kDefaultPeerIp;
+        out[0].inner_port = 51000;
+        out[0].mapped_port = 49152;
+        out[0].remote_ip = 0x01010101u;
+        out[0].remote_port = 443;
+        out[0].pkts_out = 10;
+        out[0].pkts_in = 12;
+        return 1;
+    };
+    nops.clear_pppoe_session = [](uint64_t, void* u) { ++static_cast<MockNet*>(u)->cleared_sessions; };
+    nops.clear_net_counters = [](void* u) { ++static_cast<MockNet*>(u)->cleared_counters; };
+    nops.send_icmp_echo = [](uint32_t dst_ip, uint16_t id, uint16_t seq, uint64_t now_us, void* u) -> bool {
+        auto* m = static_cast<MockNet*>(u);
+        m->last_ping_dst = dst_ip;
+        m->last_ping_id = id;
+        m->last_ping_seq = seq;
+        if (m->auto_reply_ping && m->console) {
+            m->console->on_icmp_reply(dst_ip, id, seq, 57, now_us + 4000ULL);
+        }
+        return true;
+    };
+    c.set_net_ops(nops);
+
+    uint64_t t = 1000000ULL;
+    c.on_stats_update(make_showtime_stats(), PhyCounters{}, t);
+    auto run = [&](const char* input) {
+        h.clear_out();
+        feed_str(c, input, t);
+        return h.out;
+    };
+
+    // Open session & enter privileged EXEC
+    run("\renable\rterminal length 0\r");
+
+    // Verify default PPPoE credentials (otenet@otenet.gr / otenet)
+    assert(std::strcmp(c.dslam_config().accounts[0].username, "otenet@otenet.gr") == 0);
+    assert(std::strcmp(c.dslam_config().accounts[0].password, "otenet") == 0);
+
+    // Configure Wlan0 (SSID with spaces, WPA2-PSK, no shutdown) + invalid PSK rejection
+    assert(run("conf t\rinterface wlan 1\r").find("Invalid input") != std::string::npos);
+    assert(run("interface wlan1\r").find("Invalid input") != std::string::npos);
+    assert(run("interface wlan 0\r").find("DSLAM-A(config-if)#") != std::string::npos);
+    assert(run("wpa-psk short\r").find("Invalid input") != std::string::npos); // < 8 chars
+    assert(run("ssid My Home WiFi\r").find("Invalid") == std::string::npos);
+    assert(run("wpa-psk supersecret123\r").find("Invalid") == std::string::npos);
+    assert(run("no shutdown\r").find("Invalid") == std::string::npos);
+    assert(std::strcmp(c.wifi_config().ssid, "My Home WiFi") == 0);
+    assert(std::strcmp(c.wifi_config().psk, "supersecret123") == 0);
+    assert(c.wifi_config().admin_up);
+    assert(c.dsl_config().admin_up); // Wlan0 command didn't touch DSL0
+
+    // Direct interface switch from Wlan0 -> DSL0 and configure PVC / encap / PPPoE pool
+    assert(run("interface dsl 0\r").find("DSLAM-A(config-if)#") != std::string::npos);
+    assert(run("pvc 256/35\r").find("Invalid input") != std::string::npos);
+    assert(run("pvc 8/31\r").find("Invalid input") != std::string::npos);
+    assert(run("pvc 0/38\r").find("Invalid") == std::string::npos);
+    assert(run("encapsulation vc-mux\r").find("Invalid") == std::string::npos);
+    assert(run("pppoe local-ip 10.77.0.1\r").find("Invalid") == std::string::npos);
+    assert(run("pppoe peer-ip 10.77.0.1\r").find("must be different") != std::string::npos);
+    assert(run("pppoe peer-ip 10.77.0.2\r").find("Invalid") == std::string::npos);
+    assert(c.dslam_config().vpi == 0 && c.dslam_config().vci == 38);
+    assert(c.dslam_config().encap == dslam::AtmEncap::VcMux);
+
+    // Global `username` from (config-if)
+    assert(run("username labuser password labpass\r").find("DSLAM-A(config)#") != std::string::npos);
+    assert(run("no username otenet@otenet.gr\r").find("Invalid") == std::string::npos);
+    assert(run("end\r").find("DSLAM-A#") != std::string::npos);
+
+    // Verify show commands
+    assert(run("show interfaces wlan 0\r").find("192.168.1.100") != std::string::npos);
+    assert(run("show ip interface brief\r").find("192.168.1.100") != std::string::npos);
+    assert(run("show atm pvc\r").find("8/35(42)") != std::string::npos);
+    assert(run("show pppoe session\r").find("otenet@otenet.gr") != std::string::npos);
+    assert(run("show ip nat translations\r").find("100.64.0.2:51000") != std::string::npos);
+    assert(run("clear pppoe session\r").find("cleared") != std::string::npos);
+    assert(mock.cleared_sessions == 1);
+
+    // Verify ICMP ping (2 probes, mocked instant replies)
+    const auto pout = run("ping 1.1.1.1 repeat 2\r");
+    assert(pout.find("Sending 2, 60-byte ICMP Echos to 1.1.1.1") != std::string::npos);
+    assert(pout.find("!") != std::string::npos);
+    t += 300000ULL;
+    c.tick(t, true);
+    assert(h.out.find("Success rate is 100 percent (2/2)") != std::string::npos);
+
+    // Full running-config replay test with both interfaces + non-default settings + accounts!
+    const auto rc_out = run("show running-config\r");
+    const auto body = rc_out.substr(rc_out.find("!\r\n"));
+    const auto config = body.substr(0, body.find("end\r\n") + 5);
+    assert(config.find("no username otenet@otenet.gr") != std::string::npos);
+    assert(config.find("username labuser password labpass") != std::string::npos);
+    assert(config.find("pvc 0/38") != std::string::npos);
+    assert(config.find("ssid My Home WiFi") != std::string::npos);
+
+    // Reset a fresh console and replay the exported running-config body!
+    Harness h2;
+    SerialConsole c2("DSLAM-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h2);
+    feed_str(c2, "\renable\rterminal length 0\rconf t\r", t);
+    h2.clear_out();
+    feed_str(c2, config.c_str(), t);
+    assert(h2.out.find("Invalid input") == std::string::npos);
+    assert(c2.cli_mode() == SerialConsole::CliMode::Exec);
+    assert(std::strcmp(c2.wifi_config().ssid, "My Home WiFi") == 0);
+    assert(std::strcmp(c2.wifi_config().psk, "supersecret123") == 0);
+    assert(c2.wifi_config().admin_up);
+    assert(c2.dslam_config().vpi == 0 && c2.dslam_config().vci == 38);
+    assert(c2.dslam_config().encap == dslam::AtmEncap::VcMux);
+    assert(c2.dslam_config().local_ip == 0x0A4D0001u && c2.dslam_config().peer_ip == 0x0A4D0002u);
+
+    // PersistedConfig v7 round-trip!
+    PersistedConfig pc = PersistedConfig::from_state("DSLAM-A", c2.dsl_config(), c2.wifi_config(), c2.dslam_config());
+    assert(pc.is_valid());
+    SerialConsole c3("DSLAM-A", NodeRole::Master, Harness::on_out, Harness::on_tx, &h2);
+    c3.apply_persisted_config(pc);
+    assert(std::strcmp(c3.wifi_config().ssid, "My Home WiFi") == 0);
+    assert(c3.dslam_config().vpi == 0 && c3.dslam_config().vci == 38);
+
+    // Verify Slave cleanly rejects ALL Master-only DSLAM / Wi-Fi commands!
+    Harness hs;
+    SerialConsole slave("SPLDSL-B", NodeRole::Slave, Harness::on_out, Harness::on_tx, &hs);
+    feed_str(slave, "\renable\rterminal length 0\r", t);
+    for (auto bad : {"show ip interface brief\r", "show pppoe session\r", "show atm pvc\r",
+                     "ping 1.1.1.1\r", "clear pppoe session\r"}) {
+        hs.clear_out();
+        feed_str(slave, bad, t);
+        assert(hs.out.find("Invalid input") != std::string::npos);
+    }
+    feed_str(slave, "conf t\r", t);
+    for (auto bad : {"interface wlan 0\r", "username foo password bar\r"}) {
+        hs.clear_out();
+        feed_str(slave, bad, t);
+        assert(hs.out.find("Invalid input") != std::string::npos);
+    }
+    feed_str(slave, "interface dsl 0\r", t);
+    for (auto bad : {"pvc 8/35\r", "encapsulation llc-snap\r", "pppoe local-ip 10.0.0.1\r"}) {
+        hs.clear_out();
+        feed_str(slave, bad, t);
+        assert(hs.out.find("Invalid input") != std::string::npos);
+    }
+
+    std::printf("  [PASS] Master DSLAM/Wi-Fi CLI, ICMP ping, config replay & Slave honesty\n");
+}
+
 } // namespace
 
 int main() {
@@ -1124,6 +1326,7 @@ int main() {
     test_cli_diagnostics_and_monitor();
     test_slave_profile_honesty_and_flash_persistence();
     test_eu_greece_audio_and_dialer();
+    test_master_dslam_wifi_cli();
     std::printf("ALL test_serial_console PASSED!\n");
     return 0;
 }

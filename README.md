@@ -33,7 +33,21 @@ The CLI follows Cisco IOS / IOS XE conventions and only accepts settings that ap
 - `dsl target-snr-margin <0-12>` — target margin used by per-tone bit loading. In G.lite mode this applies per board and triggers an automatic retrain (`%DSL-5-PROFILE`); in SPLDSL TDD-DMT mode it is Master-authoritative.
 - `dsl max-modulation <qpsk|16qam|64qam>` (plus `bpsk` in `spldsl`/`css` mode) — per-tone bits cap. G.992.2 loads a minimum of 2 bits/tone, so `bpsk` is rejected in `glite` mode.
 - `dsl stats-interval <100-2000>` — telemetry publish interval; applied without a retrain.
-- SPLDSL TDD-DMT mode (`dsl operating-mode spldsl`) additionally enables `dsl sra` / `no dsl sra`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>`, and `dsl tdd-timeout <50-500>`. These commands are rejected in `glite` mode so no-op settings are never accepted. Legacy `dsl phy` and `dsl role` are rejected (board role is fixed at build time by `SPLDSL_NODE_ROLE`). `show running-config` emits only valid replayable commands for the active operating mode, and flash persistence (`PersistedConfig` v6) preserves `operating_mode`.
+- SPLDSL TDD-DMT mode (`dsl operating-mode spldsl`) additionally enables `dsl sra` / `no dsl sra`, `dsl tone <2-29|all>` / `no dsl tone <2-29>`, `dsl tone-range <first> <last>`, and `dsl tdd-timeout <50-500>`. These commands are rejected in `glite` mode so no-op settings are never accepted. Legacy `dsl phy` and `dsl role` are rejected (board role is fixed at build time by `SPLDSL_NODE_ROLE`). `show running-config` emits only valid replayable commands for the active operating mode, and flash persistence (`PersistedConfig` v7) preserves `operating_mode`, Wi-Fi uplink settings, ATM PVC / PPPoE settings, and local PPPoE subscriber accounts.
+
+## Master DSLAM Networking (Wi-Fi Uplink, ATM/AAL5, PPPoE BRAS & IPv4 NAPT)
+
+On the **Master** (`SPLDSL_NODE_ROLE=MASTER`) RP2350, Core 1 passes raw non-idle 53-byte ATM cells across lock-free 64-cell SPSC rings to Core 0, where the DSLAM upper-layer stack (`core/include/spldsl/dslam_net.hpp`, `firmware/pico-sdk/src/wifi_uplink.cpp`) provides real TCP/IP connectivity for a commercial ADSL router (such as the TP-Link TD-W8961N) using the Pico 2 W's CYW43439 Wi-Fi radio (`pico_cyw43_arch_lwip_poll`) as the WAN uplink:
+
+- **ATM / AAL5 SAR & RFC 2684**: Demuxes the configured PVC (default Greek OTE **VPI 8 / VCI 35**, configurable via `pvc <vpi>/<vci>`) with ITU-T I.363.5 AAL5 CPCS-PDU segmentation/reassembly and big-endian IEEE CRC-32 verification, auto-detecting RFC 2684 Bridged Ethernet **LLC/SNAP** and **VC-MUX** (or forced via `encapsulation <auto|llc-snap|vc-mux>`). Non-idle cells seen on other PVCs are recorded and shown in `show atm pvc`.
+- **PPPoE Access Concentrator (RFC 2516) & PPP (LCP / PAP / CHAP-MD5 / IPCP)**: Handles PADI/PADO/PADR/PADS/PADT, LCP MRU 1492 + Echo keepalives, IPv6CP `Protocol-Reject`, mandatory **PAP** (and **CHAP-MD5** fallback) authentication against local accounts (up to 4 accounts, default `otenet@otenet.gr` / `otenet`, managed via `username <name> password <password>` and `no username <name>`), and IPCP IPv4 assignment (default BRAS `100.64.0.1` / peer `100.64.0.2`, configurable via `pppoe local-ip` / `pppoe peer-ip`) forwarding the Wi-Fi DHCP DNS servers.
+- **IPv4 Forwarding & NAPT (Masquerade)**: Translates TCP, UDP, and ICMP Echo flows (64-entry table with TCP MSS clamping to `1452` bytes, local BRAS ICMP echo replies, TTL=1 ICMP Time Exceeded, and embedded ICMP error translation for `traceroute`) onto the Wi-Fi STA interface via `LWIP_HOOK_IP4_INPUT`.
+- **Master Wi-Fi & DSLAM CLI commands** (rejected on Slave):
+  - `interface wlan 0` → `ssid <1-32 chars>`, `wpa-psk <8-63 chars>` (or `no wpa-psk` for open Wi-Fi), `no shutdown` / `shutdown`, `default`
+  - `interface dsl 0` → `pvc <vpi>/<vci>`, `encapsulation <auto|llc-snap|vc-mux>`, `pppoe local-ip <A.B.C.D>`, `pppoe peer-ip <A.B.C.D>`
+  - Global config → `username <name> password <password>`, `no username <name>`
+  - EXEC / diagnostics → `show interfaces [wlan 0] [brief|counters]`, `show ip interface brief`, `show atm pvc`, `show pppoe session`, `show ip nat translations`, `ping <A.B.C.D> [repeat <1-20>]` (real ICMP over Wi-Fi WAN or to the PPPoE peer), `clear pppoe session`
+  - Save settings with `write memory` so the Master auto-connects to Wi-Fi and serves PPPoE automatically on reboot.
 
 Diagnostics adapt automatically to the active operating mode:
 

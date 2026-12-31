@@ -2059,23 +2059,29 @@ uint8_t SPLDSL_RAM_FUNC(G992Modem::sync_byte_for_df)(uint8_t df) const {
     return 0x00; // aoc stuffing
 }
 
+void SPLDSL_RAM_FUNC(G992Modem::fill_next_tx_atm_cell)() {
+    if (user_tx_tail_ != user_tx_head_) {
+        atm_make_cell(kUserVpi, kUserVci, 0, false, user_tx_q_[user_tx_tail_], tx_atm_cell_);
+        user_tx_tail_ = (user_tx_tail_ + 1) % kUserCellQueueDepth;
+        --user_tx_count_;
+    } else if (raw_atm_tx_cb_ && raw_atm_tx_cb_(tx_atm_cell_, raw_atm_user_)) {
+        last_data_activity_us_ = prof_now_us_ ? prof_now_us_() : now_us_;
+    } else if (speedtest_state_ == SpeedTestState::Running) {
+        uint8_t pay[kAtmPayloadBytes] = {};
+        pay[0] = static_cast<uint8_t>(AtmUserTag::SpeedData);
+        pay[1] = static_cast<uint8_t>(speedtest_tx_bytes_ & 0xFFu);
+        speedtest_tx_bytes_ += (kAtmPayloadBytes - 2);
+        atm_make_cell(kUserVpi, kUserVci, 0, false, pay, tx_atm_cell_);
+    } else {
+        atm_make_idle_cell(tx_atm_cell_);
+    }
+    atm_tx_scram_.scramble(tx_atm_cell_ + kAtmHeaderBytes, kAtmPayloadBytes);
+    tx_atm_pos_ = 0;
+}
+
 uint8_t SPLDSL_RAM_FUNC(G992Modem::next_bearer_byte)() {
     if (tx_atm_pos_ >= kAtmCellBytes) {
-        if (user_tx_tail_ != user_tx_head_) {
-            atm_make_cell(kUserVpi, kUserVci, 0, false, user_tx_q_[user_tx_tail_], tx_atm_cell_);
-            user_tx_tail_ = (user_tx_tail_ + 1) % kUserCellQueueDepth;
-            --user_tx_count_;
-        } else if (speedtest_state_ == SpeedTestState::Running) {
-            uint8_t pay[kAtmPayloadBytes] = {};
-            pay[0] = static_cast<uint8_t>(AtmUserTag::SpeedData);
-            pay[1] = static_cast<uint8_t>(speedtest_tx_bytes_ & 0xFFu);
-            speedtest_tx_bytes_ += (kAtmPayloadBytes - 2);
-            atm_make_cell(kUserVpi, kUserVci, 0, false, pay, tx_atm_cell_);
-        } else {
-            atm_make_idle_cell(tx_atm_cell_);
-        }
-        atm_tx_scram_.scramble(tx_atm_cell_ + kAtmHeaderBytes, kAtmPayloadBytes);
-        tx_atm_pos_ = 0;
+        fill_next_tx_atm_cell();
     }
     return bit_reverse8(tx_atm_cell_[tx_atm_pos_++]);
 }
@@ -2124,21 +2130,7 @@ void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol)(ComplexF* tones) {
         uint8_t out_i = 1;
         while (out_i < K) {
             if (tx_atm_pos_ >= kAtmCellBytes) {
-                if (user_tx_tail_ != user_tx_head_) {
-                    atm_make_cell(kUserVpi, kUserVci, 0, false, user_tx_q_[user_tx_tail_], tx_atm_cell_);
-                    user_tx_tail_ = (user_tx_tail_ + 1) % kUserCellQueueDepth;
-                    --user_tx_count_;
-                } else if (speedtest_state_ == SpeedTestState::Running) {
-                    uint8_t pay[kAtmPayloadBytes] = {};
-                    pay[0] = static_cast<uint8_t>(AtmUserTag::SpeedData);
-                    pay[1] = static_cast<uint8_t>(speedtest_tx_bytes_ & 0xFFu);
-                    speedtest_tx_bytes_ += (kAtmPayloadBytes - 2);
-                    atm_make_cell(kUserVpi, kUserVci, 0, false, pay, tx_atm_cell_);
-                } else {
-                    atm_make_idle_cell(tx_atm_cell_);
-                }
-                atm_tx_scram_.scramble(tx_atm_cell_ + kAtmHeaderBytes, kAtmPayloadBytes);
-                tx_atm_pos_ = 0;
+                fill_next_tx_atm_cell();
             }
             const size_t avail = kAtmCellBytes - tx_atm_pos_;
             const size_t take = (static_cast<size_t>(K - out_i) < avail) ? static_cast<size_t>(K - out_i) : avail;
@@ -2223,21 +2215,7 @@ void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol_ds_fast)(int16_t* out_tx_
         uint8_t out_i = 1;
         while (out_i < K) {
             if (tx_atm_pos_ >= kAtmCellBytes) {
-                if (user_tx_tail_ != user_tx_head_) {
-                    atm_make_cell(kUserVpi, kUserVci, 0, false, user_tx_q_[user_tx_tail_], tx_atm_cell_);
-                    user_tx_tail_ = (user_tx_tail_ + 1) % kUserCellQueueDepth;
-                    --user_tx_count_;
-                } else if (speedtest_state_ == SpeedTestState::Running) {
-                    uint8_t pay[kAtmPayloadBytes] = {};
-                    pay[0] = static_cast<uint8_t>(AtmUserTag::SpeedData);
-                    pay[1] = static_cast<uint8_t>(speedtest_tx_bytes_ & 0xFFu);
-                    speedtest_tx_bytes_ += (kAtmPayloadBytes - 2);
-                    atm_make_cell(kUserVpi, kUserVci, 0, false, pay, tx_atm_cell_);
-                } else {
-                    atm_make_idle_cell(tx_atm_cell_);
-                }
-                atm_tx_scram_.scramble(tx_atm_cell_ + kAtmHeaderBytes, kAtmPayloadBytes);
-                tx_atm_pos_ = 0;
+                fill_next_tx_atm_cell();
             }
             const size_t avail = kAtmCellBytes - tx_atm_pos_;
             const size_t take = (static_cast<size_t>(K - out_i) < avail) ? static_cast<size_t>(K - out_i) : avail;
@@ -4434,6 +4412,10 @@ void SPLDSL_RAM_FUNC(G992Modem::handle_rx_atm_cell)(const uint8_t cell[kAtmCellB
     uint8_t vpi = 0, pti = 0;
     uint16_t vci = 0;
     atm_parse_header(cell, vpi, vci, pti);
+    if (raw_atm_rx_cb_ && (!narrow_profile() || vpi != kUserVpi || vci != kUserVci)) {
+        raw_atm_rx_cb_(cell, raw_atm_user_);
+        return;
+    }
     if (vpi != kUserVpi || vci != kUserVci) return;
 
     const uint8_t* p = cell + kAtmHeaderBytes;

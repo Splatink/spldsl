@@ -46,6 +46,9 @@ add_executable(spldsl_pico
     src/serial_cli.cpp
     src/usb_descriptors.c
 )
+if(SPLDSL_IS_MASTER)
+    target_sources(spldsl_pico PRIVATE src/wifi_uplink.cpp)
+endif()
 
 pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio")
 
@@ -81,7 +84,11 @@ target_link_libraries(spldsl_pico
 )
 
 if(PICO_CYW43_SUPPORTED)
-    target_link_libraries(spldsl_pico pico_cyw43_arch_none)
+    if(SPLDSL_IS_MASTER)
+        target_link_libraries(spldsl_pico pico_cyw43_arch_lwip_poll)
+    else()
+        target_link_libraries(spldsl_pico pico_cyw43_arch_none)
+    endif()
 endif()
 
 spldsl_add_version(spldsl_pico)

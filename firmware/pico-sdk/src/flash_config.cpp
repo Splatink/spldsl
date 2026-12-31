@@ -9,7 +9,8 @@ namespace spldsl::pico {
 
 namespace {
 
-static_assert(sizeof(PersistedConfig) <= FLASH_PAGE_SIZE, "PersistedConfig must fit in a single 256B flash page");
+constexpr size_t kConfigFlashBytes = 2 * FLASH_PAGE_SIZE;
+static_assert(sizeof(PersistedConfig) <= kConfigFlashBytes, "PersistedConfig must fit in 2 flash pages (512B)");
 
 // Reserve the final 4 KB flash sector (4 MB - 4 KB on RP2350).
 constexpr uint32_t kConfigFlashOffset = PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE;
@@ -38,14 +39,14 @@ bool flash_config_save(const PersistedConfig& cfg) {
     PersistedConfig copy = cfg;
     copy.finalize_crc();
 
-    uint8_t page[FLASH_PAGE_SIZE];
+    uint8_t page[kConfigFlashBytes];
     std::memset(page, 0xFF, sizeof(page));
     std::memcpy(page, &copy, sizeof(PersistedConfig));
 
     multicore_lockout_start_blocking();
     uint32_t ints = save_and_disable_interrupts();
     flash_range_erase(kConfigFlashOffset, FLASH_SECTOR_SIZE);
-    flash_range_program(kConfigFlashOffset, page, FLASH_PAGE_SIZE);
+    flash_range_program(kConfigFlashOffset, page, sizeof(page));
     restore_interrupts(ints);
     multicore_lockout_end_blocking();
 

@@ -18,7 +18,7 @@ struct CmdHelp {
     const char* desc;
 };
 
-constexpr CmdHelp kUserCmds[] = {
+constexpr CmdHelp kUserCmdsSlave[] = {
     {"logout", "Exit from the EXEC"},
     {"enable", "Turn on privileged commands"},
     {"exit", "Exit from the EXEC"},
@@ -27,7 +27,17 @@ constexpr CmdHelp kUserCmds[] = {
     {"terminal", "Set terminal line parameters"},
 };
 
-constexpr CmdHelp kExecCmds[] = {
+constexpr CmdHelp kUserCmdsMaster[] = {
+    {"logout", "Exit from the EXEC"},
+    {"enable", "Turn on privileged commands"},
+    {"exit", "Exit from the EXEC"},
+    {"help", "Description of the interactive help system"},
+    {"ping", "Send ICMP echo messages to an IPv4 address"},
+    {"show", "Show running system information"},
+    {"terminal", "Set terminal line parameters"},
+};
+
+constexpr CmdHelp kExecCmdsSlave[] = {
     {"logout", "Exit from the EXEC"},
     {"disable", "Turn off privileged commands"},
     {"clear",     "Reset counters, logs, messages, or retrain dsl 0"},
@@ -41,6 +51,26 @@ constexpr CmdHelp kExecCmds[] = {
     {"reload",    "Halt and perform a cold restart"},
     {"send",      "Send an ARQ text message over dsl 0"},
     {"show",      "Show running system and DSL interface information"},
+    {"terminal",  "Set terminal line parameters"},
+    {"test",      "Run wire diagnostic tests"},
+    {"write",     "Save running-config to flash (write memory)"},
+};
+
+constexpr CmdHelp kExecCmdsMaster[] = {
+    {"logout", "Exit from the EXEC"},
+    {"disable", "Turn off privileged commands"},
+    {"clear",     "Reset counters, logs, messages, PPPoE session, or retrain dsl 0"},
+    {"configure", "Enter global configuration mode (configure terminal)"},
+    {"copy",      "Copy running-config to startup-config"},
+    {"dial",      "Ring the Master buzzer over DSL0 (Slave only)"},
+    {"erase",     "Erase saved startup-config from flash"},
+    {"exit",      "Close the current console session"},
+    {"help",      "Description of the interactive help system"},
+    {"monitor",   "Live real-time ANSI monitor (interface|tones|scope|spectrum|counters)"},
+    {"ping",      "Send ICMP echo messages to an IPv4 address"},
+    {"reload",    "Halt and perform a cold restart"},
+    {"send",      "Send an ARQ text message over dsl 0"},
+    {"show",      "Show running system, DSL, Wi-Fi, PPPoE and NAT information"},
     {"terminal",  "Set terminal line parameters"},
     {"test",      "Run wire diagnostic tests"},
     {"write",     "Save running-config to flash (write memory)"},
@@ -62,7 +92,7 @@ constexpr CmdHelp kEraseSubCmds[] = {
     {"startup-config", "Erase startup-config from flash"},
 };
 
-constexpr CmdHelp kConfigCmds[] = {
+constexpr CmdHelp kConfigCmdsSlave[] = {
     {"do",        "Run an EXEC command from configuration mode"},
     {"end",       "Exit configuration mode to EXEC"},
     {"exit",      "Exit configuration mode"},
@@ -71,11 +101,26 @@ constexpr CmdHelp kConfigCmds[] = {
     {"no",        "Negate a configuration setting (hostname)"},
 };
 
-constexpr CmdHelp kConfigNoCmds[] = {
+constexpr CmdHelp kConfigCmdsMaster[] = {
+    {"do",        "Run an EXEC command from configuration mode"},
+    {"end",       "Exit configuration mode to EXEC"},
+    {"exit",      "Exit configuration mode"},
+    {"hostname",  "Set system network name"},
+    {"interface", "Select interface to configure (DSL0 | Wlan0)"},
+    {"no",        "Negate a configuration setting (hostname | username)"},
+    {"username",  "Configure local PPPoE subscriber account"},
+};
+
+constexpr CmdHelp kConfigNoCmdsSlave[] = {
     {"hostname", "Reset system network name to default"},
 };
 
-constexpr CmdHelp kConfigIfCmds[] = {
+constexpr CmdHelp kConfigNoCmdsMaster[] = {
+    {"hostname", "Reset system network name to default"},
+    {"username", "Remove a local PPPoE subscriber account"},
+};
+
+constexpr CmdHelp kConfigIfCmdsSlave[] = {
     {"interface", "Select another interface"},
     {"hostname", "Set system network name"},
     {"default",  "Restore all dsl 0 line settings to defaults"},
@@ -87,10 +132,73 @@ constexpr CmdHelp kConfigIfCmds[] = {
     {"shutdown", "Administratively shut down interface dsl 0 (High-Z)"},
 };
 
-constexpr CmdHelp kConfigIfNoCmds[] = {
+constexpr CmdHelp kConfigIfDslCmdsMaster[] = {
+    {"interface",     "Select another interface (DSL0 | Wlan0)"},
+    {"hostname",      "Set system network name"},
+    {"username",      "Configure local PPPoE subscriber account"},
+    {"default",       "Restore all dsl 0 line and PVC settings to defaults"},
+    {"do",            "Run an EXEC command from interface configuration mode"},
+    {"dsl",           "Configure DSL line parameters (operating-mode, margin, modulation, ...)"},
+    {"encapsulation", "Set ATM RFC 2684 encapsulation (auto|llc-snap|vc-mux)"},
+    {"end",           "Exit configuration mode to EXEC"},
+    {"exit",          "Exit interface configuration mode"},
+    {"no",            "Negate a setting (shutdown, dsl, pvc, encapsulation, pppoe, ...)"},
+    {"pppoe",         "Configure PPPoE BRAS IPv4 pool (local-ip | peer-ip)"},
+    {"pvc",           "Set ATM PVC VPI/VCI for PPPoE (default 8/35)"},
+    {"shutdown",      "Administratively shut down interface dsl 0 (High-Z)"},
+};
+
+constexpr CmdHelp kConfigIfNoCmdsSlave[] = {
     {"hostname", "Restore default system network name"},
     {"dsl",      "Negate a DSL parameter (no dsl operating-mode | sra | tone)"},
     {"shutdown", "Administratively bring up interface dsl 0"},
+};
+
+constexpr CmdHelp kConfigIfDslNoCmdsMaster[] = {
+    {"hostname",      "Restore default system network name"},
+    {"username",      "Remove a local PPPoE subscriber account"},
+    {"dsl",           "Negate a DSL parameter (no dsl operating-mode | sra | tone)"},
+    {"encapsulation", "Restore default ATM encapsulation (auto)"},
+    {"pppoe",         "Restore default PPPoE local-ip and peer-ip"},
+    {"pvc",           "Restore default ATM PVC (8/35)"},
+    {"shutdown",      "Administratively bring up interface dsl 0"},
+};
+
+constexpr CmdHelp kConfigIfWlanCmds[] = {
+    {"interface", "Select another interface (DSL0 | Wlan0)"},
+    {"hostname",  "Set system network name"},
+    {"username",  "Configure local PPPoE subscriber account"},
+    {"default",   "Restore Wlan0 Wi-Fi settings to defaults"},
+    {"do",        "Run an EXEC command from interface configuration mode"},
+    {"end",       "Exit configuration mode to EXEC"},
+    {"exit",      "Exit interface configuration mode"},
+    {"no",        "Negate a Wlan0 setting (shutdown, ssid, wpa-psk)"},
+    {"shutdown",  "Administratively shut down interface Wlan0"},
+    {"ssid",      "Set Wi-Fi uplink SSID (1-32 characters)"},
+    {"wpa-psk",   "Set WPA2-PSK passphrase (8-63 characters)"},
+};
+
+constexpr CmdHelp kConfigIfWlanNoCmds[] = {
+    {"hostname", "Restore default system network name"},
+    {"username", "Remove a local PPPoE subscriber account"},
+    {"shutdown", "Administratively bring up interface Wlan0"},
+    {"ssid",     "Clear configured Wi-Fi SSID"},
+    {"wpa-psk",  "Clear WPA2-PSK passphrase (use open network)"},
+};
+
+constexpr CmdHelp kEncapSubCmds[] = {
+    {"auto",     "Auto-detect RFC 2684 LLC/SNAP or VC-MUX (default)"},
+    {"llc-snap", "RFC 2684 Bridged Ethernet LLC/SNAP"},
+    {"vc-mux",   "RFC 2684 Bridged Ethernet VC-MUX"},
+};
+
+constexpr CmdHelp kPppoeIfSubCmds[] = {
+    {"local-ip", "Set PPPoE BRAS gateway IPv4 address (default 100.64.0.1)"},
+    {"peer-ip",  "Set IPv4 address assigned to PPPoE peer (default 100.64.0.2)"},
+};
+
+constexpr CmdHelp kPasswordKw[] = {
+    {"password", "Specify PPPoE subscriber password"},
 };
 
 constexpr CmdHelp kConfigIfNoDslBasic[] = {
@@ -161,7 +269,7 @@ constexpr CmdHelp kOpModeSlave[] = {
     {"spldsl", "Lock to SPLDSL custom TDD-DMT / OFDM (250 kHz)"},
 };
 
-constexpr CmdHelp kShowSubCmds[] = {
+constexpr CmdHelp kShowSubCmdsSlave[] = {
     {"history", "Display the session command history"},
     {"terminal", "Display terminal settings"},
     {"bandwidth",      "Show Pico-to-Pico wire bandwidth test status"},
@@ -175,10 +283,55 @@ constexpr CmdHelp kShowSubCmds[] = {
     {"version",        "Show firmware and SPLDSL PHY information (brief)"},
 };
 
-constexpr CmdHelp kShowIfSubCmds[] = {
+constexpr CmdHelp kShowSubCmdsMaster[] = {
+    {"atm",            "Show ATM PVC and AAL5 SAR statistics"},
+    {"history",        "Display the session command history"},
+    {"terminal",       "Display terminal settings"},
+    {"bandwidth",      "Show Pico-to-Pico wire bandwidth test status"},
+    {"dsl",            "Show DSL physical layer (interface|tones|scope|spectrum)"},
+    {"interfaces",     "Show interface status, brief summary, or counters"},
+    {"ip",             "Show IPv4 interface summary and NAT translations"},
+    {"logging",        "Show session syslog buffer (brief|csv)"},
+    {"messages",       "Show ARQ text message history (brief)"},
+    {"pppoe",          "Show active PPPoE BRAS session and counters"},
+    {"running-config", "Show current operating configuration (brief)"},
+    {"startup-config", "Show saved flash configuration (brief)"},
+    {"privilege",      "Show current privilege level"},
+    {"version",        "Show firmware and SPLDSL PHY information (brief)"},
+};
+
+constexpr CmdHelp kShowAtmSubCmds[] = {
+    {"pvc", "Show configured ATM PVC, AAL5 counters and discovered PVCs"},
+};
+
+constexpr CmdHelp kShowPppoeSubCmds[] = {
+    {"session", "Show active PPPoE BRAS session state and counters"},
+};
+
+constexpr CmdHelp kShowIpSubCmds[] = {
+    {"interface", "Show IPv4 interface summary (brief)"},
+    {"nat",       "Show IPv4 NAPT translations"},
+};
+
+constexpr CmdHelp kShowIpIfSubCmds[] = {
+    {"brief", "Display compact IPv4 interface summary"},
+};
+
+constexpr CmdHelp kShowIpNatSubCmds[] = {
+    {"translations", "Display active IPv4 NAPT translation table"},
+};
+
+constexpr CmdHelp kShowIfSubCmdsSlave[] = {
     {"brief",    "Display compact one-line interface status summary"},
     {"counters", "Display MAC/PHY frame, CRC, FEC, stall and timing counters"},
     {"dsl",      "Display interface dsl 0 details (dsl 0 [brief|counters])"},
+};
+
+constexpr CmdHelp kShowIfSubCmdsMaster[] = {
+    {"brief",    "Display compact one-line interface status summary"},
+    {"counters", "Display MAC/PHY frame, CRC, FEC, stall and timing counters"},
+    {"dsl",      "Display interface dsl 0 details (dsl 0 [brief|counters])"},
+    {"wlan",     "Display interface wlan 0 Wi-Fi uplink details (wlan 0 [brief|counters])"},
 };
 
 constexpr CmdHelp kShowIfDslOptCmds[] = {
@@ -202,11 +355,23 @@ constexpr CmdHelp kShowLogSubCmds[] = {
     {"csv",   "Export syslog entries as CSV"},
 };
 
-constexpr CmdHelp kClearSubCmds[] = {
+constexpr CmdHelp kClearSubCmdsSlave[] = {
     {"counters", "Clear relative frame, CRC and FEC counters"},
     {"dsl",      "Reset and retrain DSL line (clear dsl)"},
     {"logging",  "Clear session syslog buffer"},
     {"messages", "Clear ARQ message history"},
+};
+
+constexpr CmdHelp kClearSubCmdsMaster[] = {
+    {"counters", "Clear relative frame, CRC, FEC and DSLAM counters"},
+    {"dsl",      "Reset and retrain DSL line (clear dsl)"},
+    {"logging",  "Clear session syslog buffer"},
+    {"messages", "Clear ARQ message history"},
+    {"pppoe",    "Terminate active PPPoE session (clear pppoe session)"},
+};
+
+constexpr CmdHelp kClearPppoeSubCmds[] = {
+    {"session", "Disconnect active PPPoE session and send PADT"},
 };
 
 constexpr CmdHelp kTestSubCmds[] = {
@@ -240,8 +405,13 @@ constexpr CmdHelp kConfigureSubCmds[] = {
     {"terminal", "Configure from the terminal"},
 };
 
-constexpr CmdHelp kInterfaceSubCmds[] = {
+constexpr CmdHelp kInterfaceSubCmdsSlave[] = {
     {"dsl", "Select interface DSL0 (copper wireline modem)"},
+};
+
+constexpr CmdHelp kInterfaceSubCmdsMaster[] = {
+    {"dsl",  "Select interface DSL0 (copper wireline modem & ATM PVC)"},
+    {"wlan", "Select interface Wlan0 (Wi-Fi STA uplink)"},
 };
 
 bool iequals(const char* a, const char* b) {
@@ -270,8 +440,10 @@ bool iprefix(const char* prefix, const char* full) {
 }
 
 // Parse Cisco IOS interface name.
-// Returns 1 for DSL0 ("DSL0", "dsl 0", "d0", "d 0"), 0 otherwise.
-int parse_iface_name(const char* const* toks, size_t ntoks, size_t& consumed) {
+// Returns 1 for DSL0 ("DSL0", "dsl 0", "d0", "d 0"),
+//         2 for Wlan0 ("Wlan0", "wlan 0", "w0", "w 0") when allow_wlan is true,
+//         0 otherwise.
+int parse_iface_name(const char* const* toks, size_t ntoks, size_t& consumed, bool allow_wlan = false) {
     consumed = 0;
     if (ntoks == 0 || !toks[0] || !toks[0][0]) return 0;
     const char* t = toks[0];
@@ -283,21 +455,24 @@ int parse_iface_name(const char* const* toks, size_t ntoks, size_t& consumed) {
     std::memcpy(base, t, blen);
     base[blen] = '\0';
 
-    if (!iprefix(base, "dsl")) return 0;
+    int kind = 0;
+    if (iprefix(base, "dsl")) kind = 1;
+    else if (allow_wlan && iprefix(base, "wlan")) kind = 2;
+    else return 0;
 
     if (has_zero_suffix) {
         consumed = 1;
-        return 1;
+        return kind;
     }
     if (ntoks >= 2 && std::strcmp(toks[1], "0") == 0) {
         consumed = 2;
-        return 1;
+        return kind;
     }
     if (ntoks == 1) {
         consumed = 1;
-        return 1;
+        return kind;
     }
-    return 1;
+    return kind;
 }
 
 const char* mod_cli_name(uint8_t max_bits) {
@@ -447,10 +622,13 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
 
     // Cisco IOS blocking mode during active `ping` or `dial`:
     // Ignore normal input; only Ctrl-C (0x03) or Cisco escape Ctrl-Shift-6 (0x1E) aborts.
-    if (ping_active_ || dial_active_) {
+    if (ping_active_ || ip_ping_active_ || dial_active_) {
         if (key == 0x03 || key == 0x1E) {
             if (ping_active_) {
                 cli_finish_ping(now_us, true);
+            }
+            if (ip_ping_active_) {
+                cli_finish_ip_ping(now_us, true);
             }
             if (dial_active_) {
                 cli_finish_dial(now_us, true, dial_acked_);
@@ -465,9 +643,12 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
     }
 
     if (dialog_ == Dialog::None && key == '?') {
-        // Once the message starts, preserve literal question marks in the payload.
+        // Once free-form text arguments start, preserve literal question marks in payloads/credentials.
         const bool in_send = cli_mode_ == CliMode::Exec && cli_cursor_ > 5 && iprefix("send ", cli_line_);
-        if (!in_send) {
+        const bool in_wlan_secret = cli_mode_ == CliMode::ConfigIf && config_if_ == ConfigIfTarget::Wlan0 &&
+                                    ((cli_cursor_ > 5 && iprefix("ssid ", cli_line_)) ||
+                                     (cli_cursor_ > 8 && iprefix("wpa-psk ", cli_line_)));
+        if (!in_send && !in_wlan_secret) {
             cli_handle_question(now_us);
             return;
         }
@@ -503,7 +684,8 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
             cli_push_history(s);
             cli_execute_line(s, now_us, s - line_copy);
         }
-        if (dialog_ == Dialog::None && output_pos_ == output_len_ && session_active_ && monitor_view_ == MonitorView::None && !ping_active_ && !dial_active_) {
+        if (dialog_ == Dialog::None && output_pos_ == output_len_ && session_active_ &&
+            monitor_view_ == MonitorView::None && !ping_active_ && !ip_ping_active_ && !dial_active_) {
             cli_print_prompt();
         }
         return;
@@ -703,7 +885,8 @@ void SerialConsole::handle_cli_key(int key, uint64_t now_us) {
 namespace {
 
 using Mode = SerialConsole::CliMode;
-constexpr CmdHelp kUserShow[] = {
+using IfTarget = SerialConsole::ConfigIfTarget;
+constexpr CmdHelp kUserShowSlave[] = {
     {"history", "Display the session command history"},
     {"terminal", "Display terminal settings"},
     {"interfaces", "Interface status and configuration"},
@@ -712,7 +895,19 @@ constexpr CmdHelp kUserShow[] = {
     {"privilege", "Show current privilege level"},
     {"version", "System hardware and software status"},
 };
-constexpr CmdHelp kDo[] = {
+constexpr CmdHelp kUserShowMaster[] = {
+    {"atm", "Show ATM PVC and AAL5 SAR statistics"},
+    {"history", "Display the session command history"},
+    {"terminal", "Display terminal settings"},
+    {"interfaces", "Interface status and configuration"},
+    {"ip", "Show IPv4 interface summary and NAT translations"},
+    {"dsl", "DSL physical layer"},
+    {"pppoe", "Show active PPPoE BRAS session and counters"},
+    {"bandwidth", "Show wire test status"},
+    {"privilege", "Show current privilege level"},
+    {"version", "System hardware and software status"},
+};
+constexpr CmdHelp kDoSlave[] = {
     {"show", "Show running system information"},
     {"write", "Save running configuration"},
     {"copy", "Save running configuration to flash"},
@@ -720,6 +915,22 @@ constexpr CmdHelp kDo[] = {
     {"test", "Run wire diagnostics"},
     {"terminal", "Set terminal line parameters"},
 };
+constexpr CmdHelp kDoMaster[] = {
+    {"show", "Show running system information"},
+    {"ping", "Send ICMP echo messages to an IPv4 address"},
+    {"write", "Save running configuration"},
+    {"copy", "Save running configuration to flash"},
+    {"clear", "Reset counters, logs, messages, PPPoE session, or retrain DSL0"},
+    {"test", "Run wire diagnostics"},
+    {"terminal", "Set terminal line parameters"},
+};
+constexpr CmdHelp kPingRepeat[] = {{"repeat", "Specify repeat count (1-20)"}};
+constexpr CmdHelp kIpv4Arg[] = {{"<A.B.C.D>", "IPv4 address"}};
+constexpr CmdHelp kPvcArg[] = {{"<vpi/vci>", "ATM PVC (VPI 0-255 / VCI 32-65535, e.g. 8/35)"}};
+constexpr CmdHelp kUserArg[] = {{"WORD", "PPPoE username (1-32 printable non-space characters)"}};
+constexpr CmdHelp kPassArg[] = {{"WORD", "PPPoE password (1-32 printable non-space characters)"}};
+constexpr CmdHelp kSsidArg[] = {{"LINE", "Wi-Fi SSID (1-32 characters)"}};
+constexpr CmdHelp kWpaPskArg[] = {{"LINE", "WPA2-PSK passphrase (8-63 characters)"}};
 constexpr CmdHelp kRunning[] = {
     {"brief", "Suppress default settings"},
     {"interface", "Show interface configuration"},
@@ -778,6 +989,29 @@ bool argument(const char* name) {
            std::strcmp(name, "LINE") == 0;
 }
 
+bool parse_pvc_arg(const char* word, uint8_t& out_vpi, uint16_t& out_vci) {
+    if (!word) return false;
+    const char* slash = std::strchr(word, '/');
+    if (!slash || slash == word || slash[1] == '\0' || std::strchr(slash + 1, '/') != nullptr) return false;
+    char vpi_s[8] = {};
+    const size_t vpi_len = static_cast<size_t>(slash - word);
+    if (vpi_len == 0 || vpi_len >= sizeof(vpi_s)) return false;
+    std::memcpy(vpi_s, word, vpi_len);
+    if ((vpi_len > 1 && vpi_s[0] == '0') || !numeric(vpi_s, 0, 255)) return false;
+    const char* vci_s = slash + 1;
+    if ((vci_s[0] == '0' && vci_s[1] != '\0') || !numeric(vci_s, 32, 65535)) return false;
+    out_vpi = static_cast<uint8_t>(std::atoi(vpi_s));
+    out_vci = static_cast<uint16_t>(std::atoi(vci_s));
+    return true;
+}
+
+bool valid_unicast_ipv4(uint32_t ip) {
+    if (ip == 0 || ip == 0xFFFFFFFFu) return false;
+    const uint8_t first = static_cast<uint8_t>(ip >> 24);
+    if (first == 0 || first == 127 || first >= 224) return false;
+    return true;
+}
+
 bool valid_argument(const CmdHelp* list, const char* word) {
     if (list == kHost) {
         const size_t n = std::strlen(word);
@@ -785,6 +1019,24 @@ bool valid_argument(const CmdHelp* list, const char* word) {
         for (; *word; ++word)
             if (!std::isalnum(static_cast<unsigned char>(*word)) && *word != '-') return false;
         return true;
+    }
+    if (list == kUserArg || list == kPassArg) {
+        const size_t n = std::strlen(word);
+        if (n == 0 || n > dslam::kMaxPppUserLen) return false;
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned char c = static_cast<unsigned char>(word[i]);
+            if (c <= 0x20 || c > 0x7E) return false;
+        }
+        return true;
+    }
+    if (list == kIpv4Arg) {
+        uint32_t ip = 0;
+        return dslam::parse_ipv4(word, ip);
+    }
+    if (list == kPvcArg) {
+        uint8_t vpi = 0;
+        uint16_t vci = 0;
+        return parse_pvc_arg(word, vpi, vci);
     }
     if (list == kLength) return numeric(word, 0, 255);
     if (list == kCount) return numeric(word, 1, 20);
@@ -797,31 +1049,34 @@ bool valid_argument(const CmdHelp* list, const char* word) {
 
 // Return legal continuations for a prefix of already resolved words. Execution,
 // contextual help and Tab all walk this grammar before invoking a handler.
-Choices show_choices(const char* const* t, size_t n, bool user) {
-    if (!n) return user ? Choices(kUserShow) : Choices(kShowSubCmds);
+Choices show_choices(const char* const* t, size_t n, bool user, bool is_master) {
+    if (!n) {
+        if (user) return is_master ? Choices(kUserShowMaster) : Choices(kUserShowSlave);
+        return is_master ? Choices(kShowSubCmdsMaster) : Choices(kShowSubCmdsSlave);
+    }
     const char* cmd = t[0];
     if (iequals(cmd, "running-config")) {
         if (n == 1) return {kRunning, true};
         if (n == 2 && iequals(t[1], "interface")) {
-            Choices c(kInterfaceSubCmds);
+            Choices c = is_master ? Choices(kInterfaceSubCmdsMaster) : Choices(kInterfaceSubCmdsSlave);
             c.interfaces = true;
             return c;
         }
-        if (n == 3 && iequals(t[2], "dsl")) return kNumber;
+        if (n == 3 && (iequals(t[2], "dsl") || (is_master && iequals(t[2], "wlan")))) return kNumber;
     } else if (iequals(cmd, "interfaces")) {
         if (n == 1) {
-            Choices c(kShowIfSubCmds, true);
+            Choices c = is_master ? Choices(kShowIfSubCmdsMaster, true) : Choices(kShowIfSubCmdsSlave, true);
             c.interfaces = true;
             return c;
         }
-        if (n == 2 && iequals(t[1], "dsl")) return kNumber;
-        if ((n == 2 && iequals(t[1], "DSL0")) ||
+        if (n == 2 && (iequals(t[1], "dsl") || (is_master && iequals(t[1], "wlan")))) return kNumber;
+        if ((n == 2 && (iequals(t[1], "DSL0") || (is_master && iequals(t[1], "Wlan0")))) ||
             (n == 3 && iequals(t[2], "0"))) return {kShowIfDslOptCmds, true};
     } else if (iequals(cmd, "dsl")) {
         if (n == 1) return kShowDslSubCmds;
         if (iequals(t[1], "interface")) {
             if (n == 2) {
-                Choices c(kInterfaceSubCmds, true);
+                Choices c(kInterfaceSubCmdsSlave, true);
                 c.interfaces = true;
                 return c;
             }
@@ -829,6 +1084,14 @@ Choices show_choices(const char* const* t, size_t n, bool user) {
             return {};
         }
         if (n == 2) return iequals(t[1], "scope") ? Choices(kScope, true) : Choices(kBriefOptCmds, true);
+    } else if (is_master && iequals(cmd, "atm")) {
+        if (n == 1) return kShowAtmSubCmds;
+    } else if (is_master && iequals(cmd, "pppoe")) {
+        if (n == 1) return kShowPppoeSubCmds;
+    } else if (is_master && iequals(cmd, "ip")) {
+        if (n == 1) return kShowIpSubCmds;
+        if (n == 2 && iequals(t[1], "interface")) return kShowIpIfSubCmds;
+        if (n == 2 && iequals(t[1], "nat")) return kShowIpNatSubCmds;
     } else if (n == 1) {
         if (iequals(cmd, "logging")) return {kShowLogSubCmds, true};
         if (iequals(cmd, "version") || iequals(cmd, "messages") || iequals(cmd, "startup-config"))
@@ -837,25 +1100,31 @@ Choices show_choices(const char* const* t, size_t n, bool user) {
     return {};
 }
 
-Choices exec_choices(const char* const* t, size_t n, Mode mode) {
+Choices exec_choices(const char* const* t, size_t n, Mode mode, bool is_master) {
     if (!n) {
-        if (mode == Mode::User) return kUserCmds;
-        if (mode == Mode::Exec) return kExecCmds;
-        return kDo;
+        if (mode == Mode::User) return is_master ? Choices(kUserCmdsMaster) : Choices(kUserCmdsSlave);
+        if (mode == Mode::Exec) return is_master ? Choices(kExecCmdsMaster) : Choices(kExecCmdsSlave);
+        return is_master ? Choices(kDoMaster) : Choices(kDoSlave);
     }
     const char* cmd = t[0];
     if (iequals(cmd, "show")) {
         if (iequals(t[n-1], "|")) return kFilters;
         if (n >= 2 && iequals(t[n-2], "|")) return kPattern;
-        Choices c = show_choices(t + 1, n - 1, mode == Mode::User);
+        Choices c = show_choices(t + 1, n - 1, mode == Mode::User, is_master);
         c.pipe = c.complete;
         return c;
+    }
+    if (is_master && iequals(cmd, "ping")) {
+        if (n == 1) return kIpv4Arg;
+        if (n == 2) return {kPingRepeat, true};
+        if (n == 3 && iequals(t[2], "repeat")) return kCount;
+        return {};
     }
     if (n == 1) {
         if (iequals(cmd, "terminal")) return kTerminalSubCmds;
         if (iequals(cmd, "copy")) return kCopySubCmds;
         if (iequals(cmd, "erase")) return kEraseSubCmds;
-        if (iequals(cmd, "clear")) return kClearSubCmds;
+        if (iequals(cmd, "clear")) return is_master ? Choices(kClearSubCmdsMaster) : Choices(kClearSubCmdsSlave);
         if (iequals(cmd, "configure")) return {kConfigureSubCmds, true};
         if (iequals(cmd, "monitor")) return {kMonitorSubCmds, true};
         if (iequals(cmd, "write")) return {kWriteSubCmds, true};
@@ -864,6 +1133,7 @@ Choices exec_choices(const char* const* t, size_t n, Mode mode) {
     }
     if (n == 2) {
         if (iequals(cmd, "copy")) return kCopyDstCmds;
+        if (is_master && iequals(cmd, "clear") && iequals(t[1], "pppoe")) return kClearPppoeSubCmds;
         if (iequals(cmd, "terminal") && iequals(t[1], "length")) return kLength;
         if (iequals(cmd, "terminal") && iequals(t[1], "no")) return kMonitor;
         if (iequals(cmd, "test") && iequals(t[1], "bandwidth")) return {kTestBwSubCmds, true};
@@ -873,34 +1143,66 @@ Choices exec_choices(const char* const* t, size_t n, Mode mode) {
     return {};
 }
 
-Choices choices(Mode mode, NodeRole role, OperatingMode op_mode, const char* const* t, size_t n) {
-    if (mode == Mode::Exec || mode == Mode::User) return exec_choices(t, n, mode);
+Choices choices(Mode mode, NodeRole role, OperatingMode op_mode, IfTarget config_if,
+                const char* const* t, size_t n) {
+    const bool is_master = (role != NodeRole::Slave);
+    if (mode == Mode::Exec || mode == Mode::User) return exec_choices(t, n, mode, is_master);
     if (!n) {
-        if (mode == Mode::ConfigIf) return kConfigIfCmds;
-        return kConfigCmds;
+        if (mode == Mode::ConfigIf) {
+            if (is_master && config_if == IfTarget::Wlan0) return kConfigIfWlanCmds;
+            return is_master ? Choices(kConfigIfDslCmdsMaster) : Choices(kConfigIfCmdsSlave);
+        }
+        return is_master ? Choices(kConfigCmdsMaster) : Choices(kConfigCmdsSlave);
     }
-    if (iequals(t[0], "do")) return exec_choices(t + 1, n - 1, mode);
+    if (iequals(t[0], "do")) return exec_choices(t + 1, n - 1, mode, is_master);
     if (iequals(t[0], "interface")) {
         if (n == 1) {
-            Choices c(kInterfaceSubCmds);
+            Choices c = is_master ? Choices(kInterfaceSubCmdsMaster) : Choices(kInterfaceSubCmdsSlave);
             c.interfaces = true;
             return c;
         }
-        if (n == 2 && iequals(t[1], "dsl")) return kNumber;
+        if (n == 2 && (iequals(t[1], "dsl") || (is_master && iequals(t[1], "wlan")))) return kNumber;
         return {};
     }
     if (n == 1 && iequals(t[0], "hostname")) return kHost;
+    if (is_master && iequals(t[0], "username")) {
+        if (n == 1) return kUserArg;
+        if (n == 2) return kPasswordKw;
+        if (n == 3 && iequals(t[2], "password")) return kPassArg;
+        return {};
+    }
     const bool neg = iequals(t[0], "no");
     if (neg) {
         if (n == 1) {
-            if (mode == Mode::ConfigIf) return kConfigIfNoCmds;
-            return kConfigNoCmds;
+            if (mode == Mode::ConfigIf) {
+                if (is_master && config_if == IfTarget::Wlan0) return kConfigIfWlanNoCmds;
+                return is_master ? Choices(kConfigIfDslNoCmdsMaster) : Choices(kConfigIfNoCmdsSlave);
+            }
+            return is_master ? Choices(kConfigNoCmdsMaster) : Choices(kConfigNoCmdsSlave);
         }
         ++t;
         --n;
     }
+    if (neg && is_master && iequals(t[0], "username")) {
+        if (n == 1) return kUserArg;
+        return {};
+    }
+    if (mode == Mode::ConfigIf && is_master && config_if == IfTarget::Wlan0) {
+        if (!neg && n == 1 && iequals(t[0], "ssid")) return kSsidArg;
+        if (!neg && n == 1 && iequals(t[0], "wpa-psk")) return kWpaPskArg;
+        return {};
+    }
+    if (mode == Mode::ConfigIf && is_master && config_if == IfTarget::Dsl0) {
+        if (!neg && n == 1 && iequals(t[0], "pvc")) return kPvcArg;
+        if (!neg && n == 1 && iequals(t[0], "encapsulation")) return kEncapSubCmds;
+        if (iequals(t[0], "pppoe")) {
+            if (neg) return {};
+            if (n == 1) return kPppoeIfSubCmds;
+            if (n == 2 && (iequals(t[1], "local-ip") || iequals(t[1], "peer-ip"))) return kIpv4Arg;
+            return {};
+        }
+    }
     if (iequals(t[0], "dsl")) {
-        const bool is_master = (role != NodeRole::Slave);
         if (n == 1) {
             if (neg) {
                 if (op_mode == OperatingMode::Spldsl && is_master) return kConfigIfNoDslSpldslMaster;
@@ -944,17 +1246,22 @@ struct Parsed {
     size_t offset = 0;
     bool ambiguous = false;
 
-    bool parse(Mode mode, NodeRole role, OperatingMode op_mode, char* buf, bool help) {
+    bool parse(Mode mode, NodeRole role, OperatingMode op_mode, IfTarget config_if, char* buf, bool help) {
+        const bool is_master = (role != NodeRole::Slave);
         char* p = buf;
         for (;;) {
-            next = choices(mode, role, op_mode, words, size);
+            next = choices(mode, role, op_mode, config_if, words, size);
             while (*p == ' ' || *p == '\t') ++p;
             offset = p - buf;
             if (!*p) return true;
             if (size == sizeof(words) / sizeof(words[0])) return false;
             char* word = p;
-            if (next.items == kMessage || next.items == kPattern) {
-                if (next.items == kMessage && std::strlen(p) > kMaxTextPayload) return false;
+            if (next.items == kMessage || next.items == kPattern ||
+                next.items == kSsidArg || next.items == kWpaPskArg) {
+                const size_t slen = std::strlen(p);
+                if (next.items == kMessage && slen > kMaxTextPayload) return false;
+                if (next.items == kSsidArg && (slen == 0 || slen > kMaxWifiSsidLen)) return false;
+                if (next.items == kWpaPskArg && (slen < 8 || slen > 63)) return false;
                 words[size++] = p;
                 next = {};
                 return true;
@@ -970,12 +1277,14 @@ struct Parsed {
                 continue;
             }
             if (next.interfaces) {
+                const bool allow_wlan = is_master && (next.items != kInterfaceSubCmdsSlave);
                 size_t used = 0;
                 const char* token = word;
-                int kind = parse_iface_name(&token, 1, used);
+                int kind = parse_iface_name(&token, 1, used, allow_wlan);
                 if (kind) {
                     const bool full = word[std::strlen(word)-1] == '0';
-                    words[size++] = full ? "DSL0" : "dsl";
+                    if (kind == 1) words[size++] = full ? "DSL0" : "dsl";
+                    else words[size++] = full ? "Wlan0" : "wlan";
                     continue;
                 }
             }
@@ -1004,7 +1313,7 @@ void SerialConsole::cli_handle_question(uint64_t) {
     copy[cli_cursor_] = 0;
     Parsed p;
     bool any = false;
-    if (p.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, copy, true)) {
+    if (p.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, config_if_, copy, true)) {
         for (size_t i = 0; i < p.next.count; ++i) {
             const auto& item = p.next.items[i];
             if (!iprefix(p.partial, item.name)) continue;
@@ -1031,7 +1340,7 @@ void SerialConsole::cli_handle_tab() {
     std::memcpy(copy, cli_line_, cli_cursor_);
     copy[cli_cursor_] = 0;
     Parsed p;
-    if (!p.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, copy, true) || !*p.partial) return;
+    if (!p.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, config_if_, copy, true) || !*p.partial) return;
     const char* match = nullptr;
     for (size_t i = 0; i < p.next.count; ++i) {
         const char* name = p.next.items[i].name;
@@ -1056,7 +1365,7 @@ void SerialConsole::cli_execute_line(const char* line, uint64_t now_us, size_t i
     char copy[kMaxCliLine + 1];
     std::snprintf(copy, sizeof(copy), "%s", line);
     Parsed parsed;
-    if (!parsed.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, copy, false)) {
+    if (!parsed.parse(cli_mode_, dsl_cfg_.role, dsl_cfg_.operating_mode, config_if_, copy, false)) {
         if (parsed.ambiguous) write_fmt("%% Ambiguous command: \"%s\"\r\n", line);
         else {
             const size_t suffix = cli_mode_ == CliMode::Config ? 9 :
@@ -1072,7 +1381,9 @@ void SerialConsole::cli_execute_line(const char* line, uint64_t now_us, size_t i
     if (iequals(t[0], "do")) { ++t; --n; }
     else if (cli_mode_ != CliMode::Exec && cli_mode_ != CliMode::User) {
         const size_t i = iequals(t[0], "no") ? 1 : 0;
-        if (iequals(t[i], "interface") || iequals(t[i], "hostname")) cli_mode_ = CliMode::Config;
+        if (iequals(t[i], "interface") || iequals(t[i], "hostname") || iequals(t[i], "username")) {
+            cli_mode_ = CliMode::Config;
+        }
         cli_execute_config(t, n, now_us, cli_mode_);
         return;
     }
@@ -1096,6 +1407,9 @@ void SerialConsole::clear_counters() {
     counter_base_crc_ = raw_stats_.crc_errors_total;
     counter_base_fec_ = raw_stats_.fec_corrected_total;
     counter_base_phy_ = phy_;
+    if (net_ops_.clear_net_counters) {
+        net_ops_.clear_net_counters(net_ops_.user);
+    }
 }
 
 void SerialConsole::cli_filter(const char* operation, const char* pattern) {
@@ -1150,7 +1464,7 @@ bool SerialConsole::cli_save(uint64_t now_us) {
         return false;
     }
     write_str("Building configuration...\r\n");
-    PersistedConfig snap = PersistedConfig::from_state(hostname_, dsl_cfg_);
+    PersistedConfig snap = PersistedConfig::from_state(hostname_, dsl_cfg_, wifi_cfg_, dslam_cfg_);
     if (!store_ops_.save(snap, store_ops_.user)) {
         write_str("% Error writing startup-config to flash.\r\n");
         return false;
@@ -1250,9 +1564,21 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
         write_str("Destination filename [startup-config]? ");
         return;
     }
+    if (iequals(cmd, "ping")) {
+        uint32_t dst_ip = 0;
+        if (!dslam::parse_ipv4(toks[1], dst_ip) || dst_ip == 0) {
+            write_str("% Invalid IPv4 address.\r\n");
+            return;
+        }
+        uint8_t count = (ntoks >= 4 && iequals(toks[2], "repeat"))
+                            ? static_cast<uint8_t>(std::atoi(toks[3]))
+                            : 5;
+        cli_start_ip_ping(dst_ip, count, now_us);
+        return;
+    }
     if (iequals(cmd, "reload")) {
         if (!reboot_fn_) { write_str("% Hardware reboot is not available on this target.\r\n"); return; }
-        if (saved_crc_ != PersistedConfig::from_state(hostname_, dsl_cfg_).crc32) {
+        if (saved_crc_ != PersistedConfig::from_state(hostname_, dsl_cfg_, wifi_cfg_, dslam_cfg_).crc32) {
             dialog_ = Dialog::Save;
             write_str("System configuration has been modified. Save? [yes/no]: ");
         } else {
@@ -1295,6 +1621,13 @@ void SerialConsole::cli_execute_exec(const char* const* toks, size_t ntoks, uint
             msg_count_ = 0;
             msg_head_ = 0;
             write_str("Message history cleared.\r\n");
+        } else if (std::strcmp(sub, "pppoe") == 0) {
+            if (net_ops_.clear_pppoe_session) {
+                net_ops_.clear_pppoe_session(now_us, net_ops_.user);
+                write_str("PPPoE session cleared.\r\n");
+            } else {
+                write_str("% PPPoE service is not active on this target.\r\n");
+            }
         } else if (std::strcmp(sub, "dsl") == 0) {
             if (!dsl_cfg_.admin_up) {
                 write_str("% Interface dsl 0 is administratively down (use 'no shutdown' in interface dsl 0).\r\n");
@@ -1330,8 +1663,134 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
             std::snprintf(hostname_, sizeof(hostname_), "%s", neg ? default_node_name_ : t[1]);
             add_log(now_us, "Hostname changed to %s", hostname_);
         } else if (iequals(cmd, "interface")) {
+            const bool is_wlan = (default_role_ != NodeRole::Slave) &&
+                                 (iequals(t[1], "wlan") || iequals(t[1], "Wlan0"));
+            config_if_ = is_wlan ? ConfigIfTarget::Wlan0 : ConfigIfTarget::Dsl0;
             cli_mode_ = CliMode::ConfigIf;
+        } else if (iequals(cmd, "username") && default_role_ != NodeRole::Slave) {
+            if (neg) {
+                bool removed = false;
+                for (size_t i = 0; i < dslam::kMaxPppAccounts; ++i) {
+                    if (dslam_cfg_.accounts[i].active() &&
+                        std::strcmp(dslam_cfg_.accounts[i].username, t[1]) == 0) {
+                        dslam_cfg_.accounts[i] = dslam::PppAccount{};
+                        removed = true;
+                        break;
+                    }
+                }
+                if (!removed) {
+                    write_fmt("%% User '%s' not found.\r\n", t[1]);
+                    return;
+                }
+            } else {
+                int slot = -1;
+                for (size_t i = 0; i < dslam::kMaxPppAccounts; ++i) {
+                    if (dslam_cfg_.accounts[i].active() &&
+                        std::strcmp(dslam_cfg_.accounts[i].username, t[1]) == 0) {
+                        slot = static_cast<int>(i);
+                        break;
+                    }
+                    if (!dslam_cfg_.accounts[i].active() && slot < 0) {
+                        slot = static_cast<int>(i);
+                    }
+                }
+                if (slot < 0) {
+                    write_fmt("%% Maximum %u PPPoE accounts reached.\r\n",
+                              static_cast<unsigned>(dslam::kMaxPppAccounts));
+                    return;
+                }
+                std::snprintf(dslam_cfg_.accounts[slot].username,
+                              sizeof(dslam_cfg_.accounts[slot].username), "%s", t[1]);
+                std::snprintf(dslam_cfg_.accounts[slot].password,
+                              sizeof(dslam_cfg_.accounts[slot].password), "%s", t[3]);
+            }
+            if (net_ops_.apply_dslam_config) {
+                net_ops_.apply_dslam_config(dslam_cfg_, net_ops_.user);
+            }
+            add_log(now_us, "PPPoE account %s %s", t[1], neg ? "removed" : "updated");
         }
+        return;
+    }
+
+    if (config_if_ == ConfigIfTarget::Wlan0 && default_role_ != NodeRole::Slave) {
+        const WifiConfig prev_wifi = wifi_cfg_;
+        if (iequals(cmd, "shutdown")) {
+            wifi_cfg_.admin_up = neg;
+        } else if (iequals(cmd, "default")) {
+            wifi_cfg_ = WifiConfig{};
+        } else if (iequals(cmd, "ssid")) {
+            if (neg) {
+                wifi_cfg_.ssid[0] = '\0';
+            } else {
+                std::snprintf(wifi_cfg_.ssid, sizeof(wifi_cfg_.ssid), "%s", t[1]);
+            }
+        } else if (iequals(cmd, "wpa-psk")) {
+            if (neg) {
+                wifi_cfg_.psk[0] = '\0';
+            } else {
+                std::snprintf(wifi_cfg_.psk, sizeof(wifi_cfg_.psk), "%s", t[1]);
+            }
+        } else {
+            write_str("% Invalid input\r\n");
+            return;
+        }
+        if (net_ops_.apply_wifi_config && !net_ops_.apply_wifi_config(wifi_cfg_, net_ops_.user)) {
+            wifi_cfg_ = prev_wifi;
+            write_str("% Unable to apply Wlan0 configuration.\r\n");
+            return;
+        }
+        add_log(now_us, "Wlan0 configuration updated");
+        return;
+    }
+
+    if (default_role_ != NodeRole::Slave &&
+        (iequals(cmd, "pvc") || iequals(cmd, "encapsulation") || iequals(cmd, "pppoe"))) {
+        dslam::DslamConfig next_d = dslam_cfg_;
+        if (iequals(cmd, "pvc")) {
+            if (neg) {
+                next_d.vpi = 8;
+                next_d.vci = 35;
+            } else {
+                uint8_t vpi = 0;
+                uint16_t vci = 0;
+                if (!parse_pvc_arg(t[1], vpi, vci)) {
+                    write_str("% Invalid PVC (use <vpi 0-255>/<vci 32-65535>).\r\n");
+                    return;
+                }
+                next_d.vpi = vpi;
+                next_d.vci = vci;
+            }
+        } else if (iequals(cmd, "encapsulation")) {
+            if (neg || iequals(t[1], "auto")) next_d.encap = dslam::AtmEncap::Auto;
+            else if (iequals(t[1], "llc-snap")) next_d.encap = dslam::AtmEncap::LlcSnap;
+            else if (iequals(t[1], "vc-mux")) next_d.encap = dslam::AtmEncap::VcMux;
+            else {
+                write_str("% Invalid encapsulation.\r\n");
+                return;
+            }
+        } else if (iequals(cmd, "pppoe")) {
+            if (neg) {
+                next_d.local_ip = dslam::kDefaultLocalIp;
+                next_d.peer_ip = dslam::kDefaultPeerIp;
+            } else {
+                uint32_t ip = 0;
+                if (!dslam::parse_ipv4(t[2], ip) || !valid_unicast_ipv4(ip)) {
+                    write_str("% Invalid unicast IPv4 address.\r\n");
+                    return;
+                }
+                if (iequals(t[1], "local-ip")) next_d.local_ip = ip;
+                else if (iequals(t[1], "peer-ip")) next_d.peer_ip = ip;
+                if (next_d.local_ip == next_d.peer_ip) {
+                    write_str("% PPPoE local-ip and peer-ip must be different.\r\n");
+                    return;
+                }
+            }
+        }
+        dslam_cfg_ = next_d;
+        if (net_ops_.apply_dslam_config) {
+            net_ops_.apply_dslam_config(dslam_cfg_, net_ops_.user);
+        }
+        add_log(now_us, "DSL0 PVC/PPPoE configuration updated");
         return;
     }
 
@@ -1346,6 +1805,16 @@ void SerialConsole::cli_execute_config(const char* const* t, size_t n, uint64_t 
         dsl_cfg_.role = default_role_;
         dsl_cfg_.operating_mode = default_op;
         dsl_cfg_.phy_mode = PhyMode::Dmt;
+        if (default_role_ != NodeRole::Slave) {
+            dslam_cfg_.vpi = 8;
+            dslam_cfg_.vci = 35;
+            dslam_cfg_.encap = dslam::AtmEncap::Auto;
+            dslam_cfg_.local_ip = dslam::kDefaultLocalIp;
+            dslam_cfg_.peer_ip = dslam::kDefaultPeerIp;
+            if (net_ops_.apply_dslam_config) {
+                net_ops_.apply_dslam_config(dslam_cfg_, net_ops_.user);
+            }
+        }
     } else {
         const char* sub = t[1];
         if (iequals(sub, "operating-mode")) {
@@ -1484,13 +1953,20 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
     }
 
     if (std::strcmp(sub, "interfaces") == 0) {
+        const bool is_master = (default_role_ != NodeRole::Slave);
         size_t idx = 1;
         size_t consumed = 0;
-        if (parse_iface_name(toks + idx, ntoks - idx, consumed) == 1) {
+        int iface_kind = parse_iface_name(toks + idx, ntoks - idx, consumed, is_master);
+        if (iface_kind != 0) {
             idx += consumed;
         }
         const bool brief = idx < ntoks && iequals(toks[idx], "brief");
         const bool counters = idx < ntoks && iequals(toks[idx], "counters");
+
+        if (iface_kind == 2 && is_master) {
+            cli_print_wlan_status(brief, counters);
+            return;
+        }
 
         if (brief) {
             write_str("Interface  Role    Status      State     TX-Rate   RX-Rate   SNR     Atten   Mode\r\n");
@@ -1519,6 +1995,9 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
             write_fmt("%-10s %-7s %-11s %-9s %6sk   %6sk   %5sdB %5sdB %s\r\n",
                       "DSL0", role_name(dsl_cfg_.role), admin_s, proto_s,
                       tx_k, rx_k, snr, atten, mode_col);
+            if (is_master && iface_kind == 0) {
+                cli_print_wlan_status(true, false);
+            }
             return;
         }
 
@@ -1722,7 +2201,169 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                           static_cast<unsigned long>(crc_e), err_p);
             }
         }
+        if (is_master && iface_kind == 0) {
+            write_str("\r\n");
+            cli_print_wlan_status(false, false);
+        }
         return;
+    }
+
+    if (std::strcmp(sub, "atm") == 0 && default_role_ != NodeRole::Slave) {
+        dslam::DslamStats dst{};
+        CoreAtmBridgeCounters br{};
+        const bool have = net_ops_.get_dslam_stats && net_ops_.get_dslam_stats(dst, br, now_us, net_ops_.user);
+        write_fmt("ATM PVC %u/%u on DSL0 (configured encap: %s, detected: %s)\r\n",
+                  static_cast<unsigned>(dslam_cfg_.vpi),
+                  static_cast<unsigned>(dslam_cfg_.vci),
+                  dslam::atm_encap_name(dslam_cfg_.encap),
+                  have ? dslam::atm_encap_name(dst.active_encap) : "n/a");
+        if (!have) {
+            write_str("  DSLAM ATM service is inactive on this target.\r\n");
+            return;
+        }
+        write_fmt("  Core1->0 bridge  : rx_fwd=%lu rx_ring_drops=%lu tx_sent=%lu tx_ring_drops=%lu\r\n"
+                  "  PVC cells        : rx=%lu tx=%lu pvc_mismatch=%lu tx_drops=%lu\r\n"
+                  "  AAL5 SAR         : rx_frames=%lu tx_frames=%lu crc_err=%lu len_err=%lu oversize=%lu\r\n",
+                  static_cast<unsigned long>(br.rx_fwd),
+                  static_cast<unsigned long>(br.rx_ring_drops),
+                  static_cast<unsigned long>(br.tx_sent),
+                  static_cast<unsigned long>(br.tx_ring_drops),
+                  static_cast<unsigned long>(dst.atm_rx_cells),
+                  static_cast<unsigned long>(dst.atm_tx_cells),
+                  static_cast<unsigned long>(dst.atm_pvc_mismatch),
+                  static_cast<unsigned long>(dst.atm_tx_drops),
+                  static_cast<unsigned long>(dst.aal5_rx_frames),
+                  static_cast<unsigned long>(dst.aal5_tx_frames),
+                  static_cast<unsigned long>(dst.aal5_crc_errors),
+                  static_cast<unsigned long>(dst.aal5_len_errors),
+                  static_cast<unsigned long>(dst.aal5_oversize_drops));
+        write_str("  Seen non-idle PVCs:");
+        bool any_seen = false;
+        for (size_t i = 0; i < dslam::kMaxSeenPvcs; ++i) {
+            if (dst.seen_pvcs[i].cells > 0) {
+                write_fmt(" %u/%u(%lu)", static_cast<unsigned>(dst.seen_pvcs[i].vpi),
+                          static_cast<unsigned>(dst.seen_pvcs[i].vci),
+                          static_cast<unsigned long>(dst.seen_pvcs[i].cells));
+                any_seen = true;
+            }
+        }
+        if (!any_seen) write_str(" none");
+        write_str("\r\n");
+        return;
+    }
+
+    if (std::strcmp(sub, "pppoe") == 0 && default_role_ != NodeRole::Slave) {
+        dslam::DslamStats dst{};
+        CoreAtmBridgeCounters br{};
+        const bool have = net_ops_.get_dslam_stats && net_ops_.get_dslam_stats(dst, br, now_us, net_ops_.user);
+        char lip[16], pip[16];
+        dslam::format_ipv4(dslam_cfg_.local_ip, lip, sizeof(lip));
+        dslam::format_ipv4(dslam_cfg_.peer_ip, pip, sizeof(pip));
+        write_fmt("PPPoE BRAS on DSL0 PVC %u/%u (local %s, peer pool %s)\r\n",
+                  static_cast<unsigned>(dslam_cfg_.vpi),
+                  static_cast<unsigned>(dslam_cfg_.vci), lip, pip);
+        if (!have) {
+            write_str("  PPPoE service is inactive on this target.\r\n");
+            return;
+        }
+        char up[16];
+        format_uptime(dst.session_uptime_sec, up, sizeof(up));
+        write_fmt("  Session state    : %s (id=%u, uptime=%s)\r\n"
+                  "  Peer MAC         : %02x:%02x:%02x:%02x:%02x:%02x   Encap: %s\r\n"
+                  "  Authenticated    : %s (%s, MRU %u)\r\n"
+                  "  Discovery        : PADI=%lu PADO=%lu PADR=%lu PADS=%lu PADT=%lu/%lu\r\n"
+                  "  PPP control      : LCP=%lu Auth(ok/fail)=%lu/%lu IPCP=%lu\r\n"
+                  "  PPP IPv4         : rx=%lu tx=%lu local_icmp=%lu\r\n",
+                  dslam::ppp_state_name(dst.ppp_state),
+                  static_cast<unsigned>(dst.session_id), up,
+                  dst.peer_mac[0], dst.peer_mac[1], dst.peer_mac[2],
+                  dst.peer_mac[3], dst.peer_mac[4], dst.peer_mac[5],
+                  dslam::atm_encap_name(dst.active_encap),
+                  dst.peer_user[0] ? dst.peer_user : "(none)",
+                  dst.auth_proto == dslam::AuthProto::ChapMd5 ? "CHAP-MD5" : "PAP",
+                  static_cast<unsigned>(dst.peer_mru),
+                  static_cast<unsigned long>(dst.padi_rx),
+                  static_cast<unsigned long>(dst.pado_tx),
+                  static_cast<unsigned long>(dst.padr_rx),
+                  static_cast<unsigned long>(dst.pads_tx),
+                  static_cast<unsigned long>(dst.padt_rx),
+                  static_cast<unsigned long>(dst.padt_tx),
+                  static_cast<unsigned long>(dst.lcp_rx),
+                  static_cast<unsigned long>(dst.auth_ok),
+                  static_cast<unsigned long>(dst.auth_fail),
+                  static_cast<unsigned long>(dst.ipcp_rx),
+                  static_cast<unsigned long>(dst.ppp_ip_rx),
+                  static_cast<unsigned long>(dst.ppp_ip_tx),
+                  static_cast<unsigned long>(dst.ip_local_icmp));
+        return;
+    }
+
+    if (std::strcmp(sub, "ip") == 0 && default_role_ != NodeRole::Slave) {
+        if (ntoks >= 2 && iequals(toks[1], "interface")) {
+            WifiStatus ws{};
+            if (net_ops_.get_wifi_status) net_ops_.get_wifi_status(ws, net_ops_.user);
+            dslam::DslamStats dst{};
+            CoreAtmBridgeCounters br{};
+            if (net_ops_.get_dslam_stats) net_ops_.get_dslam_stats(dst, br, now_us, net_ops_.user);
+            char wip[16], lip[16], pip[16];
+            if (ws.ip != 0) dslam::format_ipv4(ws.ip, wip, sizeof(wip));
+            else std::snprintf(wip, sizeof(wip), "unassigned");
+            dslam::format_ipv4(dslam_cfg_.local_ip, lip, sizeof(lip));
+            dslam::format_ipv4(dslam_cfg_.peer_ip, pip, sizeof(pip));
+
+            write_str("Interface       IP-Address      Method  Status                Protocol\r\n");
+            write_fmt("%-15s %-15s %-7s %-21s %s\r\n",
+                      "Wlan0", wip, "DHCP",
+                      !wifi_cfg_.admin_up ? "administratively down" : (ws.state == WifiLinkState::Up ? "up" : "down"),
+                      ws.state == WifiLinkState::Up ? "up" : "down");
+            write_fmt("%-15s %-15s %-7s %-21s %s\r\n",
+                      "DSL0(PPPoE)", lip, "BRAS",
+                      !dsl_cfg_.admin_up ? "administratively down" : (linked ? "up" : "down"),
+                      dst.ppp_state == dslam::PppState::Up ? "up" : "down");
+            if (dst.ppp_state == dslam::PppState::Up) {
+                write_fmt("  PPPoE peer %s (%s) active on PVC %u/%u\r\n",
+                          pip, dst.peer_user[0] ? dst.peer_user : "-",
+                          static_cast<unsigned>(dslam_cfg_.vpi), static_cast<unsigned>(dslam_cfg_.vci));
+            }
+            return;
+        }
+        if (ntoks >= 2 && iequals(toks[1], "nat")) {
+            dslam::DslamStats dst{};
+            CoreAtmBridgeCounters br{};
+            WifiStatus ws{};
+            const bool have = net_ops_.get_dslam_stats && net_ops_.get_dslam_stats(dst, br, now_us, net_ops_.user);
+            if (net_ops_.get_wifi_status) net_ops_.get_wifi_status(ws, net_ops_.user);
+            write_fmt("NAPT Summary: active=%lu out=%lu in=%lu drops=%lu mss_clamped=%lu\r\n",
+                      static_cast<unsigned long>(dst.napt_active),
+                      static_cast<unsigned long>(dst.napt_out_pkts),
+                      static_cast<unsigned long>(dst.napt_in_pkts),
+                      static_cast<unsigned long>(dst.napt_drops),
+                      static_cast<unsigned long>(dst.mss_clamped));
+            if (!have || !net_ops_.get_napt_entries) return;
+            dslam::NaptEntry entries[24];
+            const size_t count = net_ops_.get_napt_entries(entries, 24, now_us, net_ops_.user);
+            if (count == 0) {
+                write_str("No active NAT translations.\r\n");
+                return;
+            }
+            write_str("Pro Inside local          Inside global         Outside               Out/In\r\n");
+            for (size_t i = 0; i < count; ++i) {
+                const auto& e = entries[i];
+                const char* pro = (e.proto == 6) ? "tcp" : (e.proto == 17 ? "udp" : "icmp");
+                char il[24], ig[24], out_s[24], ip1[16], ip2[16], ip3[16];
+                dslam::format_ipv4(e.inner_ip, ip1, sizeof(ip1));
+                dslam::format_ipv4(ws.ip, ip2, sizeof(ip2));
+                dslam::format_ipv4(e.remote_ip, ip3, sizeof(ip3));
+                std::snprintf(il, sizeof(il), "%s:%u", ip1, static_cast<unsigned>(e.inner_port));
+                std::snprintf(ig, sizeof(ig), "%s:%u", ip2, static_cast<unsigned>(e.mapped_port));
+                std::snprintf(out_s, sizeof(out_s), "%s:%u", ip3, static_cast<unsigned>(e.remote_port));
+                write_fmt("%-3s %-21s %-21s %-21s %lu/%lu\r\n",
+                          pro, il, ig, out_s,
+                          static_cast<unsigned long>(e.pkts_out),
+                          static_cast<unsigned long>(e.pkts_in));
+            }
+            return;
+        }
     }
 
     if (std::strcmp(sub, "dsl") == 0) {
@@ -2132,9 +2773,14 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         write_str("Building configuration...\r\n\r\n");
         if (ntoks >= 3 && iequals(toks[1], "interface")) {
-            cli_print_interfaces(dsl_cfg_, false);
+            if (default_role_ != NodeRole::Slave &&
+                (iequals(toks[2], "wlan") || iequals(toks[2], "Wlan0"))) {
+                cli_print_wlan_interface(wifi_cfg_, false);
+            } else {
+                cli_print_interfaces(dsl_cfg_, dslam_cfg_, false);
+            }
             write_str("end\r\n");
-        } else cli_print_config_block(hostname_, dsl_cfg_, brief);
+        } else cli_print_config_block(hostname_, dsl_cfg_, wifi_cfg_, dslam_cfg_, brief);
         return;
     }
 
@@ -2150,21 +2796,117 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
         }
         bool brief = (ntoks >= 2 && iequals(toks[1], "brief"));
         const char* host = saved.hostname[0] ? saved.hostname : default_node_name_;
-        cli_print_config_block(host, saved.to_modem_config(), brief);
+        cli_print_config_block(host, saved.to_modem_config(),
+                               saved.to_wifi_config(), saved.to_dslam_config(), brief);
         return;
     }
 }
 
-void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& cfg, bool brief) {
+void SerialConsole::cli_print_wlan_status(bool brief, bool counters) {
+    WifiStatus ws{};
+    const bool have = net_ops_.get_wifi_status && net_ops_.get_wifi_status(ws, net_ops_.user);
+    const char* admin_s = !wifi_cfg_.admin_up ? "admin-down" : (ws.state == WifiLinkState::Up ? "up" : "down");
+    char ip_s[16], mask_s[16], gw_s[16], dns1_s[16], dns2_s[16];
+    if (ws.ip != 0) dslam::format_ipv4(ws.ip, ip_s, sizeof(ip_s));
+    else std::snprintf(ip_s, sizeof(ip_s), "unassigned");
+    dslam::format_ipv4(ws.netmask, mask_s, sizeof(mask_s));
+    dslam::format_ipv4(ws.gateway, gw_s, sizeof(gw_s));
+    dslam::format_ipv4(ws.dns1, dns1_s, sizeof(dns1_s));
+    dslam::format_ipv4(ws.dns2, dns2_s, sizeof(dns2_s));
+
+    if (brief) {
+        write_fmt("%-10s %-7s %-11s %-9s %-19s %s\r\n",
+                  "Wlan0", "Uplink", admin_s,
+                  ws.state == WifiLinkState::Up ? "Up" : "Down",
+                  ip_s, wifi_cfg_.ssid[0] ? wifi_cfg_.ssid : "(no ssid)");
+        return;
+    }
+    if (counters) {
+        write_fmt("Wlan0 Wi-Fi Uplink Counters:\r\n"
+                  "  Connect attempts : %lu\r\n"
+                  "  RX IPv4 packets  : %lu\r\n"
+                  "  TX IPv4 packets  : %lu\r\n"
+                  "  TX drops         : %lu\r\n",
+                  static_cast<unsigned long>(ws.connect_attempts),
+                  static_cast<unsigned long>(ws.rx_ip_pkts),
+                  static_cast<unsigned long>(ws.tx_ip_pkts),
+                  static_cast<unsigned long>(ws.tx_drops));
+        return;
+    }
+    write_fmt("Wlan0 is %s, line protocol is %s\r\n"
+              "  Hardware is CYW43439 Wi-Fi STA, address is %02x:%02x:%02x:%02x:%02x:%02x\r\n"
+              "  SSID             : %s (%s)\r\n"
+              "  Signal RSSI      : %ld dBm\r\n"
+              "  IPv4 (DHCP)      : %s / %s\r\n"
+              "  Gateway          : %s\r\n"
+              "  DNS servers      : %s, %s\r\n"
+              "  Packets RX / TX  : %lu / %lu (drops %lu)\r\n",
+              !wifi_cfg_.admin_up ? "administratively down" : (have ? wifi_link_state_name(ws.state) : "down"),
+              ws.state == WifiLinkState::Up ? "up" : "down",
+              ws.mac[0], ws.mac[1], ws.mac[2], ws.mac[3], ws.mac[4], ws.mac[5],
+              wifi_cfg_.ssid[0] ? wifi_cfg_.ssid : "(not configured)",
+              wifi_cfg_.psk[0] ? "WPA2-PSK" : "open",
+              static_cast<long>(ws.rssi_dbm),
+              ip_s, mask_s, gw_s, dns1_s, dns2_s,
+              static_cast<unsigned long>(ws.rx_ip_pkts),
+              static_cast<unsigned long>(ws.tx_ip_pkts),
+              static_cast<unsigned long>(ws.tx_drops));
+}
+
+void SerialConsole::cli_print_config_block(const char* host, const ModemConfig& cfg,
+                                           const WifiConfig& wifi, const dslam::DslamConfig& dslam, bool brief) {
     write_str("!\r\n");
     if (!brief || std::strcmp(host, default_node_name_) != 0) {
         write_fmt("hostname %s\r\n!\r\n", host);
     }
-    cli_print_interfaces(cfg, brief);
+    if (default_role_ != NodeRole::Slave) {
+        bool has_default_user = false;
+        bool default_user_matches = false;
+        for (size_t i = 0; i < dslam::kMaxPppAccounts; ++i) {
+            if (!dslam.accounts[i].active()) continue;
+            if (std::strcmp(dslam.accounts[i].username, dslam::kDefaultPppUser) == 0) {
+                has_default_user = true;
+                default_user_matches = (std::strcmp(dslam.accounts[i].password, dslam::kDefaultPppPass) == 0);
+            }
+        }
+        bool emitted_user = false;
+        if (!has_default_user) {
+            write_fmt("no username %s\r\n", dslam::kDefaultPppUser);
+            emitted_user = true;
+        }
+        for (size_t i = 0; i < dslam::kMaxPppAccounts; ++i) {
+            if (!dslam.accounts[i].active()) continue;
+            const bool is_def = (std::strcmp(dslam.accounts[i].username, dslam::kDefaultPppUser) == 0) && default_user_matches;
+            if (!brief || !is_def) {
+                write_fmt("username %s password %s\r\n",
+                          dslam.accounts[i].username, dslam.accounts[i].password);
+                emitted_user = true;
+            }
+        }
+        if (emitted_user) write_str("!\r\n");
+    }
+    cli_print_interfaces(cfg, dslam, brief);
+    if (default_role_ != NodeRole::Slave) {
+        write_str("!\r\n");
+        cli_print_wlan_interface(wifi, brief);
+    }
     write_str("!\r\nend\r\n");
 }
 
-void SerialConsole::cli_print_interfaces(const ModemConfig& cfg, bool brief) {
+void SerialConsole::cli_print_wlan_interface(const WifiConfig& wifi, bool brief) {
+    write_str("interface Wlan0\r\n");
+    if (wifi.ssid[0]) {
+        write_fmt(" ssid %s\r\n", wifi.ssid);
+    }
+    if (wifi.psk[0]) {
+        write_fmt(" wpa-psk %s\r\n", wifi.psk);
+    }
+    if (!brief || wifi.admin_up) {
+        write_fmt(" %sshutdown\r\n", wifi.admin_up ? "no " : "");
+    }
+}
+
+void SerialConsole::cli_print_interfaces(const ModemConfig& cfg, const dslam::DslamConfig& dslam, bool brief) {
     ModemConfig def{};
     def.role = default_role_;
     def.operating_mode = (default_role_ == NodeRole::Slave)
@@ -2213,9 +2955,90 @@ void SerialConsole::cli_print_interfaces(const ModemConfig& cfg, bool brief) {
     if (!brief || cfg.stats_interval_us != def.stats_interval_us) {
         write_fmt(" dsl stats-interval %lu\r\n", static_cast<unsigned long>(cfg.stats_interval_us / 1000u));
     }
+    if (is_master) {
+        if (!brief || dslam.vpi != 8 || dslam.vci != 35) {
+            write_fmt(" pvc %u/%u\r\n", static_cast<unsigned>(dslam.vpi), static_cast<unsigned>(dslam.vci));
+        }
+        if (!brief || dslam.encap != dslam::AtmEncap::Auto) {
+            write_fmt(" encapsulation %s\r\n", dslam::atm_encap_name(dslam.encap));
+        }
+        char ipbuf[16];
+        if (!brief || dslam.local_ip != dslam::kDefaultLocalIp) {
+            dslam::format_ipv4(dslam.local_ip, ipbuf, sizeof(ipbuf));
+            write_fmt(" pppoe local-ip %s\r\n", ipbuf);
+        }
+        if (!brief || dslam.peer_ip != dslam::kDefaultPeerIp) {
+            dslam::format_ipv4(dslam.peer_ip, ipbuf, sizeof(ipbuf));
+            write_fmt(" pppoe peer-ip %s\r\n", ipbuf);
+        }
+    }
     if (!brief || !cfg.admin_up) {
         write_fmt(" %sshutdown\r\n", cfg.admin_up ? "no " : "");
     }
+}
+
+void SerialConsole::cli_start_ip_ping(uint32_t dst_ip, uint8_t count, uint64_t now_us) {
+    if (!net_ops_.send_icmp_echo) {
+        write_str("% ICMP ping is not available on this target.\r\n");
+        return;
+    }
+    ip_ping_active_ = true;
+    ip_ping_waiting_ = false;
+    ip_ping_dst_ = dst_ip;
+    ip_ping_total_ = count;
+    ip_ping_sent_ = 0;
+    ip_ping_ok_ = 0;
+    ip_ping_id_ = static_cast<uint16_t>((ip_ping_id_ + 1u) | 0x4000u);
+    ip_ping_seq_ = 0;
+    ip_ping_rtt_min_ms_ = 0;
+    ip_ping_rtt_max_ms_ = 0;
+    ip_ping_rtt_sum_ms_ = 0;
+    ip_ping_next_send_us_ = now_us;
+    char ip_s[16];
+    dslam::format_ipv4(dst_ip, ip_s, sizeof(ip_s));
+    write_fmt("Type escape sequence to abort.\r\n"
+              "Sending %u, 60-byte ICMP Echos to %s, timeout is 1 second:\r\n",
+              static_cast<unsigned>(count), ip_s);
+    cli_send_next_ip_ping(now_us);
+}
+
+void SerialConsole::cli_send_next_ip_ping(uint64_t now_us) {
+    ++ip_ping_sent_;
+    ++ip_ping_seq_;
+    ip_ping_sent_us_ = now_us;
+    ip_ping_waiting_ = true;
+    if (!net_ops_.send_icmp_echo(ip_ping_dst_, ip_ping_id_, ip_ping_seq_, now_us, net_ops_.user)) {
+        ip_ping_waiting_ = false;
+        if (monitor_view_ == MonitorView::None) write_str(".");
+        if (ip_ping_sent_ >= ip_ping_total_) {
+            cli_finish_ip_ping(now_us, false);
+        } else {
+            ip_ping_next_send_us_ = now_us + 250000ULL;
+        }
+    }
+}
+
+void SerialConsole::cli_finish_ip_ping(uint64_t now_us, bool aborted) {
+    ip_ping_active_ = false;
+    ip_ping_waiting_ = false;
+    write_str("\r\n");
+    uint8_t sent = ip_ping_sent_ > 0 ? ip_ping_sent_ : 1;
+    uint32_t pct = (static_cast<uint32_t>(ip_ping_ok_) * 100u) / static_cast<uint32_t>(sent);
+    if (ip_ping_ok_ > 0) {
+        uint32_t avg = ip_ping_rtt_sum_ms_ / ip_ping_ok_;
+        write_fmt("Success rate is %lu percent (%u/%u), round-trip min/avg/max = %lu/%lu/%lu ms%s\r\n",
+                  static_cast<unsigned long>(pct),
+                  static_cast<unsigned>(ip_ping_ok_), static_cast<unsigned>(ip_ping_sent_),
+                  static_cast<unsigned long>(ip_ping_rtt_min_ms_),
+                  static_cast<unsigned long>(avg),
+                  static_cast<unsigned long>(ip_ping_rtt_max_ms_),
+                  aborted ? " (aborted)" : "");
+    } else {
+        write_fmt("Success rate is 0 percent (0/%u)%s\r\n",
+                  static_cast<unsigned>(ip_ping_sent_),
+                  aborted ? " (aborted)" : "");
+    }
+    (void)now_us;
 }
 
 void SerialConsole::cli_start_ping(uint8_t count, uint64_t now_us) {

@@ -130,10 +130,17 @@ struct G992Telemetry {
 };
 
 using HostRxCallback = void (*)(const uint8_t* data, size_t len, void* user);
+using RawAtmRxCallback = void (*)(const uint8_t cell[kAtmCellBytes], void* user);
+using RawAtmTxCallback = bool (*)(uint8_t out_cell[kAtmCellBytes], void* user);
 
 class G992Modem {
 public:
     void init(const G992Config& cfg, HostRxCallback rx_cb = nullptr, void* rx_user = nullptr);
+    void set_raw_atm_callbacks(RawAtmRxCallback rx_cb, RawAtmTxCallback tx_cb, void* user = nullptr) {
+        raw_atm_rx_cb_ = rx_cb;
+        raw_atm_tx_cb_ = tx_cb;
+        raw_atm_user_ = user;
+    }
     void reset();
     void retrain();
     void set_config(const G992Config& cfg);
@@ -529,6 +536,10 @@ private:
     size_t tx_atm_pos_ = kAtmCellBytes;
 
     // User cell queue
+    void fill_next_tx_atm_cell();
+    RawAtmRxCallback raw_atm_rx_cb_ = nullptr;
+    RawAtmTxCallback raw_atm_tx_cb_ = nullptr;
+    void* raw_atm_user_ = nullptr;
     uint8_t user_tx_q_[kUserCellQueueDepth][kAtmPayloadBytes] = {};
     size_t user_tx_head_ = 0;
     size_t user_tx_tail_ = 0;

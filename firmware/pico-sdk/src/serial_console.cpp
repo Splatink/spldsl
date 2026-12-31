@@ -55,7 +55,7 @@ SerialConsole::SerialConsole(const char* default_node_name, NodeRole default_rol
     dsl_cfg_.phy_mode = PhyMode::Dmt;
     phy_.live_cfg = dsl_cfg_;
     phy_.active_mode = OperatingMode::Glite;
-    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_).crc32;
+    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_, wifi_cfg_, dslam_cfg_).crc32;
 }
 
 void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
@@ -64,6 +64,8 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
         std::snprintf(hostname_, sizeof(hostname_), "%s", cfg.hostname);
     }
     dsl_cfg_ = cfg.to_modem_config();
+    wifi_cfg_ = cfg.to_wifi_config();
+    dslam_cfg_ = cfg.to_dslam_config();
     // Node role is fixed per board at build time.
     dsl_cfg_.role = default_role_;
     if (default_role_ == NodeRole::Master && dsl_cfg_.operating_mode == OperatingMode::Auto) {
@@ -81,7 +83,36 @@ void SerialConsole::apply_persisted_config(const PersistedConfig& cfg) {
     phy_.active_mode = (dsl_cfg_.operating_mode == OperatingMode::Auto)
                            ? OperatingMode::Glite
                            : dsl_cfg_.operating_mode;
-    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_).crc32;
+    saved_crc_ = PersistedConfig::from_state(hostname_, dsl_cfg_, wifi_cfg_, dslam_cfg_).crc32;
+}
+
+void SerialConsole::on_net_log(const char* msg, uint64_t now_us) {
+    if (!msg || !msg[0]) return;
+    add_log(now_us, "%s", msg);
+    if (session_active_ && cli_term_monitor_ && monitor_view_ == MonitorView::None &&
+        !ping_active_ && !ip_ping_active_ && !dial_active_) {
+        cli_async_notify("%s", msg);
+    }
+}
+
+void SerialConsole::on_icmp_reply(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t /*ttl*/, uint64_t now_us) {
+    if (!ip_ping_active_ || !ip_ping_waiting_) return;
+    if (src_ip != ip_ping_dst_ || id != ip_ping_id_ || seq != ip_ping_seq_) return;
+    ip_ping_waiting_ = false;
+    ++ip_ping_ok_;
+    uint32_t rtt_ms = (now_us >= ip_ping_sent_us_)
+                          ? static_cast<uint32_t>((now_us - ip_ping_sent_us_) / 1000ULL)
+                          : 0;
+    if (ip_ping_ok_ == 1 || rtt_ms < ip_ping_rtt_min_ms_) ip_ping_rtt_min_ms_ = rtt_ms;
+    if (rtt_ms > ip_ping_rtt_max_ms_) ip_ping_rtt_max_ms_ = rtt_ms;
+    ip_ping_rtt_sum_ms_ += rtt_ms;
+    if (monitor_view_ == MonitorView::None) write_str("!");
+    if (ip_ping_sent_ >= ip_ping_total_) {
+        cli_finish_ip_ping(now_us, false);
+        if (session_active_ && monitor_view_ == MonitorView::None) cli_print_prompt();
+    } else {
+        ip_ping_next_send_us_ = now_us + 250000ULL;
+    }
 }
 
 void SerialConsole::write_raw(const uint8_t* data, size_t len) {
@@ -395,6 +426,8 @@ void SerialConsole::on_usb_disconnected() {
     monitor_view_ = MonitorView::None;
     ping_active_ = false;
     ping_waiting_ack_ = false;
+    ip_ping_active_ = false;
+    ip_ping_waiting_ = false;
     dial_active_ = false;
     dial_acked_ = false;
     retrain_test_active_ = false;
@@ -467,6 +500,20 @@ void SerialConsole::on_rx_packet(const uint8_t* data, size_t len, uint64_t now_u
                 }
             } else if (!ping_waiting_ack_ && ping_sent_ < ping_total_ && now_us >= ping_next_send_us_) {
                 cli_send_next_ping(now_us);
+            }
+        }
+        if (ip_ping_active_) {
+            if (ip_ping_waiting_ && now_us >= ip_ping_sent_us_ + 1000000ULL) {
+                ip_ping_waiting_ = false;
+                if (monitor_view_ == MonitorView::None) write_str(".");
+                if (ip_ping_sent_ >= ip_ping_total_) {
+                    cli_finish_ip_ping(now_us, false);
+                    if (session_active_ && monitor_view_ == MonitorView::None) cli_print_prompt();
+                } else {
+                    ip_ping_next_send_us_ = now_us + 250000ULL;
+                }
+            } else if (!ip_ping_waiting_ && ip_ping_sent_ < ip_ping_total_ && now_us >= ip_ping_next_send_us_) {
+                cli_send_next_ip_ping(now_us);
             }
         }
         if (dial_active_) {
@@ -665,6 +712,20 @@ void SerialConsole::tick(uint64_t now_us, bool usb_connected) {
                 cli_send_next_ping(now_us);
             }
         }
+        if (ip_ping_active_) {
+            if (ip_ping_waiting_ && now_us >= ip_ping_sent_us_ + 1000000ULL) {
+                ip_ping_waiting_ = false;
+                if (monitor_view_ == MonitorView::None) write_str(".");
+                if (ip_ping_sent_ >= ip_ping_total_) {
+                    cli_finish_ip_ping(now_us, false);
+                    if (session_active_ && monitor_view_ == MonitorView::None) cli_print_prompt();
+                } else {
+                    ip_ping_next_send_us_ = now_us + 250000ULL;
+                }
+            } else if (!ip_ping_waiting_ && ip_ping_sent_ < ip_ping_total_ && now_us >= ip_ping_next_send_us_) {
+                cli_send_next_ip_ping(now_us);
+            }
+        }
         if (dial_active_) {
             if (!dial_acked_ && now_us >= dial_start_us_ + 2000000ULL) {
                 if (monitor_view_ == MonitorView::None) write_str(".");
@@ -723,6 +784,8 @@ void SerialConsole::end_session() {
     }
     ping_active_ = false;
     ping_waiting_ack_ = false;
+    ip_ping_active_ = false;
+    ip_ping_waiting_ = false;
     dial_active_ = false;
     dial_acked_ = false;
     retrain_test_active_ = false;
