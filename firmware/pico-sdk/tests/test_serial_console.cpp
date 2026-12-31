@@ -484,7 +484,7 @@ void test_cisco_cli() {
     // Restore defaults and verify `show running-config brief` omits default lines
     feed_str(console, "default\r", t);
     assert(console.dsl_config().admin_up);
-    assert(console.dsl_config().snr_margin_db == 2);
+    assert(console.dsl_config().snr_margin_db == 4);
     assert(console.dsl_config().max_mod_bits == 6);
     assert(console.dsl_config().sra_enabled);
     assert(console.dsl_config().tone_mask == kDefaultToneMask);

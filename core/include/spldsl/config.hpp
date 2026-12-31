@@ -190,7 +190,7 @@ struct ModemConfig {
     uint32_t tdd_slot_us = 120000;       // Upper bound for training and adaptive Showtime retries
     uint32_t stats_interval_us = 250000; // 4 Hz BLE telemetry updates
     bool admin_up = true;                // Interface admin state (no shutdown / shutdown)
-    uint8_t snr_margin_db = 2;           // Baseline target SNR margin (0..12 dB)
+    uint8_t snr_margin_db = 4;           // Baseline target SNR margin (0..12 dB)
     uint8_t max_mod_bits = 6;            // Max constellation order per tone (1, 2, 4, 6)
     bool sra_enabled = true;             // Showtime Seamless Rate Adaptation (bit-swapping)
     uint32_t tone_mask = kDefaultToneMask; // Allowed data tone bitmask (bits 2..29)

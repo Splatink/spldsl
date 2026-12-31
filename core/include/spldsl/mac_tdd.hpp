@@ -184,7 +184,7 @@ private:
     bool update_active_voice_codec(uint64_t now_us, bool crc_stress);
 
     ModemConfig cfg_;
-    uint8_t peer_snr_margin_db_ = 2;
+    uint8_t peer_snr_margin_db_ = 4;
     uint8_t peer_max_mod_bits_ = 6;
     uint32_t peer_tone_mask_ = kDefaultToneMask;
     VoiceCodec active_voice_codec_ = VoiceCodec::None;

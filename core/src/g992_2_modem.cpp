@@ -167,7 +167,7 @@ static inline uint8_t clamp_bits_cap(uint8_t v) {
 }
 
 static constexpr float SPLDSL_RAM_DATA("g992_qam_thresh") kQamThreshDb[9] = {
-    0.0f, 0.0f, 9.5f, 12.5f, 16.5f, 20.0f, 23.5f, 27.0f, 30.5f
+    0.0f, 0.0f, 11.5f, 15.5f, 19.0f, 22.5f, 25.5f, 28.5f, 31.5f
 };
 
 static inline uint8_t snr_to_bits(float snr_db, uint8_t target_margin_db, uint8_t max_bits) {
@@ -456,7 +456,7 @@ void G992Modem::build_rate_options() {
         us_des[0] = 8;  us_des[1] = 6;  us_des[2] = 4; us_des[3] = 2;
         for (int i = 0; i < 4; ++i) { ds_r_opt[i] = r_req; us_r_opt[i] = r_req; }
     }
-    uint8_t min_ds = narrow ? 1 : 2, min_us = 1;
+    uint8_t min_ds = 1, min_us = 1;
 
     for (int i = 0; i < 4; ++i) {
         RateOption& o = rates_c1_[i];
@@ -530,7 +530,7 @@ void SPLDSL_RAM_FUNC(G992Modem::update_rate_options_ra)() {
     };
 
     uint8_t ds_bi[4], ds_r[4], us_bi[4], us_r[4];
-    const uint8_t min_ds = narrow ? 1u : 2u;
+    const uint8_t min_ds = 1u;
     const uint8_t min_us = 1u;
     if (ds_supported >= 16u) {
         pick_dir(ds_supported, min_ds, ds_bi, ds_r);
@@ -1036,7 +1036,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                 return;
             }
             const size_t step = cp_acquire_syms_ - 3u;
-            const size_t r_start = step * 8u;
+            const size_t r_start = step * 4u;
             auto corr_sym = [&](size_t st) -> int64_t {
                 int32_t di = 0, dq = 0;
 #if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP == 1)
@@ -1058,7 +1058,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                 return static_cast<int64_t>(di) * static_cast<int64_t>(di) +
                        static_cast<int64_t>(dq) * static_cast<int64_t>(dq);
             };
-            for (size_t k = 0; k < 8u; ++k) {
+            for (size_t k = 0; k < 4u; ++k) {
                 const size_t r = r_start + k;
                 if (r >= sym_len) break;
                 const size_t st0 = sym_len + r + kRx414Cp;
@@ -1066,7 +1066,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                 cp_corr_acc_[r] = corr_sym(st0) + corr_sym(st1);
             }
             ++cp_acquire_syms_;
-            if ((step + 1u) * 8u >= sym_len) {
+            if ((step + 1u) * 4u >= sym_len) {
                 size_t best_r = 0;
                 int64_t best = -1;
                 for (size_t r = 0; r < sym_len; ++r) {
@@ -1110,7 +1110,13 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                 return;
             }
             if (rx_sym_offset_ < 0) {
-                rx_414_extra_symbol_ = true;
+                // During Showtime, defer the extra RX symbol until the next cached TX sync
+                // symbol (sf_sym_tx_ == kSuperframeDataSyms) while raw_hist_ still has
+                // headroom so double-RX never exceeds the 246.377 us real-time budget.
+                const bool defer = (tx_state_ == InitState::Showtime &&
+                                    sf_sym_tx_ < kSuperframeDataSyms &&
+                                    rx_sym_offset_ > -96);
+                if (!defer) rx_414_extra_symbol_ = true;
             }
         }
         process_rx_414_cp_window(out_tones);
@@ -1334,7 +1340,10 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                     return;
                 }
                 if (rx_sym_offset_ < 0) {
-                    rx_414_extra_symbol_ = true;
+                    const bool defer = (tx_state_ == InitState::Showtime &&
+                                        sf_sym_tx_ < kSuperframeDataSyms &&
+                                        rx_sym_offset_ > -96);
+                    if (!defer) rx_414_extra_symbol_ = true;
                 }
             }
             process_rx_414_cp_window(out_tones);

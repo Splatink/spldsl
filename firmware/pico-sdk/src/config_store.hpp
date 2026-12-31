@@ -18,7 +18,7 @@ struct PersistedConfig {
     char hostname[kHostnameBytes] = {};
     uint8_t role = static_cast<uint8_t>(NodeRole::Master);
     uint8_t admin_up = 1;
-    uint8_t snr_margin_db = 2;
+    uint8_t snr_margin_db = 4;
     uint8_t max_mod_bits = 6;
     uint8_t sra_enabled = 1;
     uint8_t phy_mode = static_cast<uint8_t>(PhyMode::Dmt);
