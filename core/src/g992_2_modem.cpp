@@ -2377,40 +2377,39 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
                 sf_sym_rx_ = 0;
                 sf_rx_total_ = 0;
             } else {
-                // Keep unloaded tones phase-aligned and guard loaded QPSK tones against
-                // 90/180-deg quadrant slips using the known sync symbol phase (magnitude
-                // preserved so implementation-defined gsync amplitude never disturbs gain).
-                for (size_t k = rf; k <= rl; ++k) {
-                    if (k == rp) continue;
-                    const ComplexF e = showtime_sync_rx_[k];
-                    const float e2 = e.re * e.re + e.im * e.im;
-                    if (e2 < 0.25f) continue;
-                    const float yr = rx_tones[k].re * feq_showtime_[k].re - rx_tones[k].im * feq_showtime_[k].im;
-                    const float yi = rx_tones[k].re * feq_showtime_[k].im + rx_tones[k].im * feq_showtime_[k].re;
-                    const float re_p = yr * e.re + yi * e.im;
-                    const float im_p = yi * e.re - yr * e.im;
-                    const float p2 = re_p * re_p + im_p * im_p;
-                    if (p2 < 1e-6f) continue;
-                    const bool unloaded = (bits_rx_[k] < kMinToneBits);
-                    const bool quadrant_slip = (re_p <= 0.0f || std::fabs(im_p) > re_p);
-                    const bool gentle_rr = (((k - rf) & 3u) == (sf_rx_total_ & 3u));
-                    if (unloaded || quadrant_slip || gentle_rr) {
-                        const float inv_e2 = 1.0f / e2;
-                        const float hr = (rx_tones[k].re * e.re + rx_tones[k].im * e.im) * inv_e2;
-                        const float hi = (rx_tones[k].im * e.re - rx_tones[k].re * e.im) * inv_e2;
-                        const float hm2 = hr * hr + hi * hi;
-                        const float cur2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
-                        if (hm2 > 1e-6f && cur2 > 1e-6f) {
-                            const float sc = std::sqrt(cur2 / hm2);
-                            const float a = unloaded ? 0.15f : (quadrant_slip ? 0.50f : 0.05f);
-                            h_est_[k].re = (1.0f - a) * h_est_[k].re + a * (hr * sc);
-                            h_est_[k].im = (1.0f - a) * h_est_[k].im + a * (hi * sc);
-                            const float m2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
-                            if (m2 > 1e-6f) {
-                                const float inv_m2 = 1.0f / m2;
-                                feq_showtime_[k] = {h_est_[k].re * inv_m2, -h_est_[k].im * inv_m2};
-                                feq_scaled_[k] = {feq_showtime_[k].re * inv_gain_rx_[k],
-                                                  feq_showtime_[k].im * inv_gain_rx_[k]};
+                // On 414 kHz hardware, keep h_est_/feq_showtime_ frozen to the R-MEDLEY
+                // reference so per-tone FEQ adaptation cannot absorb a linear phase slope
+                // and silently walk the FFT window out of the 6-sample cyclic prefix.
+                if (!cfg_.rx_414k) {
+                    for (size_t k = rf; k <= rl; ++k) {
+                        if (k == rp) continue;
+                        const ComplexF e = showtime_sync_rx_[k];
+                        const float e2 = e.re * e.re + e.im * e.im;
+                        if (e2 < 0.25f) continue;
+                        const float yr = rx_tones[k].re * feq_showtime_[k].re - rx_tones[k].im * feq_showtime_[k].im;
+                        const float yi = rx_tones[k].re * feq_showtime_[k].im + rx_tones[k].im * feq_showtime_[k].re;
+                        const float re_p = yr * e.re + yi * e.im;
+                        const float im_p = yi * e.re - yr * e.im;
+                        const float p2 = re_p * re_p + im_p * im_p;
+                        if (p2 < 1e-6f) continue;
+                        if (bits_rx_[k] < kMinToneBits || re_p <= 0.0f || std::fabs(im_p) > re_p) {
+                            const float inv_e2 = 1.0f / e2;
+                            const float hr = (rx_tones[k].re * e.re + rx_tones[k].im * e.im) * inv_e2;
+                            const float hi = (rx_tones[k].im * e.re - rx_tones[k].re * e.im) * inv_e2;
+                            const float hm2 = hr * hr + hi * hi;
+                            const float cur2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
+                            if (hm2 > 1e-6f && cur2 > 1e-6f) {
+                                const float sc = std::sqrt(cur2 / hm2);
+                                const float a = (bits_rx_[k] < kMinToneBits) ? 0.15f : 0.50f;
+                                h_est_[k].re = (1.0f - a) * h_est_[k].re + a * (hr * sc);
+                                h_est_[k].im = (1.0f - a) * h_est_[k].im + a * (hi * sc);
+                                const float m2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
+                                if (m2 > 1e-6f) {
+                                    const float inv_m2 = 1.0f / m2;
+                                    feq_showtime_[k] = {h_est_[k].re * inv_m2, -h_est_[k].im * inv_m2};
+                                    feq_scaled_[k] = {feq_showtime_[k].re * inv_gain_rx_[k],
+                                                      feq_showtime_[k].im * inv_gain_rx_[k]};
+                                }
                             }
                         }
                     }
@@ -2458,7 +2457,6 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
     float dd_im_acc = 0.0f, dd_re_acc = 0.0f;
     const bool run_pll = rx_showtime_locked_ && cfg_.rx_414k && ((rx_syms_ & 7u) == 0u);
     const size_t n_rx_loaded = rx_loaded_count_;
-    const size_t feq_upd_li = n_rx_loaded ? (rx_syms_ % n_rx_loaded) : 0u;
     for (size_t li = 0; li < n_rx_loaded; ++li) {
         const size_t k = rx_loaded_k_[li];
         const uint8_t nb = rx_loaded_nb_[li];
@@ -2467,7 +2465,7 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
             rx_tones[k].re * fs.re - rx_tones[k].im * fs.im,
             rx_tones[k].re * fs.im + rx_tones[k].im * fs.re
         };
-        const bool need_ref = run_pll || (rx_showtime_locked_ && (!cfg_.rx_414k || li == feq_upd_li));
+        const bool need_ref = run_pll || (rx_showtime_locked_ && !cfg_.rx_414k);
         ComplexF ref{};
         uint16_t val = 0;
         if (nb == 2u) {
@@ -2528,12 +2526,10 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
                 dd_im_acc += fk * (pt.im * ref.re - pt.re * ref.im);
                 dd_re_acc += fk * fk * (pt.re * ref.re + pt.im * ref.im);
             }
-            // Update 1 tone FEQ per symbol in round-robin on 414 kHz hardware to avoid
-            // per-tone float divides on every symbol while keeping smooth FEQ tracking.
-            // Gate on decision confidence and clamp |h_est| to [0.5, 2.0] * MEDLEY reference
-            // so rare noise bursts / quadrant flips can never collapse |h_est| toward zero
-            // and blow up |feq_showtime_|.
-            if (!cfg_.rx_414k || li == feq_upd_li) {
+            // On 414 kHz hardware, keep feq_showtime_ frozen to the R-MEDLEY channel
+            // estimate while the coherent Type-II timing PLL (run_pll) tracks clock drift,
+            // preventing FEQ/PLL phase-slope competition from walking out of the 6-sample CP.
+            if (!cfg_.rx_414k) {
                 const float er = pt.re - ref.re;
                 const float ei = pt.im - ref.im;
                 const float ref2 = ref.re * ref.re + ref.im * ref.im;
