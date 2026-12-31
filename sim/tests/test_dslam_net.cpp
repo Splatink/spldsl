@@ -534,7 +534,7 @@ void test_napt_tcp_udp_icmp_and_mss() {
     assert(nat_syn[8] == 63); // TTL decremented
     const uint16_t mapped_port = rd16(&nat_syn[20]);
     assert(mapped_port >= 49152);
-    assert(rd16(&nat_syn[42]) == 1412); // MSS clamped conservatively (1492 - 80)!
+    assert(rd16(&nat_syn[42]) == 1024); // MSS clamped to <= 1024 B!
     assert(full_csum(nat_syn.data(), 20) == 0);
     assert(l4_csum(nat_syn.data(), nat_syn.size()) == 0);
 
@@ -564,7 +564,7 @@ void test_napt_tcp_udp_icmp_and_mss() {
     assert(rd32(in_sa + 12) == 0x01010101u);
     assert(rd32(in_sa + 16) == kDefaultPeerIp);
     assert(rd16(in_sa + 22) == 50000);
-    assert(rd16(in_sa + 43) == 1412);
+    assert(rd16(in_sa + 43) == 1024);
     assert(full_csum(in_sa, 20) == 0);
     assert(l4_csum(in_sa, 48) == 0);
 

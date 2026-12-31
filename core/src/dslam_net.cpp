@@ -589,26 +589,75 @@ bool DslamNet::send_eth_frame(const uint8_t dst_mac[6], uint16_t ethertype,
 
 bool DslamNet::send_pppoe_frame(uint16_t ethertype, uint8_t code, uint16_t session_id,
                                 const uint8_t* payload, size_t len, size_t reserve_cells) {
-    uint8_t buf[1510];
-    if (6 + len > sizeof(buf)) return false;
-    buf[0] = 0x11; // ver=1, type=1
-    buf[1] = code;
-    write_be16(buf + 2, session_id);
-    write_be16(buf + 4, static_cast<uint16_t>(len));
-    if (len > 0 && payload) {
-        std::memcpy(buf + 6, payload, len);
+    // Write directly into tx_sdu_buf_ (zero large stack buffers — Core 0's RP2350
+    // stack in scratch_y is only 4 KiB and is already ~1.2 KiB deep inside CYW43/lwIP).
+    const AtmEncap enc = (cfg_.encap == AtmEncap::Auto) ? active_encap_ : cfg_.encap;
+    const size_t hdr_len = (enc == AtmEncap::VcMux) ? 2 : 10;
+    const size_t raw_eth_len = 14 + 6 + len;
+    const size_t eth_len = (raw_eth_len < 60) ? 60 : raw_eth_len;
+    const size_t total_len = hdr_len + eth_len;
+    if (total_len > kMaxAal5SduBytes) return false;
+
+    if (enc == AtmEncap::VcMux) {
+        tx_sdu_buf_[0] = 0x00;
+        tx_sdu_buf_[1] = 0x00;
+    } else {
+        std::memcpy(tx_sdu_buf_, kRfc2684LlcNoFcs, 10);
     }
-    return send_eth_frame(peer_mac_, ethertype, buf, 6 + len, reserve_cells);
+    uint8_t* eth = tx_sdu_buf_ + hdr_len;
+    std::memcpy(eth, peer_mac_, 6);
+    std::memcpy(eth + 6, cfg_.ac_mac, 6);
+    write_be16(eth + 12, ethertype);
+
+    uint8_t* pppoe = eth + 14;
+    pppoe[0] = 0x11; // ver=1, type=1
+    pppoe[1] = code;
+    write_be16(pppoe + 2, session_id);
+    write_be16(pppoe + 4, static_cast<uint16_t>(len));
+    if (len > 0 && payload) {
+        std::memcpy(pppoe + 6, payload, len);
+    }
+    if (eth_len > raw_eth_len) {
+        std::memset(eth + raw_eth_len, 0, eth_len - raw_eth_len);
+    }
+    return send_aal5_sdu(tx_sdu_buf_, total_len, reserve_cells);
 }
 
 bool DslamNet::send_ppp_packet(uint16_t proto, const uint8_t* data, size_t len, size_t reserve_cells) {
     if (session_id_ == 0 || 2 + len > 1502) return false;
-    uint8_t buf[1504];
-    write_be16(buf, proto);
-    if (len > 0 && data) {
-        std::memcpy(buf + 2, data, len);
+    // Assemble RFC 2684 + Ethernet + PPPoE + PPP directly in tx_sdu_buf_ with zero stack copies.
+    const AtmEncap enc = (cfg_.encap == AtmEncap::Auto) ? active_encap_ : cfg_.encap;
+    const size_t hdr_len = (enc == AtmEncap::VcMux) ? 2 : 10;
+    const size_t pppoe_pay_len = 2 + len;
+    const size_t raw_eth_len = 14 + 6 + pppoe_pay_len;
+    const size_t eth_len = (raw_eth_len < 60) ? 60 : raw_eth_len;
+    const size_t total_len = hdr_len + eth_len;
+    if (total_len > kMaxAal5SduBytes) return false;
+
+    if (enc == AtmEncap::VcMux) {
+        tx_sdu_buf_[0] = 0x00;
+        tx_sdu_buf_[1] = 0x00;
+    } else {
+        std::memcpy(tx_sdu_buf_, kRfc2684LlcNoFcs, 10);
     }
-    return send_pppoe_frame(kEthTypePppoeSess, kPppoeCodeSession, session_id_, buf, 2 + len, reserve_cells);
+    uint8_t* eth = tx_sdu_buf_ + hdr_len;
+    std::memcpy(eth, peer_mac_, 6);
+    std::memcpy(eth + 6, cfg_.ac_mac, 6);
+    write_be16(eth + 12, kEthTypePppoeSess);
+
+    uint8_t* pppoe = eth + 14;
+    pppoe[0] = 0x11;
+    pppoe[1] = kPppoeCodeSession;
+    write_be16(pppoe + 2, session_id_);
+    write_be16(pppoe + 4, static_cast<uint16_t>(pppoe_pay_len));
+    write_be16(pppoe + 6, proto);
+    if (len > 0 && data) {
+        std::memcpy(pppoe + 8, data, len);
+    }
+    if (eth_len > raw_eth_len) {
+        std::memset(eth + raw_eth_len, 0, eth_len - raw_eth_len);
+    }
+    return send_aal5_sdu(tx_sdu_buf_, total_len, reserve_cells);
 }
 
 void DslamNet::reset_ppp_session(bool keep_discovery) {
@@ -1597,6 +1646,7 @@ bool DslamNet::send_ipv4_to_pppoe(const uint8_t* pkt, size_t len) {
     const size_t reserve = (len <= 160) ? kCtrlReserveCells : kBulkReserveCells;
     if (send_ppp_packet(kPppProtoIp, pkt, len, reserve)) {
         ++stats_.ppp_ip_tx;
+        if (len > stats_.max_ip_tx_len) stats_.max_ip_tx_len = static_cast<uint16_t>(len);
         return true;
     }
     return false;
@@ -1609,13 +1659,38 @@ bool DslamNet::send_ipv4_fragmented_to_pppoe(const uint8_t* pkt, size_t len, uin
     const size_t max_payload = (static_cast<size_t>(peer_mru_ - ihl)) & ~static_cast<size_t>(7u);
     if (max_payload < 8) return false;
 
+    const AtmEncap enc = (cfg_.encap == AtmEncap::Auto) ? active_encap_ : cfg_.encap;
+    const size_t hdr_len = (enc == AtmEncap::VcMux) ? 2 : 10;
     const size_t data_len = len - ihl;
-    uint8_t frag[1500];
     size_t offset = 0;
     while (offset < data_len) {
         const size_t chunk = std::min<size_t>(max_payload, data_len - offset);
         const bool more = (offset + chunk < data_len);
         const size_t flen = static_cast<size_t>(ihl) + chunk;
+        const size_t pppoe_pay_len = 2 + flen;
+        const size_t raw_eth_len = 14 + 6 + pppoe_pay_len;
+        const size_t eth_len = (raw_eth_len < 60) ? 60 : raw_eth_len;
+        const size_t total_len = hdr_len + eth_len;
+        if (total_len > kMaxAal5SduBytes) return false;
+
+        if (enc == AtmEncap::VcMux) {
+            tx_sdu_buf_[0] = 0x00;
+            tx_sdu_buf_[1] = 0x00;
+        } else {
+            std::memcpy(tx_sdu_buf_, kRfc2684LlcNoFcs, 10);
+        }
+        uint8_t* eth = tx_sdu_buf_ + hdr_len;
+        std::memcpy(eth, peer_mac_, 6);
+        std::memcpy(eth + 6, cfg_.ac_mac, 6);
+        write_be16(eth + 12, kEthTypePppoeSess);
+        uint8_t* pppoe = eth + 14;
+        pppoe[0] = 0x11;
+        pppoe[1] = kPppoeCodeSession;
+        write_be16(pppoe + 2, session_id_);
+        write_be16(pppoe + 4, static_cast<uint16_t>(pppoe_pay_len));
+        write_be16(pppoe + 6, kPppProtoIp);
+
+        uint8_t* frag = pppoe + 8;
         std::memcpy(frag, pkt, ihl);
         std::memcpy(frag + ihl, pkt + ihl + offset, chunk);
         write_be16(frag + 2, static_cast<uint16_t>(flen));
@@ -1623,7 +1698,13 @@ bool DslamNet::send_ipv4_fragmented_to_pppoe(const uint8_t* pkt, size_t len, uin
         write_be16(frag + 6, fflags);
         write_be16(frag + 10, 0);
         write_be16(frag + 10, inet_checksum(frag, ihl));
-        if (!send_ipv4_to_pppoe(frag, flen)) return false;
+        if (eth_len > raw_eth_len) {
+            std::memset(eth + raw_eth_len, 0, eth_len - raw_eth_len);
+        }
+        const size_t reserve = (flen <= 160) ? kCtrlReserveCells : kBulkReserveCells;
+        if (!send_aal5_sdu(tx_sdu_buf_, total_len, reserve)) return false;
+        ++stats_.ppp_ip_tx;
+        if (flen > stats_.max_ip_tx_len) stats_.max_ip_tx_len = static_cast<uint16_t>(flen);
         offset += chunk;
     }
     return true;
@@ -1728,6 +1809,7 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
     if (inet_checksum(pkt, ihl) != 0) return;
 
     ++stats_.ppp_ip_rx;
+    if (total_len > stats_.max_ip_rx_len) stats_.max_ip_rx_len = total_len;
 
     const uint32_t src_ip = read_be32(pkt + 12);
     const uint32_t dst_ip = read_be32(pkt + 16);
@@ -1790,7 +1872,10 @@ void DslamNet::handle_ppp_ipv4(const uint8_t* pkt, size_t len, uint64_t now_us) 
 
         // Clamp TCP SYN MSS conservatively (peer_mru_ - 80, e.g. 1400 on MRU 1480) to leave
         // headroom for TCP Timestamp/SACK options and prevent PMTU blackholes on SSH/TLS.
-        const uint16_t max_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
+        // Clamp TCP SYN/SYN-ACK MSS to <= 1024 B (segments <= 1076 B / 23 ATM cells:
+        // safely below PPPoE/WireGuard/LTE/IPsec MTUs and higher survival over copper).
+        const uint16_t mru_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
+        const uint16_t max_mss = std::min<uint16_t>(mru_mss, 1024);
         clamp_tcp_mss(tx_ip_buf_, total_len, ihl, max_mss);
 
         // Rewrite src IP & src port and incrementally update IP + TCP checksums.
@@ -1956,7 +2041,10 @@ bool DslamNet::on_wan_rx_ipv4(const uint8_t* ip_pkt, size_t len, uint64_t now_us
         if (flags & 0x05u) entry->tcp_state = 2;
         else if ((flags & 0x12u) == 0x12u) entry->tcp_state = 1; // SYN-ACK
 
-        const uint16_t max_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
+        // Clamp TCP SYN/SYN-ACK MSS to <= 1024 B (segments <= 1076 B / 23 ATM cells:
+        // safely below PPPoE/WireGuard/LTE/IPsec MTUs and higher survival over copper).
+        const uint16_t mru_mss = (peer_mru_ > 80) ? static_cast<uint16_t>(peer_mru_ - 80) : 536;
+        const uint16_t max_mss = std::min<uint16_t>(mru_mss, 1024);
         clamp_tcp_mss(tx_ip_buf_, total_len, ihl, max_mss);
 
         write_be16(tcp + 2, entry->inner_port);

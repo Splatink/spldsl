@@ -116,6 +116,8 @@ struct DslamStats {
     uint32_t ipcp_rx = 0;
     uint32_t ppp_ip_rx = 0;
     uint32_t ppp_ip_tx = 0;
+    uint16_t max_ip_rx_len = 0;
+    uint16_t max_ip_tx_len = 0;
 
     // IPv4 / NAPT
     uint32_t ip_local_icmp = 0;

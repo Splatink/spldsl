@@ -2273,7 +2273,7 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   "  Authenticated    : %s (%s, MRU %u)\r\n"
                   "  Discovery        : PADI=%lu PADO=%lu PADR=%lu PADS=%lu PADT=%lu/%lu\r\n"
                   "  PPP control      : LCP=%lu Auth(ok/fail)=%lu/%lu IPCP=%lu\r\n"
-                  "  PPP IPv4         : rx=%lu tx=%lu local_icmp=%lu\r\n",
+                  "  PPP IPv4         : rx=%lu (max %u B) tx=%lu (max %u B) local_icmp=%lu\r\n",
                   dslam::ppp_state_name(dst.ppp_state),
                   static_cast<unsigned>(dst.session_id), up,
                   dst.peer_mac[0], dst.peer_mac[1], dst.peer_mac[2],
@@ -2293,7 +2293,9 @@ void SerialConsole::cli_execute_show(const char* const* toks, size_t ntoks, uint
                   static_cast<unsigned long>(dst.auth_fail),
                   static_cast<unsigned long>(dst.ipcp_rx),
                   static_cast<unsigned long>(dst.ppp_ip_rx),
+                  static_cast<unsigned>(dst.max_ip_rx_len),
                   static_cast<unsigned long>(dst.ppp_ip_tx),
+                  static_cast<unsigned>(dst.max_ip_tx_len),
                   static_cast<unsigned long>(dst.ip_local_icmp));
         return;
     }
