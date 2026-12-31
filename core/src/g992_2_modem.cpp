@@ -2358,9 +2358,12 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
             ey += yr * yr + yi * yi;
             ee += e2;
         }
-        // Equivalent to cosv > 0.70f without std::sqrt().
+        // Strict cos > 0.70 (0.49) during initial superframe acquisition prevents false
+        // locks on data symbols; once locked on the scheduled 69th symbol, cos > 0.45
+        // (0.2025) tolerates momentary phase/alias dips while still catching LOS/sync loss.
+        const float cos2_thr = rx_showtime_locked_ ? 0.2025f : 0.49f;
         const bool is_sync = (dot > 0.0f && ey > 1e-9f && ee > 1e-9f &&
-                              (dot * dot) > (0.49f * ey * ee));
+                              (dot * dot) > (cos2_thr * ey * ee));
         if (is_sync) {
             rx_sync_fail_ = 0;
             showtime_acq_syms_ = 0;
@@ -2388,7 +2391,10 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
                     const float im_p = yi * e.re - yr * e.im;
                     const float p2 = re_p * re_p + im_p * im_p;
                     if (p2 < 1e-6f) continue;
-                    if (bits_rx_[k] < kMinToneBits || re_p <= 0.0f || std::fabs(im_p) > re_p) {
+                    const bool unloaded = (bits_rx_[k] < kMinToneBits);
+                    const bool quadrant_slip = (re_p <= 0.0f || std::fabs(im_p) > re_p);
+                    const bool gentle_rr = (((k - rf) & 3u) == (sf_rx_total_ & 3u));
+                    if (unloaded || quadrant_slip || gentle_rr) {
                         const float inv_e2 = 1.0f / e2;
                         const float hr = (rx_tones[k].re * e.re + rx_tones[k].im * e.im) * inv_e2;
                         const float hi = (rx_tones[k].im * e.re - rx_tones[k].re * e.im) * inv_e2;
@@ -2396,7 +2402,7 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
                         const float cur2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
                         if (hm2 > 1e-6f && cur2 > 1e-6f) {
                             const float sc = std::sqrt(cur2 / hm2);
-                            const float a = (bits_rx_[k] < kMinToneBits) ? 0.15f : 0.50f;
+                            const float a = unloaded ? 0.15f : (quadrant_slip ? 0.50f : 0.05f);
                             h_est_[k].re = (1.0f - a) * h_est_[k].re + a * (hr * sc);
                             h_est_[k].im = (1.0f - a) * h_est_[k].im + a * (hi * sc);
                             const float m2 = h_est_[k].re * h_est_[k].re + h_est_[k].im * h_est_[k].im;
@@ -2427,7 +2433,7 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
             // Expected sync symbol missed. True wire-unplug LOS (received FEQ energy
             // >4 dB below expected sync energy `ee`) retrains quickly (4 superframes
             // ~= 68 ms), while signal-present noise bursts tolerate 15 misses (~255 ms).
-            const uint32_t max_misses = (ey < 0.40f * ee) ? 4u : 15u;
+            const uint32_t max_misses = (ey < 0.40f * ee) ? 4u : 25u;
             if (++rx_sync_fail_ >= max_misses) {
                 retrain_with_reason(DropReason::SyncLoss);
                 return;
