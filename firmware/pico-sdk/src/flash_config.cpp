@@ -12,8 +12,11 @@ namespace {
 constexpr size_t kConfigFlashBytes = 2 * FLASH_PAGE_SIZE;
 static_assert(sizeof(PersistedConfig) <= kConfigFlashBytes, "PersistedConfig must fit in 2 flash pages (512B)");
 
-// Reserve the final 4 KB flash sector (4 MB - 4 KB on RP2350).
-constexpr uint32_t kConfigFlashOffset = PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE;
+// Reserve the second-to-last 4 KB flash sector on RP2350 (4 MB - 8 KB).
+// The final 4 KB sector (0x103FF000) is overwritten by RP2350's ROM UF2 loader
+// (RP2350-E10 errata workaround), so placing startup-config one sector earlier
+// preserves saved Wi-Fi and DSLAM settings across UF2 reflashes.
+constexpr uint32_t kConfigFlashOffset = PICO_FLASH_SIZE_BYTES - 2 * FLASH_SECTOR_SIZE;
 
 bool ops_load(PersistedConfig& out, void*) {
     return flash_config_load(out);

@@ -464,12 +464,22 @@ void DslamNet::on_rx_atm_cell(const uint8_t cell[g992::kAtmCellBytes], uint64_t 
     handle_aal5_frame(aal5_rx_buf_, sdu_len, now_us);
 }
 
-bool DslamNet::send_aal5_sdu(const uint8_t* sdu, size_t len) {
+bool DslamNet::send_aal5_sdu(const uint8_t* sdu, size_t len, size_t reserve_cells) {
     if (!atm_tx_fn_ || !cfg_.enabled || len == 0 || len > kMaxAal5SduBytes) return false;
 
     const size_t total_cells = (len + 8 + g992::kAtmPayloadBytes - 1) / g992::kAtmPayloadBytes;
     const size_t total_bytes = total_cells * g992::kAtmPayloadBytes;
     if (total_bytes > kAal5BufCap) return false;
+
+    // Atomic all-or-nothing ring check: never enqueue a partial AAL5 frame, which
+    // would leave orphan PTI=0 cells on the wire and corrupt the following frame too.
+    if (atm_tx_space_fn_) {
+        const size_t free_cells = atm_tx_space_fn_(atm_tx_space_user_);
+        if (free_cells < total_cells + reserve_cells) {
+            ++stats_.atm_tx_drops;
+            return false;
+        }
+    }
 
     if (sdu != tx_sdu_buf_) {
         std::memcpy(tx_sdu_buf_, sdu, len);
@@ -546,7 +556,8 @@ void DslamNet::handle_aal5_frame(const uint8_t* sdu, size_t len, uint64_t now_us
 }
 
 bool DslamNet::send_eth_frame(const uint8_t dst_mac[6], uint16_t ethertype,
-                              const uint8_t* payload, size_t payload_len) {
+                              const uint8_t* payload, size_t payload_len,
+                              size_t reserve_cells) {
     const AtmEncap enc = (cfg_.encap == AtmEncap::Auto) ? active_encap_ : cfg_.encap;
     const size_t hdr_len = (enc == AtmEncap::VcMux) ? 2 : 10;
     const size_t raw_eth_len = 14 + payload_len;
@@ -573,11 +584,11 @@ bool DslamNet::send_eth_frame(const uint8_t dst_mac[6], uint16_t ethertype,
         std::memset(eth + raw_eth_len, 0, eth_len - raw_eth_len);
     }
 
-    return send_aal5_sdu(tx_sdu_buf_, total_len);
+    return send_aal5_sdu(tx_sdu_buf_, total_len, reserve_cells);
 }
 
 bool DslamNet::send_pppoe_frame(uint16_t ethertype, uint8_t code, uint16_t session_id,
-                                const uint8_t* payload, size_t len) {
+                                const uint8_t* payload, size_t len, size_t reserve_cells) {
     uint8_t buf[1510];
     if (6 + len > sizeof(buf)) return false;
     buf[0] = 0x11; // ver=1, type=1
@@ -587,17 +598,17 @@ bool DslamNet::send_pppoe_frame(uint16_t ethertype, uint8_t code, uint16_t sessi
     if (len > 0 && payload) {
         std::memcpy(buf + 6, payload, len);
     }
-    return send_eth_frame(peer_mac_, ethertype, buf, 6 + len);
+    return send_eth_frame(peer_mac_, ethertype, buf, 6 + len, reserve_cells);
 }
 
-bool DslamNet::send_ppp_packet(uint16_t proto, const uint8_t* data, size_t len) {
+bool DslamNet::send_ppp_packet(uint16_t proto, const uint8_t* data, size_t len, size_t reserve_cells) {
     if (session_id_ == 0 || 2 + len > 1502) return false;
     uint8_t buf[1504];
     write_be16(buf, proto);
     if (len > 0 && data) {
         std::memcpy(buf + 2, data, len);
     }
-    return send_pppoe_frame(kEthTypePppoeSess, kPppoeCodeSession, session_id_, buf, 2 + len);
+    return send_pppoe_frame(kEthTypePppoeSess, kPppoeCodeSession, session_id_, buf, 2 + len, reserve_cells);
 }
 
 void DslamNet::reset_ppp_session(bool keep_discovery) {
@@ -774,6 +785,13 @@ void DslamNet::handle_pppoe_session(const uint8_t src_mac[6], const uint8_t* pkt
     const uint16_t proto = read_be16(pkt + 6);
     const uint8_t* data = pkt + 8;
     const size_t data_len = static_cast<size_t>(plen) - 2;
+
+    // Adaptive LCP keepalive: any valid PPP session frame from the peer proves the peer
+    // is alive, so reset missed-echo count and defer the next idle LCP Echo-Request.
+    if (ppp_state_ >= PppState::Authenticating) {
+        echo_missed_ = 0;
+        echo_timer_us_ = now_us + kLcpEchoIntervalUs;
+    }
 
     if (proto == kPppProtoLcp) {
         handle_lcp(data, data_len, now_us);
@@ -1091,9 +1109,9 @@ void DslamNet::handle_lcp(const uint8_t* data, size_t len, uint64_t now_us) {
             send_ppp_packet(kPppProtoLcp, reply, rlen);
         }
     } else if (code == kPppEchoReply) {
-        if (id == echo_req_id_) {
-            echo_missed_ = 0;
-        }
+        // Any valid Echo-Reply for the active session proves liveness (even if delayed).
+        echo_missed_ = 0;
+        echo_timer_us_ = now_us + kLcpEchoIntervalUs;
     }
 }
 
@@ -1562,7 +1580,10 @@ bool DslamNet::clamp_tcp_mss(uint8_t* ip_pkt, size_t len, uint8_t ihl, uint16_t 
 
 bool DslamNet::send_ipv4_to_pppoe(const uint8_t* pkt, size_t len) {
     if (ppp_state_ != PppState::Up || len < 20 || len > peer_mru_) return false;
-    if (send_ppp_packet(kPppProtoIp, pkt, len)) {
+    // Keep headroom in the ATM TX ring so PPP/LCP control frames (reserve=0) and small
+    // interactive packets (pings/DNS/TCP ACKs, <=160 B) are never starved by bulk downloads.
+    const size_t reserve = (len <= 160) ? kCtrlReserveCells : kBulkReserveCells;
+    if (send_ppp_packet(kPppProtoIp, pkt, len, reserve)) {
         ++stats_.ppp_ip_tx;
         return true;
     }

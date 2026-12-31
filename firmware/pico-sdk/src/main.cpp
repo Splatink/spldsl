@@ -197,6 +197,11 @@ public:
         return true;
     }
 
+    size_t free_slots() const {
+        const size_t used = (head_ - tail_) & (Depth - 1u);
+        return (Depth - 1u) - used;
+    }
+
 private:
     static_assert((Depth & (Depth - 1u)) == 0, "Depth must be power of 2");
     uint8_t cells_[Depth][spldsl::g992::kAtmCellBytes] = {};
@@ -204,8 +209,11 @@ private:
     volatile size_t tail_ = 0;
 };
 
-SpscAtmCellRing<64> g_c1_to_c0_atm_rx;
-SpscAtmCellRing<64> g_c0_to_c1_atm_tx;
+// RX ring: 32 cells (~210 ms of 64 kbps upstream; Core 0 drains at ~20 kHz).
+// TX ring: 256 cells (~8 full 1480B TCP packets / ~850 ms of 128 kbps downstream)
+// with atomic all-or-nothing AAL5 enqueue and control-frame headroom reservation.
+SpscAtmCellRing<32> g_c1_to_c0_atm_rx;
+SpscAtmCellRing<256> g_c0_to_c1_atm_tx;
 volatile uint32_t g_atm_rx_fwd = 0;
 volatile uint32_t g_atm_rx_ring_drops = 0;
 volatile uint32_t g_atm_tx_sent = 0;
@@ -227,7 +235,11 @@ bool SPLDSL_RAM_FUNC(core1_atm_tx_cb)(uint8_t out_cell[spldsl::g992::kAtmCellByt
     return false;
 }
 
-spldsl::dslam::DslamNet g_dslam_net;
+// Keep DslamNet (~10.6 KiB) in zero-initialized .bss instead of .data so it neither
+// bloats flash LMA nor pushes .data across the 16 KiB alignment boundary of .bss.
+alignas(spldsl::dslam::DslamNet) static uint8_t g_dslam_net_storage[sizeof(spldsl::dslam::DslamNet)];
+spldsl::dslam::DslamNet* g_dslam_net_ptr = nullptr;
+#define g_dslam_net (*g_dslam_net_ptr)
 spldsl::pico::WifiUplink g_wifi_uplink;
 spldsl::SerialConsole* g_console_ptr = nullptr;
 uint32_t g_base_rx_fwd = 0;
@@ -239,6 +251,10 @@ bool c0_dslam_atm_tx_cb(const uint8_t cell[spldsl::g992::kAtmCellBytes], void* /
     if (g_c0_to_c1_atm_tx.push(cell)) return true;
     g_atm_tx_ring_drops = g_atm_tx_ring_drops + 1u;
     return false;
+}
+
+size_t c0_dslam_atm_tx_space_cb(void* /*user*/) {
+    return g_c0_to_c1_atm_tx.free_slots();
 }
 
 bool c0_dslam_wan_tx_cb(const uint8_t* pkt, size_t len, uint32_t next_hop_ip, void* /*user*/) {
@@ -867,10 +883,11 @@ int main() {
     g_current_clk_khz = init_khz;
 
 #if SPLDSL_IS_MASTER
+    g_dslam_net_ptr = new (g_dslam_net_storage) spldsl::dslam::DslamNet();
     // Initialize CYW43 + lwIP STA uplink BEFORE launching Core 1 so PIO0/DMA are claimed
     // before Core 1 claims PIO1/DMA for the DSL front end.
     const char* boot_host = (has_saved_cfg && saved_cfg.hostname[0]) ? saved_cfg.hostname : SPLDSL_NODE_NAME;
-    g_wifi_uplink.init(&g_dslam_net, boot_host, c0_icmp_reply_cb, c0_net_log_cb, nullptr);
+    g_wifi_uplink.init(g_dslam_net_ptr, boot_host, c0_icmp_reply_cb, c0_net_log_cb, nullptr);
 #else
 #ifdef CYW43_WL_GPIO_SMPS_PIN
     if (cyw43_arch_init() == 0) {
@@ -927,6 +944,7 @@ int main() {
         dcfg.ac_mac[5] = uid.id[7];
         std::snprintf(dcfg.ac_name, sizeof(dcfg.ac_name), "%s", console.hostname());
         g_dslam_net.init(dcfg, c0_dslam_atm_tx_cb, c0_dslam_wan_tx_cb, c0_net_log_cb, nullptr);
+        g_dslam_net.set_atm_tx_space_cb(c0_dslam_atm_tx_space_cb, nullptr);
         g_dslam_net.set_local_icmp_reply_cb(c0_icmp_reply_cb, nullptr);
         g_wifi_uplink.apply_config(console.wifi_config(), g_clock_hal.now_us());
     }

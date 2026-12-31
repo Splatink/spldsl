@@ -10,7 +10,7 @@ static constexpr size_t kMaxPppAccounts = 4;
 static constexpr size_t kMaxPppUserLen = 32;
 static constexpr size_t kMaxPppPassLen = 32;
 static constexpr size_t kMaxAcNameLen = 32;
-static constexpr size_t kMaxNaptEntries = 64;
+static constexpr size_t kMaxNaptEntries = 128;
 static constexpr size_t kMaxSeenPvcs = 4;
 static constexpr size_t kMaxAal5SduBytes = 1600;
 static constexpr uint16_t kDefaultPppMru = 1492;
@@ -138,6 +138,7 @@ struct DslamStats {
 };
 
 using AtmTxCellFn = bool (*)(const uint8_t cell[g992::kAtmCellBytes], void* user);
+using AtmTxSpaceFn = size_t (*)(void* user);
 using WanTxIpv4Fn = bool (*)(const uint8_t* ip_pkt, size_t len, uint32_t next_hop_ip, void* user);
 using EventLogFn = void (*)(const char* msg, void* user);
 using LocalIcmpReplyFn = void (*)(uint32_t src_ip, uint16_t id, uint16_t seq, uint8_t ttl, uint64_t now_us, void* user);
@@ -171,6 +172,14 @@ public:
     void set_local_icmp_reply_cb(LocalIcmpReplyFn fn, void* user = nullptr) {
         icmp_reply_fn_ = fn;
         icmp_reply_user_ = user;
+    }
+
+    // Optional callback returning available free cell slots in the ATM TX ring.
+    // When set, send_aal5_sdu() enforces atomic all-or-nothing frame enqueue (never
+    // pushing partial AAL5 frames) and reserves headroom for PPP/LCP control traffic.
+    void set_atm_tx_space_cb(AtmTxSpaceFn fn, void* user = nullptr) {
+        atm_tx_space_fn_ = fn;
+        atm_tx_space_user_ = user;
     }
 
     void set_config(const DslamConfig& cfg);
@@ -220,9 +229,11 @@ private:
 
     static constexpr uint64_t kPppRetryUs = 3000000ULL;       // 3 s
     static constexpr uint8_t  kPppMaxRetries = 10;
-    static constexpr uint64_t kLcpEchoIntervalUs = 10000000ULL; // 10 s
-    static constexpr uint8_t  kLcpEchoMaxMissed = 3;
-    static constexpr uint64_t kAuthTimeoutUs = 10000000ULL;   // 10 s
+    static constexpr uint64_t kLcpEchoIntervalUs = 15000000ULL; // 15 s idle before probing
+    static constexpr uint8_t  kLcpEchoMaxMissed = 5;            // 75 s silence -> down
+    static constexpr uint64_t kAuthTimeoutUs = 10000000ULL;     // 10 s
+    static constexpr size_t   kCtrlReserveCells = 12;           // reserved for LCP/PPP/Discovery
+    static constexpr size_t   kBulkReserveCells = 28;           // extra reserve for small/interactive IPv4
     static constexpr uint64_t kNaptTcpEstTimeoutUs = 300000000ULL;  // 300 s
     static constexpr uint64_t kNaptTcpInitTimeoutUs = 30000000ULL;  // 30 s
     static constexpr uint64_t kNaptUdpTimeoutUs = 60000000ULL;      // 60 s
@@ -234,15 +245,16 @@ private:
     // AAL5 & RFC 2684
     void handle_aal5_frame(const uint8_t* sdu, size_t len, uint64_t now_us);
     bool send_eth_frame(const uint8_t dst_mac[6], uint16_t ethertype,
-                        const uint8_t* payload, size_t payload_len);
-    bool send_aal5_sdu(const uint8_t* sdu, size_t len);
+                        const uint8_t* payload, size_t payload_len,
+                        size_t reserve_cells = 0);
+    bool send_aal5_sdu(const uint8_t* sdu, size_t len, size_t reserve_cells = 0);
 
     // PPPoE & PPP
     void handle_pppoe_discovery(const uint8_t src_mac[6], const uint8_t* pkt, size_t len, uint64_t now_us);
     void handle_pppoe_session(const uint8_t src_mac[6], const uint8_t* pkt, size_t len, uint64_t now_us);
     bool send_pppoe_frame(uint16_t ethertype, uint8_t code, uint16_t session_id,
-                          const uint8_t* payload, size_t len);
-    bool send_ppp_packet(uint16_t proto, const uint8_t* data, size_t len);
+                          const uint8_t* payload, size_t len, size_t reserve_cells = 0);
+    bool send_ppp_packet(uint16_t proto, const uint8_t* data, size_t len, size_t reserve_cells = 0);
 
     void reset_ppp_session(bool keep_discovery);
     void send_padt();
@@ -289,6 +301,8 @@ private:
     void* user_ = nullptr;
     LocalIcmpReplyFn icmp_reply_fn_ = nullptr;
     void* icmp_reply_user_ = nullptr;
+    AtmTxSpaceFn atm_tx_space_fn_ = nullptr;
+    void* atm_tx_space_user_ = nullptr;
 
     bool dsl_showtime_ = false;
 

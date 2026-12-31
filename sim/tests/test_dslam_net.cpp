@@ -696,6 +696,66 @@ void test_pvc_mismatch_and_g992_raw_hooks() {
     assert(rx_count == 1);
 }
 
+void test_atomic_aal5_tx_and_adaptive_lcp_keepalive() {
+    TestHarness h;
+    h.setup();
+    WanState wan{};
+    wan.up = true;
+    wan.ip = 0xC0A80164u;
+    wan.netmask = 0xFFFFFF00u;
+    wan.gateway = 0xC0A80101u;
+    wan.dns1 = 0x01010101u;
+    wan.dns2 = 0x08080808u;
+    h.net.set_wan_state(wan);
+
+    size_t mock_free_cells = 255;
+    h.net.set_atm_tx_space_cb([](void* u) -> size_t { return *static_cast<size_t*>(u); }, &mock_free_cells);
+
+    const uint8_t cli_mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x09};
+    const uint8_t* ac_mac = h.net.config().ac_mac;
+    const uint16_t sid = bring_up_pppoe_pap(h, cli_mac, "otenet@otenet.gr", "otenet", false, true);
+
+    // Build a 1000-byte TCP packet (needs 22 ATM cells + 28 bulk reserve = 50 slots).
+    // With only 40 free slots, bulk packet MUST be dropped atomically (0 cells pushed!),
+    // while a small LCP Echo-Request (2 cells, reserve=0) MUST succeed!
+    std::vector<uint8_t> big_ip(1000, 0);
+    big_ip[0] = 0x45; wr16(&big_ip[2], 1000); big_ip[8] = 64; big_ip[9] = 6;
+    wr32(&big_ip[12], kDefaultLocalIp); wr32(&big_ip[16], kDefaultPeerIp);
+    wr16(&big_ip[10], full_csum(big_ip.data(), 20));
+
+    mock_free_cells = 40;
+    h.atm_tx_cells.clear();
+    h.dslam_sdus.clear();
+    assert(!h.net.send_local_ipv4_to_peer(big_ip.data(), big_ip.size(), 5000000ULL));
+    assert(h.atm_tx_cells.empty()); // Zero orphan PTI=0 cells pushed!
+    assert(h.rx_reasm.empty());
+
+    // Meanwhile, peer LCP Echo-Request -> Echo-Reply (control frame, reserve=0) succeeds even with only 6 free slots!
+    mock_free_cells = 6;
+    std::vector<uint8_t> echo_req = {9, 42, 0, 8, 0x11, 0x22, 0x33, 0x44};
+    h.send_client_ppp(ac_mac, cli_mac, sid, 0xC021, echo_req, false, 8, 35, 5100000ULL);
+    assert(h.dslam_sdus.size() == 1);
+    assert(h.dslam_sdus[0][32] == 10 && h.dslam_sdus[0][33] == 42); // LCP Echo-Reply!
+
+    // Adaptive LCP keepalive: periodic peer activity every 10 s keeps session Up indefinitely
+    // without ever sending unsolicited Echo-Requests or timing out!
+    mock_free_cells = 255;
+    uint64_t now = 6000000ULL;
+    for (int i = 0; i < 20; ++i) {
+        now += 10000000ULL; // +10 s (< 15 s idle echo threshold)
+        h.net.tick(now);
+        // Peer sends a ping to BRAS
+        std::vector<uint8_t> p(28, 0);
+        p[0] = 0x45; wr16(&p[2], 28); p[8] = 64; p[9] = 1;
+        wr32(&p[12], kDefaultPeerIp); wr32(&p[16], kDefaultLocalIp);
+        wr16(&p[10], full_csum(p.data(), 20));
+        p[20] = 8; wr16(&p[24], 1); wr16(&p[26], static_cast<uint16_t>(i));
+        wr16(&p[22], full_csum(&p[20], 8));
+        h.send_client_ppp(ac_mac, cli_mac, sid, 0x0021, p, false, 8, 35, now);
+    }
+    assert(h.net.stats(now).ppp_state == PppState::Up);
+}
+
 } // namespace
 
 int main() {
@@ -704,6 +764,7 @@ int main() {
     test_chap_md5_auth();
     test_napt_tcp_udp_icmp_and_mss();
     test_pvc_mismatch_and_g992_raw_hooks();
+    test_atomic_aal5_tx_and_adaptive_lcp_keepalive();
     std::printf("test_dslam_net: ALL PASS\n");
     return 0;
 }
