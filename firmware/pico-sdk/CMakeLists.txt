@@ -55,8 +55,6 @@ else()
     )
 endif()
 
-pico_generate_pio_header(spldsl_pico "${CMAKE_CURRENT_LIST_DIR}/src/line_tx.pio")
-
 target_compile_definitions(spldsl_pico PRIVATE
     # Core 1 uses g_core1_stack via multicore_launch_core1_with_stack.
     # Release the unused SDK stack in scratch X for the console pager.
@@ -79,9 +77,11 @@ target_link_libraries(spldsl_pico
     pico_multicore
     pico_sync
     pico_unique_id
+    hardware_clocks
+    hardware_pll
+    hardware_resets
     hardware_flash
     hardware_watchdog
-    hardware_pio
     hardware_pwm
     hardware_adc
     hardware_dma

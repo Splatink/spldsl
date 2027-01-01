@@ -2,20 +2,21 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "hardware/pio.h"
+#include "pico/types.h"
 #include "spldsl/config.hpp"
 #include "spldsl/hal.hpp"
 
 namespace spldsl::pico {
 
 // Differential TDD Copper Line HAL for Pico 2 W (RP2350):
-// Each leg runs from GPIO20/21 through 10 kOhm to X+/X- (ADC0/1 on GPIO26/27),
-// then through another 10 kOhm to Line+/Line-. Both nodes have 22 pF to local GND.
-// Complementary PIO TX goes high-Z during RX. Neither leg has local DC bias.
-// ADC DMA alternates legs at 500 kS/s total before digital subtraction.
+// Uses RP2350 HSTX on GPIO12 (TX+) & GPIO13 (TX-, hardware INV) at 32.000 MHz exact
+// (128 MHz pll_sys / 4, 0 ppm, zero fractional jitter; 32 PDM bits per 32-bit DMA word).
+// Both TX pins switch to true High-Z (GPIO_FUNC_NULL, IE=0, pulls off) during RX.
+// ADC DMA alternates GPIO26 (ADC0, RX+) and GPIO27 (ADC1, RX-) at 500.000 kS/s total
+// (250.000 kS/s per wire, 0 ppm) before digital skew-compensated subtraction.
 class PicoLineHal : public ILineHal {
 public:
-    explicit PicoLineHal(uint tx_pos_gpio = 20, uint tx_neg_gpio = 21,
+    explicit PicoLineHal(uint tx_pos_gpio = 12, uint tx_neg_gpio = 13,
                          uint rx_pos_gpio = 26, uint rx_neg_gpio = 27);
     bool init();
     void deinit();
@@ -36,6 +37,7 @@ public:
 
 private:
     void start_adc_dma();
+    void enable_hstx_tx();
 
     uint tx_pos_gpio_;
     uint tx_neg_gpio_;
@@ -43,9 +45,6 @@ private:
     uint rx_neg_gpio_;
     uint adc_pos_input_;
     uint adc_neg_input_;
-    PIO pio_ = pio1;
-    uint sm_ = 0;
-    uint pio_offset_ = 0;
 
     int dma_chan_ = -1;
     int tx_dma_chan_ = -1;
@@ -67,7 +66,7 @@ private:
     mutable DiffSkewState stream_skew_ = {};
     mutable size_t stream_skew_pos_ = 0;
 
-    static constexpr size_t kTxChunkWords = 1024; // 128 baseband samples (8 diff words/sample) = 0.512 ms per chunk
+    static constexpr size_t kTxChunkWords = 512; // 128 baseband samples (4 words/sample via HSTX INV) = 0.512 ms
     uint32_t tx_pdm_buf_[2][kTxChunkWords] = {};
 
     static constexpr size_t kMaxDmaSamples = kMaxBurstSamples; // 10240 differential pairs @ 250 kHz = 40.96 ms

@@ -4,7 +4,9 @@
 #include <new>
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
+#include "hardware/pll.h"
 #include "hardware/pwm.h"
+#include "hardware/structs/timer.h"
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "pico/bootrom.h"
@@ -38,6 +40,39 @@ constexpr uint kStatusLedGpio = 15;
 constexpr uint kBuzzerGpio = 14;
 constexpr uint32_t kTddSysClockKhz = 128000;
 constexpr uint64_t kAutoProbeDwellUs = 4500000ULL; // 4.5 s per engine when Slave is in Auto mode
+
+// Glitch-free pll_sys switcher supporting REFDIV=2 for exact 124.200 MHz (G.lite)
+// and REFDIV=1 for exact 128.000 MHz (SPLDSL/CSS TDD). Safely parks clk_adc and
+// clk_hstx on 48 MHz pll_usb before touching pll_sys.
+void apply_sys_clock_khz(uint32_t target_khz) {
+    clock_configure_int_divider(clk_adc, 0,
+                                CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
+                                USB_CLK_HZ, 1u);
+    clock_configure_int_divider(clk_hstx, 0,
+                                CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
+                                USB_CLK_HZ, 1u);
+
+    if (target_khz == spldsl::pico::kG992SysClockKhz) {
+        // 12 MHz / 2 = 6 MHz ref, FBDIV = 207 -> 1242 MHz VCO, POSTDIV = 5 * 2 -> 124.200 MHz exact (0 ppm).
+        clock_configure_undivided(clk_sys,
+                                  CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,
+                                  CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
+                                  USB_CLK_HZ);
+        pll_init(pll_sys, 2u, 1242u * MHZ, 5u, 2u);
+        clock_configure_undivided(clk_ref,
+                                  CLOCKS_CLK_REF_CTRL_SRC_VALUE_XOSC_CLKSRC,
+                                  0, XOSC_HZ);
+        clock_configure_undivided(clk_sys,
+                                  CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,
+                                  CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,
+                                  124200000u);
+        clock_configure_undivided(clk_peri, 0,
+                                  CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
+                                  USB_CLK_HZ);
+    } else {
+        set_sys_clock_khz(target_khz, true);
+    }
+}
 
 #if SPLDSL_IS_MASTER
 // 1 MHz PWM tick gives exact 50% square waves from ~16 Hz to 20 kHz with a 16-bit wrap.
@@ -502,7 +537,7 @@ struct GliteRuntime {
     uint64_t last_stats_us = 0;
 
     explicit GliteRuntime(const spldsl::ModemConfig& cfg)
-        : hal(SPLDSL_IS_MASTER != 0, 20, 21, 26) {
+        : hal(SPLDSL_IS_MASTER != 0, 12, 13, 26, 27) {
         hal.init();
         spldsl::g992::G992Config gcfg{};
         gcfg.is_atu_c = (SPLDSL_IS_MASTER != 0);
@@ -525,7 +560,6 @@ struct GliteRuntime {
         gcfg.echo_cancel_enabled = true;
         modem.init(gcfg, core1_host_rx_cb, nullptr);
         modem.set_raw_atm_callbacks(core1_atm_rx_cb, core1_atm_tx_cb, nullptr);
-        modem.set_profile_clock(time_us_64);
         next_tx_len = gcfg.is_atu_c ? spldsl::g994::kDsBlock : spldsl::g994::kUsBlock;
     }
 
@@ -541,7 +575,7 @@ struct TddRuntime {
     uint64_t last_stats_us = 0;
 
     explicit TddRuntime(const spldsl::ModemConfig& cfg)
-        : hal(20, 21, 26, 27),
+        : hal(12, 13, 26, 27),
           modem(hal, host, g_clock_hal, cfg) {
         hal.init();
         modem.set_raw_atm_callbacks(core1_atm_rx_cb, core1_atm_tx_cb, nullptr);
@@ -803,8 +837,14 @@ void SPLDSL_RAM_FUNC(core1_entry)() {
 
     static uint8_t host_tx_buf[256];
 
+    auto ram_time_us_64 = []() -> uint64_t {
+        uint32_t lo = timer_hw->timelr;
+        uint32_t hi = timer_hw->timehr;
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    };
+
     while (true) {
-        uint64_t now_us = time_us_64();
+        uint64_t now_us = ram_time_us_64();
 
         // Drain Core 0 -> Core 1 CLI/host commands.
         size_t len = 0;
@@ -855,12 +895,12 @@ void SPLDSL_RAM_FUNC(core1_entry)() {
 
                 int16_t echo_ref_q15[128];
                 const bool need_echo = !want_g994 && glite->modem.uses_echo_canceller();
-                uint32_t t0 = time_us_32();
+                uint32_t t0 = timer_hw->timerawl;
                 size_t n_rx = glite->hal.exchange_block(
                     glite->tx_q15, glite->next_tx_len,
                     glite->rx_q15, sizeof(glite->rx_q15) / sizeof(glite->rx_q15[0]),
                     need_echo ? echo_ref_q15 : nullptr);
-                uint32_t t1 = time_us_32();
+                uint32_t t1 = timer_hw->timerawl;
                 if (want_g994) {
                     glite->next_tx_len = glite->modem.step_g994_block(
                         glite->rx_q15, n_rx, glite->tx_q15,
@@ -874,7 +914,7 @@ void SPLDSL_RAM_FUNC(core1_entry)() {
                     glite->hal.set_block_sizes(glite->modem.tx_symbol_samples(),
                                                glite->modem.rx_symbol_samples());
                 }
-                uint32_t t2 = time_us_32();
+                uint32_t t2 = timer_hw->timerawl;
                 glite->tx_dur_us = want_g994 ? (t1 - t0) : glite->hal.hal_work_us();
                 glite->demod_us = t2 - t1;
                 if (!want_g994 && !glite->modem.in_g994_phase() && (t2 - t1) > glite->demod_max_us) {
@@ -886,7 +926,7 @@ void SPLDSL_RAM_FUNC(core1_entry)() {
 
             const uint32_t sym_total_us = glite->demod_us + glite->tx_dur_us;
             if (now_us - glite->last_stats_us >= live_cfg.stats_interval_us &&
-                (sym_total_us < 145u || now_us - glite->last_stats_us >= 1000000ULL)) {
+                (sym_total_us < 185u || now_us - glite->last_stats_us >= 1000000ULL)) {
                 glite->last_stats_us = now_us;
                 publish_glite_telemetry(*glite, live_cfg);
             }
@@ -1018,13 +1058,13 @@ int main() {
                                g_boot_modem_cfg.operating_mode == spldsl::OperatingMode::Css)
                                   ? kTddSysClockKhz
                                   : spldsl::pico::kG992SysClockKhz;
-    set_sys_clock_khz(init_khz, true);
+    apply_sys_clock_khz(init_khz);
     g_current_clk_khz = init_khz;
 
 #if SPLDSL_IS_MASTER
     g_dslam_net_ptr = new (g_dslam_net_storage) spldsl::dslam::DslamNet();
     // Initialize CYW43 + lwIP STA uplink BEFORE launching Core 1 so PIO0/DMA are claimed
-    // before Core 1 claims PIO1/DMA for the DSL front end.
+    // before Core 1 claims HSTX/DMA for the DSL front end.
     const char* boot_host = (has_saved_cfg && saved_cfg.hostname[0]) ? saved_cfg.hostname : SPLDSL_NODE_NAME;
     g_wifi_uplink.init(g_dslam_net_ptr, boot_host, c0_icmp_reply_cb, c0_icmp6_reply_cb, c0_net_log_cb, nullptr);
 #else
@@ -1126,10 +1166,10 @@ int main() {
             reset_usb_boot(0, 0);
         }
 
-        // Handle Core 1 live clk_sys change requests (138 MHz G.lite <-> 128 MHz SPLDSL/CSS).
+        // Handle Core 1 live clk_sys change requests (124.2 MHz G.lite <-> 128 MHz SPLDSL/CSS).
         uint32_t req_khz = g_clk_req_khz;
         if (req_khz != 0) {
-            set_sys_clock_khz(req_khz, true);
+            apply_sys_clock_khz(req_khz);
             g_current_clk_khz = req_khz;
 #if SPLDSL_IS_MASTER
             update_buzzer_clkdiv();

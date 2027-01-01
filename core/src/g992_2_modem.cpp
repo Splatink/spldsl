@@ -984,9 +984,10 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
     if (!(cfg_.rx_414k && cp_locked_)) {
         ram_zero_tones(out_tones, cfg_.rx_414k ? kRx414NumTones : kDsNumTones);
     }
-    // Fast path for 414 kHz CP-mode RX without echo cancellation: shift raw_hist_ once and
-    // subtract DC directly into the tail of raw_hist_ (avoids cleaned[272] + extra copy).
-    if (cfg_.rx_414k && rx_cp_ && !uses_echo_canceller()) {
+    // Fast path for 414 kHz CP-mode RX (with or without echo cancellation): shift raw_hist_ once,
+    // subtract DC directly into the tail of raw_hist_, and run echo cancellation in-place
+    // (avoids stack cleaned[272] + redundant 102-sample copy on every DMT symbol).
+    if (cfg_.rx_414k && rx_cp_) {
         const size_t sym_len = kRx414SymLen;
         if (rx_count < sym_len) return;
         const size_t shift_n = (cp_locked_ && rx_count == sym_len + 1u) ? rx_count : sym_len;
@@ -999,20 +1000,47 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
             const int32_t x = rx_samples[i];
             sum += x;
             int32_t v = x - dc;
+#if defined(__ARM_FEATURE_DSP)
+            __asm__("ssat %0, #16, %1" : "=r"(v) : "r"(v));
+#else
             if (v > 32767) v = 32767; else if (v < -32767) v = -32767;
+#endif
             dst[i] = static_cast<int16_t>(v);
         }
         const float block_mean = static_cast<float>(sum) / static_cast<float>(shift_n);
         dc_est_ += (block_mean - dc_est_) * (static_cast<float>(shift_n) / 4096.0f);
-        if ((rx_syms_ & 0x3Fu) == 0u) {
-            uint32_t acc = 0;
+        const bool snap_rms = ((rx_syms_ & 0x3Fu) == 0u);
+        const bool do_ec = uses_echo_canceller() && last_tx_414_len_ >= shift_n;
+        if (snap_rms) {
+            uint32_t acc = 0, eacc = 0;
             for (size_t i = 0; i < sym_len; ++i) {
                 int32_t v = dst[i];
                 acc += static_cast<uint32_t>(v < 0 ? -v : v);
+                if (do_ec && i < last_tx_414_len_) {
+                    int32_t ev = last_tx_414_[i];
+                    eacc += static_cast<uint32_t>(ev < 0 ? -ev : ev);
+                }
             }
             diag_rms_pre_ = acc / static_cast<uint32_t>(sym_len);
-            diag_rms_post_ = diag_rms_pre_;
-            diag_echo_rms_ = 0;
+            diag_echo_rms_ = do_ec ? static_cast<uint16_t>(eacc / static_cast<uint32_t>(sym_len)) : 0;
+        }
+        bool ect_adapt = false;
+        if (do_ec) {
+            ect_adapt = cfg_.is_atu_c ? (tx_state_ == InitState::Ect)
+                                      : (r_phase_ == RPhase::Ect);
+            tdec_.process(last_tx_414_, dst, shift_n, ect_adapt, 0.0625f);
+        }
+        if (snap_rms) {
+            if (do_ec) {
+                uint32_t acc = 0;
+                for (size_t i = 0; i < sym_len; ++i) {
+                    int32_t v = dst[i];
+                    acc += static_cast<uint32_t>(v < 0 ? -v : v);
+                }
+                diag_rms_post_ = acc / static_cast<uint32_t>(sym_len);
+            } else {
+                diag_rms_post_ = diag_rms_pre_;
+            }
         }
         if ((rx_syms_ & 0x1Fu) == 0u) {
             const size_t scope_n = std::min(shift_n, static_cast<size_t>(kScopeSamples));
@@ -1022,6 +1050,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                 last_scope_[i] = static_cast<int8_t>(v);
             }
         }
+        if (ect_adapt) return;
         if (shift_n > sym_len) {
             rx_sym_offset_ -= static_cast<int32_t>(shift_n - sym_len);
             diag_cp_offset = static_cast<uint32_t>(
@@ -1036,7 +1065,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                 return;
             }
             const size_t step = cp_acquire_syms_ - 3u;
-            const size_t r_start = step * 4u;
+            const size_t r_start = step * 8u;
             auto corr_sym = [&](size_t st) -> int64_t {
                 int32_t di = 0, dq = 0;
 #if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP == 1)
@@ -1058,7 +1087,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                 return static_cast<int64_t>(di) * static_cast<int64_t>(di) +
                        static_cast<int64_t>(dq) * static_cast<int64_t>(dq);
             };
-            for (size_t k = 0; k < 4u; ++k) {
+            for (size_t k = 0; k < 8u; ++k) {
                 const size_t r = r_start + k;
                 if (r >= sym_len) break;
                 const size_t st0 = sym_len + r + kRx414Cp;
@@ -1066,7 +1095,7 @@ void SPLDSL_RAM_FUNC(G992Modem::analyze_rx)(const int16_t* rx_samples, size_t rx
                 cp_corr_acc_[r] = corr_sym(st0) + corr_sym(st1);
             }
             ++cp_acquire_syms_;
-            if ((step + 1u) * 4u >= sym_len) {
+            if ((step + 1u) * 8u >= sym_len) {
                 size_t best_r = 0;
                 int64_t best = -1;
                 for (size_t r = 0; r < sym_len; ++r) {
@@ -2239,8 +2268,16 @@ void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol_ds_fast)(int16_t* out_tx_
     else ram_copy_u8(cw, mux, K);
 
     alignas(8) int32_t tones_q4[kDsNumTones * 2];
-    // Only tones 32..127 are read by real_ifft_256_q4_ds (tones 0..31 are silent in Annex A DS).
-    for (size_t i = kDsFirstTone * 2; i < kDsNumTones * 2; ++i) tones_q4[i] = 0;
+    const bool narrow = narrow_profile();
+    // Zero only active DS range (tones 33..47 in narrowband, 32..127 in full-band) without Flash memset.
+    const size_t z_start = narrow ? (kRx414DsFirstTone * 2u) : (kDsFirstTone * 2u);
+    const size_t z_end   = narrow ? ((kRx414DsLastTone + 1u) * 2u) : (kDsNumTones * 2u);
+    for (size_t i = z_start; i < z_end; ++i) {
+        tones_q4[i] = 0;
+#if defined(__GNUC__)
+        __asm__ volatile("" : : "r"(tones_q4) : "memory");
+#endif
+    }
 
     static constexpr int8_t SPLDSL_RAM_DATA("enc_qam3_xi") kEncX3i[8] = { 1,  1, -1, -1, -3,  1, -1,  3};
     static constexpr int8_t SPLDSL_RAM_DATA("enc_qam3_yi") kEncY3i[8] = { 1, -1,  1, -1,  1,  3, -3, -1};
@@ -2295,10 +2332,12 @@ void SPLDSL_RAM_FUNC(G992Modem::encode_showtime_symbol_ds_fast)(int16_t* out_tx_
 
     if (tx_cp_) {
         int16_t* body = out_tx_q15 + kDsCp;
-        real_ifft_256_q4_ds(tones_q4, body);
+        if (narrow) real_ifft_256_narrow_ds_q4(tones_q4, body);
+        else        real_ifft_256_q4_ds(tones_q4, body);
         ram_copy_i16(out_tx_q15, body + (kDsFftN - kDsCp), kDsCp);
     } else {
-        real_ifft_256_q4_ds(tones_q4, out_tx_q15);
+        if (narrow) real_ifft_256_narrow_ds_q4(tones_q4, out_tx_q15);
+        else        real_ifft_256_q4_ds(tones_q4, out_tx_q15);
     }
 }
 
@@ -2552,7 +2591,12 @@ void SPLDSL_RAM_FUNC(G992Modem::decode_showtime_symbol)(const ComplexF* rx_tones
     }
     if (byte_idx < N) {
         cw[byte_idx++] = static_cast<uint8_t>(bitbuf & 0xFFu);
-        while (byte_idx < N) cw[byte_idx++] = 0;
+        while (byte_idx < N) {
+            cw[byte_idx++] = 0;
+#if defined(__GNUC__)
+            __asm__ volatile("" : : "r"(cw) : "memory");
+#endif
+        }
     }
     if (run_pll && dd_re_acc > 1.0f) {
         // Type-II coherent timing PLL (updated every 4th symbol = ~1015 Hz): drives the
@@ -4266,7 +4310,7 @@ size_t SPLDSL_RAM_FUNC(G992Modem::step_dmt_symbol)(const int16_t* rx_samples, si
     const bool use_tx_cache = !uses_echo_canceller() || external_echo_ref_;
     size_t out_len = 0;
     uint64_t p3 = p2;
-    if (use_tx_cache && cfg_.is_atu_c && !narrow_profile() &&
+    if (use_tx_cache && cfg_.is_atu_c &&
         tx_state_ == InitState::Showtime && sf_sym_tx_ < kSuperframeDataSyms) {
         out_len = tx_symbol_samples();
         if (max_tx < out_len) return 0;

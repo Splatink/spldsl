@@ -6,9 +6,11 @@ namespace spldsl::pico {
 
 namespace {
 
-// 32.000 MHz PIO1 bit clock (128 MHz clk_sys / 4 exact integer divider, zero fractional jitter).
+// 32.000 MHz HSTX bit clock (128 MHz clk_sys / 4 exact integer divider, zero fractional jitter).
 // 2nd-order error-feedback noise shaping runs at 1 MHz (4x baseband sample rate); each 1 MHz density
 // selects a 32-bit 1st-order PDM LUT word (128 bits/sample @ 250 kHz), fed by ping-pong DMA from SRAM.
+// RP2350 HSTX generates the complementary TX- output in hardware (HSTX_CTRL_BITx_INV), so 32 PDM bits
+// pack into every 32-bit DMA word.
 constexpr uint32_t kSigmaDeltaClockHz = 32000000;
 constexpr size_t kWordsPerSample = 4;    // 4 * 32 = 128 bits/sample @ 250 kHz (1 MHz sub-sample rate)
 constexpr size_t kWakeChirpSamples = 48; // 192 us @ 250 kHz wake-up chirp (matches proven 192 us trigger cushion)
@@ -29,7 +31,7 @@ constexpr uint32_t make_pdm32(uint32_t k) {
     return word;
 }
 
-// Keep PDM LUT in SRAM so Core 1 never stalls on Flash XIP while feeding 32 MHz PIO1 TX FIFO.
+// Keep PDM LUT in SRAM so Core 1 never stalls on Flash XIP while feeding 32 MHz HSTX TX FIFO.
 constexpr uint32_t SPLDSL_RAM_DATA("pdm_lut") kPdm32[33] = {
     make_pdm32(0),  make_pdm32(1),  make_pdm32(2),  make_pdm32(3),
     make_pdm32(4),  make_pdm32(5),  make_pdm32(6),  make_pdm32(7),
@@ -93,7 +95,7 @@ constexpr uint32_t SPLDSL_RAM_DATA("pdm_diff_lut") kPdmDiff64[33][2] = {
     {make_pdm_diff_half(make_pdm32(32), 0), make_pdm_diff_half(make_pdm32(32), 1)},
 };
 
-// SRAM-resident ping-pong 2nd-order Error-Feedback Sigma-Delta PDM generator (1 MHz 4x shaping -> 32 MHz PIO1 PDM).
+// SRAM-resident ping-pong 2nd-order Error-Feedback Sigma-Delta PDM generator (1 MHz 4x shaping -> 32 MHz HSTX PDM).
 // Linearly interpolates 250 kHz -> 1 MHz (4 sub-steps/sample) with (1 - z^-1)^2 noise shaping.
 struct SigmaDeltaTxState {
     const int16_t* samples;
@@ -161,7 +163,7 @@ static size_t SPLDSL_RAM_FUNC(fill_pdm_chunk)(SigmaDeltaTxState& st,
 }
 
 // Streaming variant of fill_pdm_chunk: pulls Q15 baseband samples on demand via `producer`
-// into a 256-sample staging buffer so OFDM IFFT synthesis overlaps with PIO1 DMA playback.
+// into a 256-sample staging buffer so OFDM IFFT synthesis overlaps with HSTX DMA playback.
 struct SigmaDeltaStreamState {
     size_t count;
     size_t pos;
@@ -353,6 +355,229 @@ static size_t SPLDSL_RAM_FUNC(fill_pdm_chunk_stream_diff)(SigmaDeltaStreamState&
     st.e1 = e1;
     st.e2 = e2;
     return w;
+}
+
+// Maximally-distributed 30-bit 1st-order Sigma-Delta PDM patterns for k = 0..30 ones.
+// Used by G.lite HSTX DDR mode (clk_hstx = pll_sys / 4 = 31.050 MHz EVEN divider -> exact 50%
+// duty cycle -> 62.100 MHz DDR bit rate, 0 ppm exact, zero odd-divider pulse asymmetry!):
+// Each 30-bit HSTX word (N_SHIFTS = 15, SHIFT = 2) emits one 30-bit PDM pattern at 2.070 MHz
+// (exact 5x the 414.000 kHz ADC rate: 15 words per 8 ATU-C samples @ 1.104 MHz or per 4 ATU-R
+// samples @ 552 kHz = 510 words/DMT symbol, 480 words/G.994.1 block).
+constexpr uint32_t make_pdm30(uint32_t k) {
+    uint32_t word = 0;
+    uint32_t acc = 15;
+    for (uint32_t b = 0; b < 30; ++b) {
+        acc += k;
+        if (acc >= 30) {
+            acc -= 30;
+            word |= (1u << b);
+        }
+    }
+    return word;
+}
+
+constexpr uint32_t SPLDSL_RAM_DATA("pdm30_lut") kPdm30[31] = {
+    make_pdm30(0),  make_pdm30(1),  make_pdm30(2),  make_pdm30(3),
+    make_pdm30(4),  make_pdm30(5),  make_pdm30(6),  make_pdm30(7),
+    make_pdm30(8),  make_pdm30(9),  make_pdm30(10), make_pdm30(11),
+    make_pdm30(12), make_pdm30(13), make_pdm30(14), make_pdm30(15),
+    make_pdm30(16), make_pdm30(17), make_pdm30(18), make_pdm30(19),
+    make_pdm30(20), make_pdm30(21), make_pdm30(22), make_pdm30(23),
+    make_pdm30(24), make_pdm30(25), make_pdm30(26), make_pdm30(27),
+    make_pdm30(28), make_pdm30(29), make_pdm30(30),
+};
+
+// Exact 50% duty-cycle midscale 30-bit HSTX word (15/30 ones = 0x2AAAAAAA).
+constexpr uint32_t kMidscaleHstx30Word = make_pdm30(15);
+
+static inline uint32_t hstx_sd1_word30(uint32_t xs, uint32_t& res, const uint32_t* lut) {
+    res += xs;
+    const uint32_t w = lut[res >> 8];
+    res &= 255u;
+    return w;
+}
+
+// Convert 8 ATU-C Q15 samples (1.104 MHz) -> 15 sub-steps @ 2.070 MHz -> 15 x 30-bit HSTX words.
+// Exact 15ths linear interpolation with ZERO shifts/divisions and minimal live registers:
+//   u = (s + 32768) >> 7  in [0..511] (midscale 256 -> 15 * 256 = 3840 = 15.000 * 256 exact;
+//   max 15 * 511 = 7665, (7665 + 255) >> 8 == 30, never exceeds kPdm30[30]).
+// Streaming 1 sample at a time keeps only 2 live sample values so ARM GCC generates zero stack spills.
+static inline void hstx_encode_8_1104k(const int16_t* s,
+                                       int32_t& prev_u, uint32_t& res,
+                                       const uint32_t* lut, uint32_t* dst) {
+    int32_t ua = prev_u;
+    int32_t ub = (static_cast<int32_t>(s[0]) + 32768) >> 7;
+    // m = 1: 0 + 8/15
+    dst[0] = hstx_sd1_word30(static_cast<uint32_t>((ua << 3) - ua + (ub << 3)), res, lut);
+
+    // m = 2, 3: 1 + 1/15, 1 + 9/15
+    ua = ub; ub = (static_cast<int32_t>(s[1]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + d;
+        dst[1] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[2] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    // m = 4, 5: 2 + 2/15, 2 + 10/15
+    ua = ub; ub = (static_cast<int32_t>(s[2]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + (d << 1);
+        dst[3] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[4] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    // m = 6, 7: 3 + 3/15, 3 + 11/15
+    ua = ub; ub = (static_cast<int32_t>(s[3]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + d + (d << 1);
+        dst[5] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[6] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    // m = 8, 9: 4 + 4/15, 4 + 12/15
+    ua = ub; ub = (static_cast<int32_t>(s[4]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + (d << 2);
+        dst[7] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[8] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    // m = 10, 11: 5 + 5/15, 5 + 13/15
+    ua = ub; ub = (static_cast<int32_t>(s[5]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + d + (d << 2);
+        dst[9]  = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[10] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    // m = 12, 13: 6 + 6/15, 6 + 14/15
+    ua = ub; ub = (static_cast<int32_t>(s[6]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + (d << 1) + (d << 2);
+        dst[11] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[12] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    // m = 14, 15: 7 + 7/15, 8 + 0/15
+    ua = ub; ub = (static_cast<int32_t>(s[7]) + 32768) >> 7;
+    dst[13] = hstx_sd1_word30(static_cast<uint32_t>((ua << 3) + (ub << 3) - ub), res, lut);
+    dst[14] = hstx_sd1_word30(static_cast<uint32_t>((ub << 4) - ub), res, lut);
+    prev_u = ub;
+}
+
+// Single-pass 32-bit variant of hstx_encode_8_1104k that simultaneously copies 8 samples (4 words)
+// into the echo reference ring without re-reading source samples from SRAM.
+static inline void hstx_encode_8_1104k_ref(const uint32_t* s32, uint32_t* rdst32,
+                                           int32_t& prev_u, uint32_t& res,
+                                           const uint32_t* lut, uint32_t* dst) {
+    uint32_t p0 = s32[0]; rdst32[0] = p0;
+    int32_t ua = prev_u;
+    int32_t ub = (static_cast<int32_t>(static_cast<int16_t>(p0 & 0xFFFFu)) + 32768) >> 7;
+    dst[0] = hstx_sd1_word30(static_cast<uint32_t>((ua << 3) - ua + (ub << 3)), res, lut);
+
+    ua = ub; ub = (static_cast<int32_t>(static_cast<int16_t>(p0 >> 16)) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + d;
+        dst[1] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[2] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+
+    uint32_t p1 = s32[1]; rdst32[1] = p1;
+    ua = ub; ub = (static_cast<int32_t>(static_cast<int16_t>(p1 & 0xFFFFu)) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + (d << 1);
+        dst[3] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[4] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    ua = ub; ub = (static_cast<int32_t>(static_cast<int16_t>(p1 >> 16)) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + d + (d << 1);
+        dst[5] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[6] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+
+    uint32_t p2 = s32[2]; rdst32[2] = p2;
+    ua = ub; ub = (static_cast<int32_t>(static_cast<int16_t>(p2 & 0xFFFFu)) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + (d << 2);
+        dst[7] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[8] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    ua = ub; ub = (static_cast<int32_t>(static_cast<int16_t>(p2 >> 16)) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + d + (d << 2);
+        dst[9]  = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[10] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+
+    uint32_t p3 = s32[3]; rdst32[3] = p3;
+    ua = ub; ub = (static_cast<int32_t>(static_cast<int16_t>(p3 & 0xFFFFu)) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t v = ((ua << 4) - ua) + (d << 1) + (d << 2);
+        dst[11] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[12] = hstx_sd1_word30(static_cast<uint32_t>(v + (d << 3)), res, lut);
+    }
+    ua = ub; ub = (static_cast<int32_t>(static_cast<int16_t>(p3 >> 16)) + 32768) >> 7;
+    dst[13] = hstx_sd1_word30(static_cast<uint32_t>((ua << 3) + (ub << 3) - ub), res, lut);
+    dst[14] = hstx_sd1_word30(static_cast<uint32_t>((ub << 4) - ub), res, lut);
+    prev_u = ub;
+}
+
+// Convert 4 ATU-R Q15 samples (552 kHz) -> 15 sub-steps @ 2.070 MHz -> 15 x 30-bit HSTX words.
+// Exact 15ths linear interpolation with ZERO multiplies, divisions, or extra shifts.
+static inline void hstx_encode_4_552k(const int16_t* s,
+                                      int32_t& prev_u, uint32_t& res,
+                                      const uint32_t* lut, uint32_t* dst) {
+    int32_t ua = prev_u;
+    int32_t ub = (static_cast<int32_t>(s[0]) + 32768) >> 7;
+    // m = 1, 2, 3: 0 + 4/15, 8/15, 12/15
+    {
+        const int32_t d4 = (ub - ua) << 2;
+        int32_t v = ((ua << 4) - ua) + d4;
+        dst[0] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[1] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[2] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+    }
+    // m = 4, 5, 6, 7: 1 + 1/15, 5/15, 9/15, 13/15
+    ua = ub; ub = (static_cast<int32_t>(s[1]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t d4 = d << 2;
+        int32_t v = ((ua << 4) - ua) + d;
+        dst[3] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[4] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[5] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[6] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+    }
+    // m = 8, 9, 10, 11: 2 + 2/15, 6/15, 10/15, 14/15
+    ua = ub; ub = (static_cast<int32_t>(s[2]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t d4 = d << 2;
+        int32_t v = ((ua << 4) - ua) + (d << 1);
+        dst[7]  = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[8]  = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[9]  = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[10] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+    }
+    // m = 12, 13, 14, 15: 3 + 3/15, 7/15, 11/15, 4 + 0/15
+    ua = ub; ub = (static_cast<int32_t>(s[3]) + 32768) >> 7;
+    {
+        const int32_t d = ub - ua;
+        const int32_t d4 = d << 2;
+        int32_t v = ((ua << 4) - ua) + d + (d << 1);
+        dst[11] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[12] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut); v += d4;
+        dst[13] = hstx_sd1_word30(static_cast<uint32_t>(v), res, lut);
+        dst[14] = hstx_sd1_word30(static_cast<uint32_t>((ub << 4) - ub), res, lut);
+    }
+    prev_u = ub;
 }
 
 static_assert(kSigmaDeltaClockHz == kSampleRateHz * kWordsPerSample * 32);

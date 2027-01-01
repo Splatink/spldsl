@@ -1261,6 +1261,80 @@ void SPLDSL_RAM_FUNC(real_ifft_256_q4_ds)(const int32_t tones_q4[kDsNumTones * 2
 #endif
 }
 
+static __attribute__((always_inline)) inline void emit_narrow_ds_quads(
+    const uint32_t ep_em[65], const uint32_t op_om[65],
+    int32_t pr, int32_t pi, int16_t out_time[kDsFftN]) {
+    {
+        const int32_t ep0 = static_cast<int16_t>(ep_em[0] & 0xFFFFu);
+        const int32_t op0 = static_cast<int16_t>(op_om[0] & 0xFFFFu);
+        out_time[0]   = clamp_i16(ep0 + op0 + pr);
+        out_time[128] = clamp_i16(ep0 - op0 + pr);
+        const int32_t epq = static_cast<int16_t>(ep_em[64] & 0xFFFFu);
+        const int32_t opq = static_cast<int16_t>(op_om[64] & 0xFFFFu);
+        out_time[64]  = clamp_i16(epq + opq + pr);
+        out_time[192] = clamp_i16(epq - opq + pr);
+    }
+#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP == 1)
+    auto pack_p = [](int32_t lo, int32_t hi) -> uint32_t {
+        return static_cast<uint32_t>(static_cast<uint16_t>(clamp_i16(lo))) |
+               (static_cast<uint32_t>(static_cast<uint16_t>(clamp_i16(hi))) << 16);
+    };
+    const uint32_t p0 = pack_p(pr, pr);
+    const uint32_t p1 = pack_p(-pi, pi);
+    const uint32_t p2 = pack_p(-pr, -pr);
+    const uint32_t p3 = pack_p(pi, -pi);
+    auto emit_q = [&](size_t n, uint32_t p_pack) __attribute__((always_inline)) {
+        const uint32_t ee = ep_em[n];
+        const uint32_t oo = op_om[n];
+        uint32_t sum, dif;
+        __asm__(
+            "qadd16 %0, %2, %3\n\t"
+            "qsub16 %1, %2, %3\n\t"
+            "qadd16 %0, %0, %4\n\t"
+            "qadd16 %1, %1, %4\n\t"
+            : "=&r"(sum), "=&r"(dif)
+            : "r"(ee), "r"(oo), "r"(p_pack)
+        );
+        out_time[n]        = static_cast<int16_t>(sum & 0xFFFFu);
+        out_time[256u - n] = static_cast<int16_t>(sum >> 16);
+        out_time[128u + n] = static_cast<int16_t>(dif & 0xFFFFu);
+        out_time[128u - n] = static_cast<int16_t>(dif >> 16);
+    };
+    emit_q(1, p1);
+    emit_q(2, p2);
+    emit_q(3, p3);
+    for (size_t n = 4; n < 64; n += 4) {
+        emit_q(n,      p0);
+        emit_q(n + 1u, p1);
+        emit_q(n + 2u, p2);
+        emit_q(n + 3u, p3);
+    }
+#else
+    auto emit_q = [&](size_t n, int32_t pn, int32_t pm) __attribute__((always_inline)) {
+        const uint32_t ee = ep_em[n];
+        const uint32_t oo = op_om[n];
+        const int32_t ep = static_cast<int16_t>(ee & 0xFFFFu);
+        const int32_t em = static_cast<int16_t>(ee >> 16);
+        const int32_t op = static_cast<int16_t>(oo & 0xFFFFu);
+        const int32_t om = static_cast<int16_t>(oo >> 16);
+        out_time[n]        = clamp_i16(ep + op + pn);
+        out_time[128u - n] = clamp_i16(em - om + pm);
+        out_time[128u + n] = clamp_i16(ep - op + pn);
+        out_time[256u - n] = clamp_i16(em + om + pm);
+    };
+    const int32_t mpi = -pi, mpr = -pr;
+    emit_q(1, mpi, pi);
+    emit_q(2, mpr, mpr);
+    emit_q(3, pi,  mpi);
+    for (size_t n = 4; n < 64; n += 4) {
+        emit_q(n,      pr,  pr);
+        emit_q(n + 1u, mpi, pi);
+        emit_q(n + 2u, mpr, mpr);
+        emit_q(n + 3u, pi,  mpi);
+    }
+#endif
+}
+
 void SPLDSL_RAM_FUNC(real_ifft_256_narrow_ds)(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale) {
     if (!g_narrow_ifft.inited) g_narrow_ifft.init();
     const float fac = scale * (1.0f / 256.0f);
@@ -1291,39 +1365,42 @@ void SPLDSL_RAM_FUNC(real_ifft_256_narrow_ds)(const ComplexF tones[kDsNumTones],
     uint32_t op_om[65];
     ifft_dot4_pair_asm(ri_e, &g_narrow_ifft.ds_e[0][0], ep_em, 65u);
     ifft_dot4_pair_asm(ri_o, &g_narrow_ifft.ds_o[0][0], op_om, 65u);
+    emit_narrow_ds_quads(ep_em, op_om, pr, pi, out_time);
+}
 
-    {
-        const int32_t ep0 = static_cast<int16_t>(ep_em[0] & 0xFFFFu);
-        const int32_t op0 = static_cast<int16_t>(op_om[0] & 0xFFFFu);
-        out_time[0]   = clamp_i16(ep0 + op0 + pr);
-        out_time[128] = clamp_i16(ep0 - op0 + pr);
-        const int32_t epq = static_cast<int16_t>(ep_em[64] & 0xFFFFu);
-        const int32_t opq = static_cast<int16_t>(op_om[64] & 0xFFFFu);
-        out_time[64]  = clamp_i16(epq + opq + pr);
-        out_time[192] = clamp_i16(epq - opq + pr);
-    }
-    auto emit_q = [&](size_t n, int32_t pn, int32_t pm) __attribute__((always_inline)) {
-        const uint32_t ee = ep_em[n];
-        const uint32_t oo = op_om[n];
-        const int32_t ep = static_cast<int16_t>(ee & 0xFFFFu);
-        const int32_t em = static_cast<int16_t>(ee >> 16);
-        const int32_t op = static_cast<int16_t>(oo & 0xFFFFu);
-        const int32_t om = static_cast<int16_t>(oo >> 16);
-        out_time[n]        = clamp_i16(ep + op + pn);
-        out_time[128u - n] = clamp_i16(em - om + pm);
-        out_time[128u + n] = clamp_i16(ep - op + pn);
-        out_time[256u - n] = clamp_i16(em + om + pm);
+void SPLDSL_RAM_FUNC(real_ifft_256_narrow_ds_q4)(const int32_t tones_q4[kDsNumTones * 2], int16_t out_time[kDsFftN]) {
+    if (!g_narrow_ifft.inited) g_narrow_ifft.init();
+    auto pack_q4 = [](int32_t a, int32_t b) -> uint32_t {
+        return static_cast<uint32_t>(static_cast<uint16_t>(clamp_i16(a >> 4))) |
+               (static_cast<uint32_t>(static_cast<uint16_t>(clamp_i16(b >> 4))) << 16);
     };
-    const int32_t mpi = -pi, mpr = -pr;
-    emit_q(1, mpi, pi);
-    emit_q(2, mpr, mpr);
-    emit_q(3, pi,  mpi);
-    for (size_t n = 4; n < 64; n += 4) {
-        emit_q(n,      pr,  pr);
-        emit_q(n + 1u, mpi, pi);
-        emit_q(n + 2u, mpr, mpr);
-        emit_q(n + 3u, pi,  mpi);
-    }
+    const int32_t pr = tones_q4[2 * kDsPilotTone] >> 3;
+    const int32_t pi = tones_q4[2 * kDsPilotTone + 1] >> 3;
+    const uint32_t ri_e[8] = {
+        pack_q4(tones_q4[68],  tones_q4[72]),
+        pack_q4(tones_q4[76],  tones_q4[80]),
+        pack_q4(tones_q4[84],  tones_q4[88]),
+        pack_q4(tones_q4[92],  0),
+        pack_q4(-tones_q4[69], -tones_q4[73]),
+        pack_q4(-tones_q4[77], -tones_q4[81]),
+        pack_q4(-tones_q4[85], -tones_q4[89]),
+        pack_q4(-tones_q4[93], 0),
+    };
+    const uint32_t ri_o[8] = {
+        pack_q4(tones_q4[66],  tones_q4[70]),
+        pack_q4(tones_q4[74],  tones_q4[78]),
+        pack_q4(tones_q4[82],  tones_q4[86]),
+        pack_q4(tones_q4[90],  tones_q4[94]),
+        pack_q4(-tones_q4[67], -tones_q4[71]),
+        pack_q4(-tones_q4[75], -tones_q4[79]),
+        pack_q4(-tones_q4[83], -tones_q4[87]),
+        pack_q4(-tones_q4[91], -tones_q4[95]),
+    };
+    uint32_t ep_em[65];
+    uint32_t op_om[65];
+    ifft_dot4_pair_asm(ri_e, &g_narrow_ifft.ds_e[0][0], ep_em, 65u);
+    ifft_dot4_pair_asm(ri_o, &g_narrow_ifft.ds_o[0][0], op_om, 65u);
+    emit_narrow_ds_quads(ep_em, op_om, pr, pi, out_time);
 }
 
 void SPLDSL_RAM_FUNC(real_ifft_128_narrow_us)(const ComplexF tones[kUsNumTones], int16_t out_time[kUs552FftN], float scale) {
@@ -2735,8 +2812,7 @@ void SPLDSL_RAM_FUNC(TimeEchoCanceller::process)(const int16_t* local_tx_276k, i
             __asm__("smlad %0, %1, %2, %0" : "+r"(acc0) : "r"(x2), "r"(w32));
             __asm__("smlad %0, %1, %2, %0" : "+r"(acc0) : "r"(x3), "r"(w10));
             int32_t e0 = static_cast<int32_t>(rx_inout[n]) - (acc0 >> 15);
-            if (e0 > 32767) e0 = 32767; else if (e0 < -32767) e0 = -32767;
-            rx_inout[n] = static_cast<int16_t>(e0);
+            rx_inout[n] = clamp_i16(e0);
 
             const uint32_t o0 = (x0 >> 16) | (x1 << 16);
             const uint32_t o1 = (x1 >> 16) | (x2 << 16);
@@ -2748,8 +2824,7 @@ void SPLDSL_RAM_FUNC(TimeEchoCanceller::process)(const int16_t* local_tx_276k, i
             __asm__("smlad %0, %1, %2, %0" : "+r"(acc1) : "r"(o2), "r"(w32));
             __asm__("smlad %0, %1, %2, %0" : "+r"(acc1) : "r"(o3), "r"(w10));
             int32_t e1 = static_cast<int32_t>(rx_inout[n + 1u]) - (acc1 >> 15);
-            if (e1 > 32767) e1 = 32767; else if (e1 < -32767) e1 = -32767;
-            rx_inout[n + 1u] = static_cast<int16_t>(e1);
+            rx_inout[n + 1u] = clamp_i16(e1);
 
             x0 = x1; x1 = x2; x2 = x3; x3 = x4;
         }

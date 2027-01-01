@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -116,5 +117,89 @@ int main() {
             if (p1 == 1u) recon_pos |= (1u << (16u + b));
         }
         CHECK(recon_pos == words[i]);
+    }
+
+    // Verify 30-bit HSTX DDR PDM LUT and 2.070 MHz shaper (62.100 MHz DDR, both 1.104 MHz ATU-C & 552 kHz ATU-R).
+    for (uint32_t k = 0; k <= 30; ++k) {
+        CHECK((kPdm30[k] & ~0x3FFFFFFFu) == 0);
+        CHECK(static_cast<uint32_t>(__builtin_popcount(kPdm30[k])) == k);
+    }
+    CHECK((kMidscaleHstx30Word & ~0x3FFFFFFFu) == 0);
+    CHECK(__builtin_popcount(kMidscaleHstx30Word) == 15);
+    {
+        // Midscale DC check: zero input must emit exact 50% duty-cycle 0x2AAAAAAA words.
+        const int16_t zeros[8] = {};
+        int32_t prev_u = 256;
+        uint32_t res = 128;
+        uint32_t w15[15];
+        hstx_encode_8_1104k(zeros, prev_u, res, kPdm30, w15);
+        for (int j = 0; j < 15; ++j) CHECK(w15[j] == kMidscaleHstx30Word);
+        CHECK(prev_u == 256 && res == 128);
+        hstx_encode_4_552k(zeros, prev_u, res, kPdm30, w15);
+        for (int j = 0; j < 15; ++j) CHECK(w15[j] == kMidscaleHstx30Word);
+        CHECK(prev_u == 256 && res == 128);
+    }
+    {
+        // Full-scale extrema & sine wave invariant check for 8-sample 1.104 MHz -> 15-word 2.070 MHz.
+        std::vector<int16_t> ext = samples;
+        const int16_t rail[8] = {-32768, 32767, -32768, 32767, 32767, -32768, 0, 0};
+        ext.insert(ext.end(), rail, rail + 8);
+        int32_t prev_u = 256;
+        uint32_t res = 128;
+        int32_t first = 128;
+        uint32_t w15[15];
+        for (size_t i = 0; i + 7 < ext.size(); i += 8) {
+            int32_t u[9];
+            u[0] = prev_u;
+            for (int k = 0; k < 8; ++k) u[k + 1] = (static_cast<int32_t>(ext[i + k]) + 32768) >> 7;
+            hstx_encode_8_1104k(&ext[i], prev_u, res, kPdm30, w15);
+            // Verify single-pass 32-bit echo-ref encoder matches bit-for-bit.
+            int32_t prev_u_ref = u[0];
+            uint32_t res_ref = static_cast<uint32_t>(first);
+            uint32_t w15_ref[15];
+            uint32_t rdst32[4] = {};
+            uint32_t src32[4];
+            std::memcpy(src32, &ext[i], sizeof(src32));
+            hstx_encode_8_1104k_ref(src32, rdst32, prev_u_ref, res_ref, kPdm30, w15_ref);
+            CHECK(prev_u_ref == prev_u && res_ref == res);
+            CHECK(std::memcmp(rdst32, src32, sizeof(src32)) == 0);
+            for (int m = 0; m < 15; ++m) CHECK(w15_ref[m] == w15[m]);
+            for (int m = 1; m <= 15; ++m) {
+                const int num = m * 8;
+                const int idx = num / 15;
+                const int rem = num % 15;
+                const int32_t xs = (15 - rem) * u[idx] + rem * u[idx + (rem ? 1 : 0)];
+                CHECK((w15[m - 1] & ~0x3FFFFFFFu) == 0);
+                int32_t c = __builtin_popcount(w15[m - 1]);
+                first += xs - (c << 8);
+                CHECK(first >= 0 && first <= 255);
+            }
+        }
+    }
+    {
+        // Full-scale extrema & sine wave invariant check for 4-sample 552 kHz -> 15-word 2.070 MHz.
+        std::vector<int16_t> ext = samples;
+        const int16_t rail[4] = {-32768, 32767, -32768, 32767};
+        ext.insert(ext.end(), rail, rail + 4);
+        int32_t prev_u = 256;
+        uint32_t res = 128;
+        int32_t first = 128;
+        uint32_t w15[15];
+        for (size_t i = 0; i + 3 < ext.size(); i += 4) {
+            int32_t u[5];
+            u[0] = prev_u;
+            for (int k = 0; k < 4; ++k) u[k + 1] = (static_cast<int32_t>(ext[i + k]) + 32768) >> 7;
+            hstx_encode_4_552k(&ext[i], prev_u, res, kPdm30, w15);
+            for (int m = 1; m <= 15; ++m) {
+                const int num = m * 4;
+                const int idx = num / 15;
+                const int rem = num % 15;
+                const int32_t xs = (15 - rem) * u[idx] + rem * u[idx + (rem ? 1 : 0)];
+                CHECK((w15[m - 1] & ~0x3FFFFFFFu) == 0);
+                int32_t c = __builtin_popcount(w15[m - 1]);
+                first += xs - (c << 8);
+                CHECK(first >= 0 && first <= 255);
+            }
+        }
     }
 }

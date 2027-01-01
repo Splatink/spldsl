@@ -76,6 +76,7 @@ void init_phy_tables();
 // tones[0].im = Nyquist) and produces `N` real time-domain samples in `out_q15` (with optional CP).
 void real_ifft_256(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale = 1.0f);
 void real_ifft_256_narrow_ds(const ComplexF tones[kDsNumTones], int16_t out_time[kDsFftN], float scale = 1.0f);
+void real_ifft_256_narrow_ds_q4(const int32_t tones_q4[kDsNumTones * 2], int16_t out_time[kDsFftN]);
 void real_ifft_128(const ComplexF tones[64], int16_t out_time[128], float scale = 1.0f);
 void real_ifft_128_narrow_us(const ComplexF tones[kUsNumTones], int16_t out_time[kUs552FftN], float scale = 1.0f);
 // Fast integer-Q4 256-pt real IFFT for Annex A downstream Showtime (tones 0..31 silent).
